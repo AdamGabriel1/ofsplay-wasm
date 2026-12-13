@@ -1,0 +1,309 @@
+claim rift
+
+// Camada de sistema do runtime Windows SEM C runtime (roadmap secao 6, L6): so kernel32 (sem
+// msvcrt, sem ucrt). Os simbolos do kernel32 sao importados pelos `bind` abaixo; o que o runtime
+// e o codigo gerado chamam do C (open/read/write/close/lseek, getenv, time, exit...) sai daqui e
+// de win_core.ofs/win_alloc.ofs/win_libc.ofs. Os numeros de handle (STD_*), flags e
+// dispositivos sao os da API Win32 documentada.
+
+// ---------------------------------------------------------------- kernel32 (importado)
+rift vein _w_GetProcessHeap() -> stone bind "GetProcessHeap" abi c
+rift vein _w_HeapAlloc(h: stone, flags: i32, n: stone) -> stone bind "HeapAlloc" abi c
+rift vein _w_HeapReAlloc(h: stone, flags: i32, p: stone, n: stone) -> stone bind "HeapReAlloc" abi c
+rift vein _w_HeapFree(h: stone, flags: i32, p: stone) -> i32 bind "HeapFree" abi c
+rift vein _w_GetStdHandle(which: i32) -> stone bind "GetStdHandle" abi c
+rift vein _w_ExitProcess(code: i32) -> void bind "ExitProcess" abi c
+rift vein _w_GetCommandLineW() -> stone bind "GetCommandLineW" abi c
+rift vein _w_GetEnvironmentVariableA(name: obsidian, buf: stone, n: i32) -> i32 bind "GetEnvironmentVariableA" abi c
+rift vein _w_WideCharToMultiByte(cp: i32, flags: i32, wide: stone, wlen: i32, out: stone, outlen: i32, def: stone, used: stone) -> i32 bind "WideCharToMultiByte" abi c
+rift vein _w_DeleteFileA(name: obsidian) -> i32 bind "DeleteFileA" abi c
+rift vein _w_CreateDirectoryA(name: obsidian, sa: stone) -> i32 bind "CreateDirectoryA" abi c
+rift vein _w_GetCurrentProcessId() -> i32 bind "GetCurrentProcessId" abi c
+
+
+// Ligacoes ao kernel32 que tambem estao em xen_sys_windows.ofs (mesmo simbolo C): la o bind tem
+// ponteiros (*stone); aqui ficam so as funcoes de stone, que convertem para o bind (um so bind por
+// nome C, sem assinatura diferente no mesmo simbolo).
+vein _w_s(p: *stone) -> stone {
+    fracture { return p as stone; }
+    return 0;
+}
+vein _w_WriteFile(h: stone, buf: stone, n: i32, put: stone, ov: stone) -> i32 {
+    return _xs_WriteFile(_wf_p(h), _wf_p(buf), n, _wf_p(put), _wf_p(ov));
+}
+vein _w_ReadFile(h: stone, buf: stone, n: i32, got: stone, ov: stone) -> i32 {
+    return _xs_ReadFile(_wf_p(h), _wf_p(buf), n, _wf_p(got), _wf_p(ov));
+}
+vein _w_CreateFileA(name: obsidian, access: i32, share: i32, sa: stone, disp: i32, flags: i32, tmpl: stone) -> stone {
+    return _w_s(_xs_CreateFileA(name, access, share, _wf_p(sa), disp, flags, _wf_p(tmpl)));
+}
+vein _w_CloseHandle(h: stone) -> i32 {
+    return _xs_CloseHandle(_wf_p(h));
+}
+vein _w_SetFilePointerEx(h: stone, dist: stone, pos: stone, method: i32) -> i32 {
+    return _xs_SetFilePointerEx(_wf_p(h), dist, _wf_p(pos), method);
+}
+vein _w_QueryPerformanceCounter(p: stone) -> i32 {
+    return _xs_QueryPerformanceCounter(_wf_p(p));
+}
+vein _w_QueryPerformanceFrequency(p: stone) -> i32 {
+    return _xs_QueryPerformanceFrequency(_wf_p(p));
+}
+vein _w_GetSystemTimeAsFileTime(p: stone) -> void {
+    _xs_GetSystemTimeAsFileTime(_wf_p(p));
+}
+vein _w_Sleep(ms: i32) -> void {
+    _xs_Sleep(ms as u32);
+}
+
+// constantes Win32 (WinBase.h / winnt.h)
+const W_STD_INPUT: i32 = -10;
+const W_STD_OUTPUT: i32 = -11;
+const W_STD_ERROR: i32 = -12;
+const W_GENERIC_READ: i32 = -2147483648;
+const W_GENERIC_WRITE: i32 = 1073741824;
+const W_SHARE_RW: i32 = 3;
+const W_OPEN_EXISTING: i32 = 3;
+const W_OPEN_ALWAYS: i32 = 4;
+const W_CREATE_ALWAYS: i32 = 2;
+const W_CREATE_NEW: i32 = 1;
+const W_TRUNCATE_EXISTING: i32 = 5;
+const W_ATTR_NORMAL: i32 = 128;
+const W_HEAP_ZERO: i32 = 8;
+const W_CP_UTF8: i32 = 65001;
+
+// ---------------------------------------------------------------- estado
+forge __w_heap: stone = 0;
+forge __w_argc: stone = 0;
+forge __w_argv: stone = 0;       // ponteiro para um vetor de ponteiros para strings UTF-8
+forge __w_tabela: stone = 0;     // handles dos descritores de arquivo (fd 0..63)
+forge __w_tab_n: stone = 0;
+forge __w_qpf: stone = 0;        // frequencia do contador de alto desempenho (cache)
+
+// ---------------------------------------------------------------- acesso cru (sem libc)
+vein _w_rd8(a: stone) -> stone {
+    fracture {
+        forge p: *u8 = a as *u8;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _w_rd16(a: stone) -> stone {
+    fracture {
+        forge p: *u16 = a as *u16;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _w_wr8(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u8 = a as *u8;
+        *p = (v & 255) as u8;
+    }
+}
+
+vein _w_rd64(a: stone) -> stone {
+    fracture {
+        forge p: *stone = a as *stone;
+        return *p;
+    }
+    return 0;
+}
+
+vein _w_wr64(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *stone = a as *stone;
+        *p = v;
+    }
+}
+
+// ---------------------------------------------------------------- handles e descritores
+vein _w_heap() -> stone {
+    if (__w_heap == 0) { __w_heap = _w_GetProcessHeap(); }
+    return __w_heap;
+}
+
+// Aloca n bytes zerados no heap do processo (0 se falhar).
+vein _w_zalloc(n: stone) -> stone {
+    return _w_HeapAlloc(_w_heap(), W_HEAP_ZERO, n);
+}
+
+// fd -> HANDLE (0 se invalido). 0, 1 e 2 sao a entrada, a saida e o erro padrao.
+vein _w_fd_h(fd: stone) -> stone {
+    if (fd < 0 || fd >= 64) { return 0; }
+    return _w_rd64(__w_tabela + fd * 8);
+}
+
+vein _w_fd_novo(h: stone) -> stone {
+    forge i = 3;
+    while (i < 64) {
+        if (_w_rd64(__w_tabela + i * 8) == 0) {
+            _w_wr64(__w_tabela + i * 8, h);
+            return i;
+        }
+        i++;
+    }
+    _w_CloseHandle(h);
+    return -1;
+}
+
+// Tabela de descritores: 0..2 viram os handles padrao do processo (ou nada, se o programa foi
+// iniciado sem console). Chamado uma vez, no inicio.
+vein _w_tab_init() -> void {
+    if (__w_tabela != 0) { return; }
+    __w_tabela = _w_zalloc(64 * 8);
+    _w_wr64(__w_tabela, _w_GetStdHandle(W_STD_INPUT));
+    _w_wr64(__w_tabela + 8, _w_GetStdHandle(W_STD_OUTPUT));
+    _w_wr64(__w_tabela + 16, _w_GetStdHandle(W_STD_ERROR));
+}
+
+// ---------------------------------------------------------------- texto UTF-16 -> UTF-8
+// Converte o texto UTF-16 (terminado em 0) em `w` para UTF-8 num bloco novo (0 se falhar).
+// Usa WideCharToMultiByte (kernel32) e a contagem exata; sem substituir caracteres ruins.
+vein _w_wide_len(w: stone) -> stone {
+    forge n = 0;
+    while (_w_rd16(w + n * 2) != 0) { n++; }
+    return n;
+}
+
+vein _w_utf8_de(w: stone) -> stone {
+    forge n = _w_wide_len(w);
+    if (n == 0) { return _w_zalloc(1); }
+    forge need = _w_WideCharToMultiByte(W_CP_UTF8, 0, w, n as i32, 0, 0, 0, 0);
+    if (need <= 0) { return 0; }
+    forge out = _w_zalloc(need as stone + 1);
+    _w_WideCharToMultiByte(W_CP_UTF8, 0, w, n as i32, out, need, 0, 0);
+    return out;
+}
+
+// ---------------------------------------------------------------- argv (linha de comando)
+// Regras do CommandLineToArgvW (sem shell32): espaco e tab separam argumentos fora de aspas;
+// "" entra como aspas; barras antes de aspas: 2n barras + " = n barras e aspa de abertura/
+// fechamento; 2n+1 barras + " = n barras e aspa literal. Barras fora de aspas valem literal.
+vein _w_argv_init() -> void {
+    if (__w_argv != 0) { return; }
+    forge cmd = _w_GetCommandLineW();
+    forge vetor = _w_zalloc(4096 * 8);
+    forge n = 0;
+    forge i = 0;
+    forge len = _w_wide_len(cmd);
+    while (i < len) {
+        // pula espacos entre argumentos
+        while (i < len && (_w_rd16(cmd + i * 2) == 32 || _w_rd16(cmd + i * 2) == 9)) { i++; }
+        if (i >= len) { break; }
+        // monta o argumento em UTF-16 num buffer (no maximo o tamanho da linha)
+        forge arg = _w_zalloc((len + 1) * 2);
+        forge k = 0;
+        forge dentro = false;
+        while (i < len) {
+            forge c = _w_rd16(cmd + i * 2);
+            if (!dentro && (c == 32 || c == 9)) { break; }
+            if (c == 92) {
+                // conta as barras seguidas
+                forge bar = 0;
+                while (i < len && _w_rd16(cmd + i * 2) == 92) { bar++; i++; }
+                if (i < len && _w_rd16(cmd + i * 2) == 34) {
+                    forge j = 0;
+                    while (j < bar / 2) { _w_wr16(arg + k * 2, 92); k++; j++; }
+                    if (bar % 2 == 1) {
+                        _w_wr16(arg + k * 2, 34);
+                        k++;
+                    } else {
+                        dentro = !dentro;
+                    }
+                    i++;
+                } else {
+                    forge j2 = 0;
+                    while (j2 < bar) { _w_wr16(arg + k * 2, 92); k++; j2++; }
+                }
+            } else if (c == 34) {
+                dentro = !dentro;
+                i++;
+            } else {
+                _w_wr16(arg + k * 2, c);
+                k++;
+                i++;
+            }
+        }
+        _w_wr16(arg + k * 2, 0);
+        if (n < 4096) {
+            _w_wr64(vetor + n * 8, _w_utf8_de(arg));
+            n++;
+        }
+    }
+    __w_argc = n;
+    __w_argv = vetor;
+}
+
+vein _w_wr16(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u16 = a as *u16;
+        *p = (v & 65535) as u16;
+    }
+}
+
+// ---------------------------------------------------------------- saida padrao e erro
+// Escreve tudo no handle (laco de WriteFile parcial). Devolve bytes escritos ou -1.
+vein _w_escreve(h: stone, p: stone, n: stone) -> stone {
+    forge feitos: stone = 0;
+    while (feitos < n) {
+        forge put = 0 as i32;
+        forge quanto = n - feitos;
+        if (quanto > 1073741824) { quanto = 1073741824; }
+        if (_w_WriteFile(h, p + feitos, quanto as i32, _w_tmp_ptr(), 0) == 0) { return -1; }
+        put = _w_rd32(_w_tmp_ptr());
+        if (put <= 0) { return feitos; }
+        feitos = feitos + put;
+    }
+    return feitos;
+}
+
+// Lê tudo que couber (um ReadFile): bytes lidos, 0 no fim, -1 em erro.
+vein _w_le(h: stone, p: stone, n: stone) -> stone {
+    forge quanto = n;
+    if (quanto > 1073741824) { quanto = 1073741824; }
+    if (_w_ReadFile(h, p, quanto as i32, _w_tmp_ptr(), 0) == 0) {
+        if (_w_rd32(_w_tmp_ptr()) == 0) { return 0; }
+        return -1;
+    }
+    return _w_rd32(_w_tmp_ptr());
+}
+
+// Ponteiro de 8 bytes para o retorno de contagem (um por chamada; sem reentrar).
+forge __w_tmp: stone = 0;
+vein _w_tmp_ptr() -> stone {
+    if (__w_tmp == 0) { __w_tmp = _w_zalloc(16); }
+    return __w_tmp;
+}
+
+vein _w_rd32(a: stone) -> stone {
+    fracture {
+        forge p: *u32 = a as *u32;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- tempo
+// Contador de alto desempenho em nanossegundos, sem estourar 64 bits (ticks/f e o resto).
+vein _w_agora_ns() -> stone {
+    forge t = 0;
+    _w_QueryPerformanceCounter(_w_tmp_ptr());
+    t = _w_rd64(_w_tmp_ptr());
+    if (__w_qpf == 0) {
+        _w_QueryPerformanceFrequency(_w_tmp_ptr());
+        __w_qpf = _w_rd64(_w_tmp_ptr());
+        if (__w_qpf <= 0) { __w_qpf = 1; }
+    }
+    forge f = __w_qpf;
+    return (t / f) * 1000000000 + ((t % f) * 1000000000) / f;
+}
+
+// FILETIME (100 ns desde 1601) -> segundos desde 1970
+vein _w_unix_s() -> stone {
+    _w_GetSystemTimeAsFileTime(_w_tmp_ptr());
+    forge ft = _w_rd64(_w_tmp_ptr());
+    return (ft - 116444736000000000) / 10000000;
+}

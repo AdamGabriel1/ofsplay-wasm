@@ -1,0 +1,13 @@
+// Recursao: Fibonacci ate 15
+vein fib(n: stone) -> stone {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+core main() {
+    cycle (forge i = 0; i <= 15; i++) {
+        echo(fib(i));
+    }
+}

@@ -1,0 +1,7 @@
+//! claim rift
+// reserva do xenolith (X4) para android/looper.h: so as funcoes que a stdlib usa.
+// Gerada do clang do NDK (android26); nao edite a mao sem refazer a geracao.
+extern vein __system_property_get(a0: obsidian, a1: obsidian) -> i32
+extern vein ALooper_forThread() -> *stone
+extern vein ALooper_addFd(a0: *stone, a1: i32, a2: i32, a3: i32, a4: stone, a5: *stone) -> i32
+extern vein ALooper_removeFd(a0: *stone, a1: i32) -> i32

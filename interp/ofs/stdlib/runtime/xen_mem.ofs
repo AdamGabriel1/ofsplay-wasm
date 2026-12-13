@@ -1,0 +1,138 @@
+claim rift
+
+// xenolith nativo (X2): memoria crua escrita em OFS, sem a libc.
+// Copia e preenche por palavra de 8 bytes quando o endereco permite;
+// cabeca ate o alinhamento e cauda por byte. Zero (n <= 0) nao toca em nada.
+// Os laços usam so `fracture`: nenhum passo acessa memoria fora de [p, p+n).
+// Sobre o clang: o magma de Linux e Windows e montado em -O0 (sem reconhecimento
+// de laco: LoopIdiomRecognize so roda em -O2). O magma do Android e em -O2; la,
+// medido em 29/11, nenhuma xen_* chama memcpy/memset da libc (objdump). Se um
+// laco virar chamada, nao recursa (o nome daqui e xen_memcpy), mas perde o ganho.
+// Registrado em PERFORMANCE.md.
+
+// memcpy: nao aceita sobreposicao (como o C). Devolve dst.
+vein xen_memcpy(dst: *stone, src: *stone, n: stone) -> *stone {
+    fracture {
+        if (n <= 0) { return dst; }
+        forge d: stone = dst as stone;
+        forge s: stone = src as stone;
+        forge i: stone = 0;
+        // palavras so se origem e destino tem o mesmo resto mod 8
+        if (((d - s) & 7) == 0) {
+            while (i < n && ((d + i) & 7) != 0) {
+                forge sb: *u8 = (s + i) as *u8;
+                forge db: *u8 = (d + i) as *u8;
+                *db = *sb;
+                i = i + 1;
+            }
+            while (i + 8 <= n) {
+                forge sw: *stone = (s + i) as *stone;
+                forge dw: *stone = (d + i) as *stone;
+                *dw = *sw;
+                i = i + 8;
+            }
+        }
+        while (i < n) {
+            forge sb2: *u8 = (s + i) as *u8;
+            forge db2: *u8 = (d + i) as *u8;
+            *db2 = *sb2;
+            i = i + 1;
+        }
+    }
+    return dst;
+}
+
+// memmove: aceita sobreposicao. Se o destino esta depois da origem e
+// sobrepoe, copia de tras para frente (cada palavra le antes de qualquer
+// escrita que a atinja, pois d > s).
+vein xen_memmove(dst: *stone, src: *stone, n: stone) -> *stone {
+    fracture {
+        if (n <= 0) { return dst; }
+        forge d: stone = dst as stone;
+        forge s: stone = src as stone;
+        if (d == s) { return dst; }
+        if (d < s || d >= s + n) {
+            return xen_memcpy(dst, src, n);
+        }
+        forge i: stone = n;
+        if (((d - s) & 7) == 0) {
+            while (i > 0 && ((d + i) & 7) != 0) {
+                i = i - 1;
+                forge sb: *u8 = (s + i) as *u8;
+                forge db: *u8 = (d + i) as *u8;
+                *db = *sb;
+            }
+            while (i >= 8) {
+                i = i - 8;
+                forge sw: *stone = (s + i) as *stone;
+                forge dw: *stone = (d + i) as *stone;
+                *dw = *sw;
+            }
+        }
+        while (i > 0) {
+            i = i - 1;
+            forge sb2: *u8 = (s + i) as *u8;
+            forge db2: *u8 = (d + i) as *u8;
+            *db2 = *sb2;
+        }
+    }
+    return dst;
+}
+
+// memset: preenche n bytes com o byte (c & 255). Devolve dst.
+vein xen_memset(dst: *stone, c: i32, n: stone) -> *stone {
+    fracture {
+        if (n <= 0) { return dst; }
+        forge d: stone = dst as stone;
+        forge b: stone = (c as stone) & 255;
+        forge word: stone = b * 72340172838076673;
+        forge i: stone = 0;
+        while (i < n && ((d + i) & 7) != 0) {
+            forge db: *u8 = (d + i) as *u8;
+            *db = b as u8;
+            i = i + 1;
+        }
+        while (i + 8 <= n) {
+            forge dw: *stone = (d + i) as *stone;
+            *dw = word;
+            i = i + 8;
+        }
+        while (i < n) {
+            forge db2: *u8 = (d + i) as *u8;
+            *db2 = b as u8;
+            i = i + 1;
+        }
+    }
+    return dst;
+}
+
+// memcmp: compara como bytes sem sinal (bytes > 127 sao maiores). Devolve
+// a diferenca do primeiro byte que difere (negativa, zero ou positiva).
+vein xen_memcmp(a: *stone, b: *stone, n: stone) -> stone {
+    fracture {
+        forge pa: stone = a as stone;
+        forge pb: stone = b as stone;
+        forge i: stone = 0;
+        if (((pa - pb) & 7) == 0) {
+            while (i < n && ((pa + i) & 7) != 0) {
+                forge x0: stone = (*((pa + i) as *u8)) as stone;
+                forge y0: stone = (*((pb + i) as *u8)) as stone;
+                if (x0 != y0) { return x0 - y0; }
+                i = i + 1;
+            }
+            while (i + 8 <= n) {
+                forge wa: stone = *((pa + i) as *stone);
+                forge wb: stone = *((pb + i) as *stone);
+                if (wa != wb) { break; }
+                i = i + 8;
+            }
+        }
+        while (i < n) {
+            forge x: stone = (*((pa + i) as *u8)) as stone;
+            forge y: stone = (*((pb + i) as *u8)) as stone;
+            if (x != y) { return x - y; }
+            i = i + 1;
+        }
+    }
+    return 0;
+}

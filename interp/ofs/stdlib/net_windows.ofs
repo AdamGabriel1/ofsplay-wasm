@@ -1,0 +1,294 @@
+claim rift
+
+// net (Windows): mesmo namespace, mesmas veins e mesmas assinaturas do net.ofs
+// (Linux). Trocar de plataforma muda so o attach:
+//   attach {net}          // Linux / macOS
+//   attach {net_windows}  // Windows (Winsock2, ws2_32)
+// Diferencas internas: WSAStartup uma vez por processo (sem WSACleanup, o SO
+// fecha no fim), closesocket em vez de close, timeouts do Winsock (DWORD em
+// milissegundos) e recv/send devolvem int de 32 bits (ver win_int).
+
+rift vein WSAStartup(version: stone, data: *stone) -> stone abi c
+rift vein socket(domain: stone, type: stone, protocol: stone) -> stone abi c
+rift vein closesocket(fd: stone) -> stone abi c
+rift vein htons(port: stone) -> stone abi c
+rift vein inet_addr(ip: obsidian) -> stone abi c
+rift vein connect(fd: stone, addr: *stone, addrlen: stone) -> stone abi c
+rift vein bind(fd: stone, addr: *stone, addrlen: stone) -> stone abi c
+rift vein listen(fd: stone, backlog: stone) -> stone abi c
+rift vein accept(fd: stone, addr: *stone, addrlen: *stone) -> stone abi c
+rift vein send(fd: stone, buf: obsidian, len: stone, flags: stone) -> stone abi c
+rift vein recv(fd: stone, buf: obsidian, len: stone, flags: stone) -> stone abi c
+rift vein getaddrinfo(node: obsidian, service: obsidian, hints: *stone, res: *stone) -> stone abi c
+rift vein freeaddrinfo(res: *stone) -> void abi c
+rift vein setsockopt(fd: stone, level: stone, name: stone, val: *stone, len: stone) -> stone abi c
+attach {xenolith:string.h}
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+
+namespace net {
+    // send/recv devolvem int (32 bits): o Win64 nao estende o sinal ao devolver
+    // -1, entao 4294967295 vira -1 aqui.
+    vein win_int(v: stone) -> stone {
+        if (v >= 2147483648) { return v - 4294967296; }
+        return v;
+    }
+
+    // Winsock 2.2, feito uma vez por processo.
+    forge wsa_ready: stone = 0;
+    vein wsa_start() -> void {
+        if (wsa_ready != 0) { return; }
+        fracture {
+            forge data: *stone = ofs_alloc(512);
+            WSAStartup(514, data);
+        }
+        wsa_ready = 1;
+    }
+
+    // true se `host` ja e um IPv4 literal (so digitos e pontos).
+    vein is_ipv4(host: obsidian) -> bool {
+        forge n = ofs_str_len(host);
+        if (n == 0) { return false; }
+        forge dots = 0;
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at_known(host, i);
+            if (c == 46) {
+                dots++;
+            } else if (c < 48 || c > 57) {
+                return false;
+            }
+            i++;
+        }
+        return dots == 3;
+    }
+
+    // Resolve um nome (DNS / hosts) para IPv4 "a.b.c.d" via getaddrinfo.
+    // Retorna "" se nao resolver. IPs literais voltam inalterados.
+    vein resolve(host: obsidian) -> obsidian {
+        fracture {
+            if (is_ipv4(host)) { return host; }
+            wsa_start();
+            forge hints: *stone = ofs_alloc(48);
+            forge h1: *stone = fault_step(hints, 1);
+            fracture {
+                *hints = 2 << 32;
+                *h1 = 1;
+            }
+            forge res: *stone = ofs_alloc(8);
+            if (getaddrinfo(host, null, hints, res) != 0) { return ""; }
+            forge ai = 0;
+            fracture {
+                ai = *res;
+            }
+            if (ai == 0) { return ""; }
+            // struct addrinfo no Win64: ai_addrlen em +16, ai_canonname em +24,
+            // ai_addr em +32. Sem AI_CANONNAME o canonname e NULL, entao:
+            // +24 se nao-nulo, senao +32 (mesma regra do net.ofs).
+            forge pa: *stone = fault_step(ai as *stone, 3);
+            forge pb: *stone = fault_step(ai as *stone, 4);
+            forge sa = 0;
+            fracture {
+                sa = *pa;
+            }
+            if (sa == 0) {
+                fracture {
+                    sa = *pb;
+                }
+            }
+            forge w = 0;
+            forge psa: *stone = sa as *stone;
+            fracture {
+                w = *psa;
+            }
+            freeaddrinfo(ai as *stone);
+            forge b0 = (w >> 32) & 255;
+            forge b1 = (w >> 40) & 255;
+            forge b2 = (w >> 48) & 255;
+            forge b3 = (w >> 56) & 255;
+            return ofs_stone_to_obsidian(b0) + "." + ofs_stone_to_obsidian(b1) + "." + ofs_stone_to_obsidian(b2) + "." + ofs_stone_to_obsidian(b3);
+        }
+    }
+
+    // Tempo maximo (segundos) para conectar, enviar e receber. 0 = sem limite.
+    forge timeout_s: stone = 15;
+
+    // SO_RCVTIMEO/SO_SNDTIMEO do Winsock: DWORD em milissegundos (SOL_SOCKET = 0xffff,
+    // SO_SNDTIMEO = 0x1005, SO_RCVTIMEO = 0x1006). Nao e o struct timeval do Linux.
+    vein set_timeout(fd: stone, secs: stone) -> void {
+        if (secs <= 0) { return; }
+        fracture {
+            forge ms: *stone = ofs_alloc(8);
+            *ms = secs * 1000;
+            setsockopt(fd, 65535, 4102, ms, 4);
+            setsockopt(fd, 65535, 4101, ms, 4);
+        }
+    }
+
+    vein tcp_connect(ip: obsidian, port: stone) -> stone {
+        fracture {
+            wsa_start();
+            forge s = socket(2, 1, 0);
+            if (s < 0) {
+                return -1;
+            }
+            set_timeout(s, timeout_s);
+            forge addr: *stone = ofs_alloc(16);
+            forge port_net = htons(port) & 65535;
+            forge ip_net = inet_addr(ip) & 4294967295;
+            forge w0 = 2 + (port_net * 65536) + (ip_net * 4294967296);
+            *addr = w0;
+            forge res = connect(s, addr, 16);
+            if (res != 0) {
+                closesocket(s);
+                return -1;
+            }
+            return s;
+        }
+    }
+
+    // Envia tudo (repete ate o fim). Retorna bytes enviados ou -1 em erro.
+    vein tcp_send(fd: stone, data: obsidian) -> stone {
+        forge length = ofs_str_len(data);
+        forge sent = 0;
+        while (sent < length) {
+            forge chunk: obsidian = (((data as stone) + sent) as obsidian);
+            forge count = win_int(send(fd, chunk, length - sent, 0));
+            if (count <= 0) { return -1; }
+            sent = sent + count;
+        }
+        return sent;
+    }
+
+    vein tcp_send_bytes(fd: stone, buf: *stone, len: stone) -> stone {
+        if (buf == null || len <= 0) { return 0; }
+        fracture {
+            return win_int(send(fd, (buf as stone) as obsidian, len, 0));
+        }
+    }
+
+    // Conecta por nome ou IP (IPv4 e IPv6 via getaddrinfo AF_UNSPEC).
+    vein tcp_connect_host(host: obsidian, port: stone) -> stone {
+        fracture {
+            wsa_start();
+            forge hints: *stone = ofs_alloc(48);
+            memset(hints, 0, 48);
+            *(fault_step(hints as *i32, 2)) = 1 as i32;
+            forge res: *stone = ofs_alloc(8);
+            *res = 0;
+            forge rc = win_int(getaddrinfo(host, ofs_stone_to_obsidian(port), hints, res));
+            ofs_free(hints);
+            if (rc != 0) {
+                ofs_free(res);
+                return -1;
+            }
+            forge head = *res;
+            ofs_free(res);
+            if (head == 0) { return -1; }
+
+            forge cur = head;
+            forge chosen = -1;
+            while (cur != 0) {
+                forge ai_i32: *i32 = cur as *i32;
+                forge ai_u32: *u32 = cur as *u32;
+                forge ai_ptr: *stone = cur as *stone;
+                forge fam = (*(fault_step(ai_i32, 1))) as stone;
+                forge stype = (*(fault_step(ai_i32, 2))) as stone;
+                forge proto = (*(fault_step(ai_i32, 3))) as stone;
+                forge alen = (*(fault_step(ai_u32, 4))) as stone;
+                forge sa = *(fault_step(ai_ptr, 3));
+                if (sa == 0) { sa = *(fault_step(ai_ptr, 4)); }
+                if (sa != 0 && alen > 0) {
+                    forge s = socket(fam, stype, proto);
+                    if (s >= 0 && s != (0 - 1)) {
+                        set_timeout(s, timeout_s);
+                        if (win_int(connect(s, sa as *stone, alen)) == 0) {
+                            chosen = s;
+                            break;
+                        }
+                        closesocket(s);
+                    }
+                }
+                cur = *(fault_step(ai_ptr, 5));
+            }
+            freeaddrinfo(head as *stone);
+            return chosen;
+        }
+    }
+
+    vein tcp_recv(fd: stone, max_len: stone) -> obsidian {
+        forge buf: obsidian = null;
+        fracture { buf = ofs_alloc(max_len + 1) as obsidian; }
+        forge n = win_int(recv(fd, buf, max_len, 0));
+        if (n <= 0) {
+            return "";
+        }
+        return buf;
+    }
+
+    // Tamanho em bytes do ultimo recv_all.
+    forge last_len: stone = 0;
+
+    // Recebe ate o fim da conexao em um buffer binario (seguro para bytes
+    // zero). O buffer termina com um NUL extra.
+    vein recv_all(fd: stone) -> *stone {
+        fracture {
+            forge cap = 65536;
+            forge buf: *stone = ofs_alloc(cap + 1);
+            forge len = 0;
+            while (true) {
+                if (cap - len < 16384) {
+                    forge ncap = cap * 2;
+                    forge nb: *stone = ofs_alloc(ncap + 1);
+                    memcpy(nb, buf, len);
+                    ofs_free(buf);
+                    buf = nb;
+                    cap = ncap;
+                }
+                forge n = win_int(recv(fd, (((buf as stone) + len) as obsidian), cap - len, 0));
+                if (n <= 0) { break; }
+                len = len + n;
+            }
+            last_len = len;
+            return buf;
+        }
+    }
+
+    vein tcp_close(fd: stone) -> void {
+        closesocket(fd);
+    }
+
+    vein tcp_listen(port: stone, backlog: stone) -> stone {
+        fracture {
+            wsa_start();
+            forge s = socket(2, 1, 6);
+            if (s < 0) {
+                return -1;
+            }
+            forge addr: *stone = ofs_alloc(16);
+            forge port_net = htons(port) & 65535;
+            forge w0 = 2 + (port_net * 65536);
+            *addr = w0;
+            forge b_res = bind(s, addr, 16);
+            if (b_res != 0) {
+                closesocket(s);
+                return -1;
+            }
+            forge l_res = listen(s, backlog);
+            if (l_res != 0) {
+                closesocket(s);
+                return -1;
+            }
+            return s;
+        }
+    }
+
+    vein tcp_accept(server_fd: stone) -> stone {
+        fracture {
+            forge client_addr: *stone = ofs_alloc(16);
+            forge len_ptr: *stone = ofs_alloc(8);
+            *len_ptr = 16;
+            return accept(server_fd, client_addr, len_ptr);
+        }
+    }
+}

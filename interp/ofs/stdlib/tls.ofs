@@ -1,0 +1,206 @@
+// OFS Standard Library — TLS Module (OpenSSL carregado em execucao via dlopen)
+// Nao exige -lssl/-lcrypto no link.
+//
+//   forge fd = net.tcp_connect_host("example.org", 443)
+//   forge s = tls.connect(fd, "example.org")      // null se falhar
+//   tls.send(s, "GET / HTTP/1.0\r\nHost: example.org\r\n\r\n")
+//   forge buf = tls.recv_all(s)                    // tls.last_len bytes
+//   tls.close(s)
+
+claim rift, abyss
+
+// F3: dlsym com o identificador (inteiro) como ponteiro: o `as *stone` so vale dentro de fracture
+vein _tls_dl(h: stone, name: obsidian) -> *stone {
+    fracture { return dlsym(h as *stone, name); }
+}
+
+// dlopen/dlsym e memcpy vem do cabecalho do sistema (xenolith), nao de declaracao a mao
+attach {xenolith:dlfcn.h}
+attach {xenolith:string.h}
+
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein ofs_str_len(s: obsidian) -> stone
+
+namespace tls {
+    forge _lib: stone = 0;
+    forge _tried: bool = false;
+    forge _ctx: *stone = null;
+    forge last_error: obsidian = "";
+    forge last_len: stone = 0;
+
+    forge _p_method: stone = 0;
+    forge _p_ctx_new: stone = 0;
+    forge _p_ctx_def_verify: stone = 0;
+    forge _p_ctx_set_verify: stone = 0;
+    forge _p_ssl_new: stone = 0;
+    forge _p_ssl_set_fd: stone = 0;
+    forge _p_ssl_ctrl: stone = 0;
+    forge _p_ssl_set1_host: stone = 0;
+    forge _p_ssl_connect: stone = 0;
+    forge _p_ssl_write: stone = 0;
+    forge _p_ssl_read: stone = 0;
+    forge _p_ssl_shutdown: stone = 0;
+    forge _p_ssl_free: stone = 0;
+    forge _p_ssl_verify_res: stone = 0;
+    forge _p_x509_err: stone = 0;
+
+    abyss vein _load() -> bool {
+        if (_tried) { return _lib != 0 && _p_method != 0; }
+        _tried = true;
+        _lib = dlopen("libssl.so.3", 258);
+        if (_lib == 0) { _lib = dlopen("libssl.so.1.1", 258); }
+        if (_lib == 0) { _lib = dlopen("libssl.so", 258); }
+        if (_lib == 0) { _lib = dlopen("libssl.dylib", 258); }
+        if (_lib == 0) {
+            last_error = "OpenSSL (libssl) indisponivel";
+            return false;
+        }
+        _p_method = _tls_dl(_lib, "TLS_client_method");
+        _p_ctx_new = _tls_dl(_lib, "SSL_CTX_new");
+        _p_ctx_def_verify = _tls_dl(_lib, "SSL_CTX_set_default_verify_paths");
+        _p_ctx_set_verify = _tls_dl(_lib, "SSL_CTX_set_verify");
+        _p_ssl_new = _tls_dl(_lib, "SSL_new");
+        _p_ssl_set_fd = _tls_dl(_lib, "SSL_set_fd");
+        _p_ssl_ctrl = _tls_dl(_lib, "SSL_ctrl");
+        _p_ssl_set1_host = _tls_dl(_lib, "SSL_set1_host");
+        _p_ssl_connect = _tls_dl(_lib, "SSL_connect");
+        _p_ssl_write = _tls_dl(_lib, "SSL_write");
+        _p_ssl_read = _tls_dl(_lib, "SSL_read");
+        _p_ssl_shutdown = _tls_dl(_lib, "SSL_shutdown");
+        _p_ssl_free = _tls_dl(_lib, "SSL_free");
+        _p_ssl_verify_res = _tls_dl(_lib, "SSL_get_verify_result");
+        _p_x509_err = _tls_dl(_lib, "X509_verify_cert_error_string");
+        if (_p_method == 0 || _p_ctx_new == 0 || _p_ssl_new == 0 || _p_ssl_connect == 0 ||
+            _p_ssl_write == 0 || _p_ssl_read == 0 || _p_ssl_free == 0) {
+            last_error = "simbolos do OpenSSL ausentes";
+            return false;
+        }
+        return true;
+    }
+
+    vein available() -> bool {
+        return _load();
+    }
+
+    vein _init() -> bool {
+        if (_ctx != null) { return true; }
+        if (!_load()) { return false; }
+        abyss {
+            forge f_method = _p_method as vein() -> *stone;
+            forge f_ctx_new = _p_ctx_new as vein(*stone) -> *stone;
+            _ctx = f_ctx_new(f_method());
+            if (_ctx == null) {
+                last_error = "SSL_CTX_new falhou";
+                return false;
+            }
+            if (_p_ctx_def_verify != 0) {
+                forge f_def = _p_ctx_def_verify as vein(*stone) -> stone;
+                f_def(_ctx);
+            }
+            if (_p_ctx_set_verify != 0) {
+                forge f_sv = _p_ctx_set_verify as vein(*stone, stone, *stone) -> void;
+                f_sv(_ctx, 1, null);
+            }
+            return true;
+        }
+    }
+
+    vein connect(fd: stone, host: obsidian) -> *stone {
+        last_error = "";
+        if (!_init()) { return null; }
+        abyss {
+            forge f_new = _p_ssl_new as vein(*stone) -> *stone;
+            forge f_sfd = _p_ssl_set_fd as vein(*stone, stone) -> stone;
+            forge f_con = _p_ssl_connect as vein(*stone) -> stone;
+            forge f_free = _p_ssl_free as vein(*stone) -> void;
+            forge ssl = f_new(_ctx);
+            if (ssl == null) {
+                last_error = "SSL_new falhou";
+                return null;
+            }
+            f_sfd(ssl, fd);
+            if (_p_ssl_ctrl != 0) {
+                forge f_ctrl = _p_ssl_ctrl as vein(*stone, stone, stone, obsidian) -> stone;
+                f_ctrl(ssl, 55, 0, host);
+            }
+            if (_p_ssl_set1_host != 0) {
+                forge f_host = _p_ssl_set1_host as vein(*stone, obsidian) -> stone;
+                f_host(ssl, host);
+            }
+            if (f_con(ssl) != 1) {
+                forge vr = 0;
+                if (_p_ssl_verify_res != 0) {
+                    forge f_vr = _p_ssl_verify_res as vein(*stone) -> stone;
+                    vr = f_vr(ssl);
+                }
+                if (vr != 0 && _p_x509_err != 0) {
+                    forge f_es = _p_x509_err as vein(stone) -> obsidian;
+                    last_error = f_es(vr);
+                } else {
+                    last_error = "falha no handshake TLS";
+                }
+                f_free(ssl);
+                return null;
+            }
+            return ssl;
+        }
+    }
+
+    vein send_bytes(ssl: *stone, buf: *stone, len: stone) -> stone {
+        if (ssl == null || buf == null || len <= 0 || _p_ssl_write == 0) { return 0; }
+        abyss {
+            forge f_wr = _p_ssl_write as vein(*stone, obsidian, stone) -> stone;
+            return f_wr(ssl, (buf as stone) as obsidian, len);
+        }
+    }
+
+    vein send(ssl: *stone, data: obsidian) -> stone {
+        if (ssl == null || _p_ssl_write == 0) { return 0; }
+        abyss {
+            forge f_wr = _p_ssl_write as vein(*stone, obsidian, stone) -> stone;
+            return f_wr(ssl, data, ofs_str_len(data));
+        }
+    }
+
+    vein recv_all(ssl: *stone) -> *stone {
+        if (ssl == null || _p_ssl_read == 0) { last_len = 0; return null; }
+        abyss {
+            forge f_rd = _p_ssl_read as vein(*stone, obsidian, stone) -> stone;
+            forge cap = 65536;
+            forge buf: *stone = ofs_alloc(cap + 1);
+            forge len = 0;
+            while (true) {
+                if (cap - len < 16384) {
+                    forge ncap = cap * 2;
+                    forge nb: *stone = ofs_alloc(ncap + 1);
+                    memcpy(nb, buf, len);
+                    ofs_free(buf);
+                    buf = nb;
+                    cap = ncap;
+                }
+                forge n = f_rd(ssl, (((buf as stone) + len) as obsidian), cap - len);
+                if (n <= 0) { break; }
+                len = len + n;
+            }
+            forge term: *u8 = ((buf as stone) + len) as *u8;
+            *term = 0 as u8;
+            last_len = len;
+            return buf;
+        }
+    }
+
+    vein close(ssl: *stone) -> void {
+        if (ssl == null) { return; }
+        abyss {
+            if (_p_ssl_shutdown != 0) {
+                forge f_sh = _p_ssl_shutdown as vein(*stone) -> stone;
+                f_sh(ssl);
+            }
+            if (_p_ssl_free != 0) {
+                forge f_fr = _p_ssl_free as vein(*stone) -> void;
+                f_fr(ssl);
+            }
+        }
+    }
+}

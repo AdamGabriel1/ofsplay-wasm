@@ -1,0 +1,117 @@
+claim rift
+
+// OFS Standard Library — fs_sys (POSIX: Linux, Android, macOS): pastas pelo sistema.
+// Camada interna do fs (attach {fs} ja traz este modulo). O Windows usa fs_sys_windows.ofs
+// (mesmo namespace e assinaturas). Funciona com e sem libc: o runtime sem libc tem
+// opendir/readdir/closedir, mkdir, rmdir, unlink, rename, access, chmod e getcwd com os
+// mesmos nomes. O unico detalhe por sistema e o struct dirent, em fs_abi*.ofs:
+// Linux e Android (dirent64) d_type em +18 e d_name em +19; macOS arm64 em +20/+21;
+// macOS x86_64 (readdir antigo, inode de 32 bits) em +6/+8.
+attach {fs_abi}
+
+rift vein _fss_mkdir(path: obsidian, mode: i32) -> i32 bind "mkdir" abi c
+rift vein _fss_rmdir(path: obsidian) -> i32 bind "rmdir" abi c
+rift vein _fss_unlink(path: obsidian) -> i32 bind "unlink" abi c
+rift vein _fss_rename(old_path: obsidian, new_path: obsidian) -> i32 bind "rename" abi c
+rift vein _fss_access(path: obsidian, mode: i32) -> i32 bind "access" abi c
+rift vein _fss_chmod(path: obsidian, mode: i32) -> i32 bind "chmod" abi c
+rift vein _fss_opendir(path: obsidian) -> *stone bind "opendir" abi c
+rift vein _fss_readdir(dir: *stone) -> *stone bind "readdir" abi c
+rift vein _fss_closedir(dir: *stone) -> i32 bind "closedir" abi c
+rift vein _fss_getcwd(buf: obsidian, size: stone) -> obsidian bind "getcwd" abi c
+extern vein getenv(name: obsidian) -> obsidian
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+
+namespace fs_sys {
+    forge SEP: obsidian = "/";
+
+    vein make_dir(path: obsidian) -> bool { return _fss_mkdir(path, 511 as i32) == 0; }
+    vein remove_dir(path: obsidian) -> bool { return _fss_rmdir(path) == 0; }
+    vein remove_file(path: obsidian) -> bool { return _fss_unlink(path) == 0; }
+    vein move(from_path: obsidian, to_path: obsidian) -> bool { return _fss_rename(from_path, to_path) == 0; }
+    vein executable(path: obsidian) -> bool { return _fss_access(path, 1 as i32) == 0; }
+    vein set_executable(path: obsidian) -> bool { return _fss_chmod(path, 493 as i32) == 0; }
+
+    vein is_dir(path: obsidian) -> bool {
+        forge d = _fss_opendir(path);
+        if (d == null) { return false; }
+        _fss_closedir(d);
+        return true;
+    }
+
+    // byte em p + off
+    vein _byte(p: *stone, off: stone) -> stone {
+        fracture { return *(((p as stone) + off) as *u8) as stone; }
+        return 0;
+    }
+
+    // copia o texto C em p + off (o buffer do readdir e reaproveitado na proxima chamada)
+    vein _cstr(p: *stone, off: stone) -> obsidian {
+        forge n = 0;
+        while (_byte(p, off + n) != 0) { n++; }
+        forge buf: *stone = ofs_alloc(n + 1);
+        fracture {
+            forge i = 0;
+            while (i < n) {
+                *(((buf as stone) + i) as *u8) = *(((p as stone) + off + i) as *u8);
+                i++;
+            }
+            *(((buf as stone) + n) as *u8) = 0 as u8;
+            return buf as obsidian;
+        }
+        return "";
+    }
+
+    // Nomes dentro da pasta (sem "." e ".."), sem ordem definida. Pastas de verdade saem com
+    // "/" no fim (link simbolico para pasta sai sem: quem apaga em arvore nao entra nele).
+    vein entries(path: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        forge d = _fss_opendir(path);
+        if (d == null) { return out; }
+        forge noff = fs_abi.name_off();
+        forge toff = fs_abi.type_off();
+        while (true) {
+            forge e = _fss_readdir(d);
+            if (e == null) { break; }
+            forge nome = _cstr(e, noff);
+            if (ofs_str_eq(nome, ".") || ofs_str_eq(nome, "..")) { continue; }
+            forge t = _byte(e, toff);
+            // DT_DIR = 4; DT_UNKNOWN = 0 (alguns sistemas de arquivos): pergunta ao opendir
+            if (t == 4 || (t == 0 && is_dir(path + "/" + nome))) {
+                ofs_array_push(out, nome + "/");
+            } else {
+                ofs_array_push(out, nome);
+            }
+        }
+        _fss_closedir(d);
+        return out;
+    }
+
+    vein cwd() -> obsidian {
+        forge mem: *stone = ofs_alloc(4097);
+        forge buf: obsidian = "";
+        fracture { buf = mem as obsidian; }
+        forge r = _fss_getcwd(buf, 4096);
+        if (r == null) { return "."; }
+        return r;
+    }
+
+    vein temp_base() -> obsidian {
+        forge t = getenv("TMPDIR");
+        if (t != null && ofs_str_len(t) > 0) {
+            if (ofs_str_char_at(t, ofs_str_len(t) - 1) == 47) { return ofs_str_substr(t, 0, ofs_str_len(t) - 1); }
+            return t;
+        }
+        return "/tmp";
+    }
+
+    // caminho absoluto?
+    vein is_abs(path: obsidian) -> bool {
+        return ofs_str_len(path) > 0 && ofs_str_char_at(path, 0) == 47;
+    }
+
+    // separador de PATH
+    vein path_sep() -> obsidian { return ":"; }
+    vein exe_suffixes() -> Array<obsidian> { return [""]; }
+}

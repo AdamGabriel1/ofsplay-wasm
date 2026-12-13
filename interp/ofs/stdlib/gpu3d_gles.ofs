@@ -1,0 +1,519 @@
+// OFS Standard Library — gpu3d_gles: backend 3D sobre o OpenGL ES 3 (fase G5).
+//
+// Usa o contexto que ofs/stdlib/gpu_gles.ofs ja abriu (um por processo) e NAO
+// edita o gpu_gles: as funcoes GL que o 3D precisa (VAO, VBO/IBO, FBO com
+// profundidade, texturas, uniforms, glBlitFramebuffer) vem por eglGetProcAddress
+// / dlsym aqui mesmo. So usa a API publica do gpu_gles: flush, use_shader,
+// shader, width, height, ok, begin/end, e o nome das texturas (_tex_name).
+//
+// Estado (para o 2D continuar funcionando depois de um quadro 3D):
+//   - o 3D desenha num FBO proprio (cor RGBA8 + profundidade DEPTH_COMPONENT24);
+//   - ao terminar, blita a cor para o alvo que estava ligado ao comeco do
+//     quadro (o FBO do gpu_gles no headless, o framebuffer 0 na janela);
+//   - restaura GL_ARRAY_BUFFER, desliga o teste de profundidade, religa o blend
+//     e volta ao programa 2D (gpu_gles.use_shader(0)).
+// Os meshes usam VAO proprio (o 2D fica no VAO padrao).
+//
+// Uso (normalmente via gpu3d.ofs):
+//   gpu3d_gles.mesh_upload(id, vaddr, nv, iaddr, ni) -> vao (0 = erro)
+//   gpu3d_gles.begin(w, h) -> bool      (depois de gpu_gles.begin)
+//   gpu3d_gles.clear(r, g, b)           (cor 0..1 + profundidade 1)
+//   gpu3d_gles.draw(vao, ni, mvp, nm, tex, luz, amb, dif, rgb)
+//   gpu3d_gles.end() -> bool            (blita e restaura; antes de gpu_gles.end)
+//   gpu3d_gles.texture_rgba(w, h, pixels) -> nome GL (RGBA8, bytes R,G,B,A)
+//
+// Limites: um contexto por processo; o FBO 3D e refeito se o tamanho mudar;
+// sem glDelete (os objetos GL vivem ate o fim do processo).
+
+claim rift, abyss
+
+// F3: dlsym com o identificador (inteiro) como ponteiro: o `as *stone` so vale dentro de fracture
+vein _gpu3dgl_dl(h: stone, name: obsidian) -> *stone {
+    fracture { return dlsym(h as *stone, name); }
+}
+
+attach {gpu_gles}
+
+extern vein dlopen(path: obsidian, flags: i32) -> *stone
+extern vein dlsym(handle: *stone, name: obsidian) -> *stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_set(a: Array, index: stone, value: stone) -> void
+extern vein ofs_array_push(a: Array, value: stone) -> void
+
+namespace gpu3d_gles {
+    // Constantes GL (GLES 3.0)
+    forge GL_TRIANGLES: stone = 4;
+    forge GL_DEPTH_TEST: stone = 2929;
+    forge GL_BLEND: stone = 3042;
+    forge GL_LESS: stone = 513;
+    forge GL_ARRAY_BUFFER: stone = 34962;
+    forge GL_ELEMENT_ARRAY_BUFFER: stone = 34963;
+    forge GL_STATIC_DRAW: stone = 35044;
+    forge GL_FLOAT: stone = 5126;
+    forge GL_UNSIGNED_INT: stone = 5125;
+    forge GL_UNSIGNED_BYTE: stone = 5121;
+    forge GL_FRAMEBUFFER: stone = 36160;
+    forge GL_READ_FRAMEBUFFER: stone = 36008;
+    forge GL_DRAW_FRAMEBUFFER: stone = 36009;
+    forge GL_FRAMEBUFFER_BINDING: stone = 36006;
+    forge GL_FRAMEBUFFER_COMPLETE: stone = 36053;
+    forge GL_RENDERBUFFER: stone = 36161;
+    forge GL_COLOR_ATTACHMENT0: stone = 36064;
+    forge GL_DEPTH_ATTACHMENT: stone = 36096;
+    forge GL_RGBA8: stone = 32856;
+    forge GL_RGBA: stone = 6408;
+    forge GL_DEPTH_COMPONENT24: stone = 33190;
+    forge GL_ARRAY_BUFFER_BINDING: stone = 34964;
+    forge GL_COLOR_BUFFER_BIT: stone = 16384;
+    forge GL_DEPTH_BUFFER_BIT: stone = 256;
+    forge GL_TEXTURE_2D: stone = 3553;
+    forge GL_TEXTURE_MIN_FILTER: stone = 10241;
+    forge GL_TEXTURE_MAG_FILTER: stone = 10240;
+    forge GL_TEXTURE_WRAP_S: stone = 10242;
+    forge GL_TEXTURE_WRAP_T: stone = 10243;
+    forge GL_CLAMP_TO_EDGE: stone = 33071;
+    forge GL_NEAREST: stone = 9728;
+    forge GL_UNPACK_ALIGNMENT: stone = 3317;
+    forge GL_VERTEX_SHADER: stone = 35633;
+    forge GL_FRAGMENT_SHADER: stone = 35632;
+    forge GL_VIEWPORT: stone = 2978;
+    forge VERT_BYTES: stone = 32;     // 3 pos + 3 normal + 2 uv (f32)
+
+    forge _ok: bool = false;
+    forge _crack: obsidian = "";
+    forge _egl_h: stone = 0;
+    forge _gles_h: stone = 0;
+    forge _egpa: stone = 0;          // eglGetProcAddress
+    forge _loaded: bool = false;
+    forge _tmp: stone = 0;           // 64 bytes de trabalho (inteiros de saida)
+    forge _mat_a: stone = 0;         // 16 f32 (mvp)
+    forge _mat_b: stone = 0;         // 16 f32 (normal)
+    forge _vec: stone = 0;           // 4 f32 (luz), 4 f32 (cor)
+    forge _fbo: stone = 0;
+    forge _rb_color: stone = 0;
+    forge _rb_depth: stone = 0;
+    forge _fw: stone = 0;
+    forge _fh: stone = 0;
+    forge _saved_fb: stone = 0;
+    forge _saved_vbo: stone = 0;
+    forge _prog: stone = 0;
+    forge _u_mvp: stone = -1;
+    forge _u_nm: stone = -1;
+    forge _u_luz: stone = -1;
+    forge _u_amb: stone = -1;
+    forge _u_dif: stone = -1;
+    forge _u_cor: stone = -1;
+    forge _u_tex: stone = -1;
+    forge _in_pass: bool = false;
+    forge _vaos: Array<stone> = [];
+    forge _white: stone = 0;
+
+    // Ponteiros das funcoes GL (0 = ausente)
+    forge _pGenBuffers: stone = 0;
+    forge _pBindBuffer: stone = 0;
+    forge _pBufferData: stone = 0;
+    forge _pGenVertexArrays: stone = 0;
+    forge _pBindVertexArray: stone = 0;
+    forge _pEnableAttrib: stone = 0;
+    forge _pAttribPointer: stone = 0;
+    forge _pGenFramebuffers: stone = 0;
+    forge _pBindFramebuffer: stone = 0;
+    forge _pGenRenderbuffers: stone = 0;
+    forge _pBindRenderbuffer: stone = 0;
+    forge _pRenderbufferStorage: stone = 0;
+    forge _pFramebufferRenderbuffer: stone = 0;
+    forge _pCheckFramebufferStatus: stone = 0;
+    forge _pGenTextures: stone = 0;
+    forge _pBindTexture: stone = 0;
+    forge _pTexImage2D: stone = 0;
+    forge _pTexParameteri: stone = 0;
+    forge _pPixelStorei: stone = 0;
+    forge _pGetUniformLocation: stone = 0;
+    forge _pUniformMatrix4fv: stone = 0;
+    forge _pUniform3f: stone = 0;
+    forge _pUniform1f: stone = 0;
+    forge _pDrawElements: stone = 0;
+    forge _pEnable: stone = 0;
+    forge _pDisable: stone = 0;
+    forge _pDepthFunc: stone = 0;
+    forge _pClear: stone = 0;
+    forge _pClearColor: stone = 0;
+    forge _pClearDepthf: stone = 0;
+    forge _pBlitFramebuffer: stone = 0;
+    forge _pGetIntegerv: stone = 0;
+    forge _pViewport: stone = 0;
+
+    // ------------------------------------------------------------------
+    // Carga das funcoes
+    // ------------------------------------------------------------------
+
+    abyss vein _fn(name: obsidian) -> stone {
+        forge a: stone = 0;
+        if (_egpa != 0) {
+            forge gp = _egpa as vein(obsidian) -> stone;
+            a = gp(name);
+        }
+        if (a == 0) { a = _gpu3dgl_dl(_gles_h, name); }
+        return a;
+    }
+
+    abyss vein _wf(addr: stone, i: stone, v: crystal) -> void {
+        forge p: *f32 = (addr + i * 4) as *f32;
+        *p = v as f32;
+    }
+
+    abyss vein _wu32(addr: stone, i: stone, v: stone) -> void {
+        forge p: *u32 = (addr + i * 4) as *u32;
+        *p = v as u32;
+    }
+
+    abyss vein _r32(addr: stone, i: stone) -> stone {
+        forge p: *i32 = (addr + i * 4) as *i32;
+        forge v: i32 = *p;
+        return v as stone;
+    }
+
+    // Chamadas GL por tipo de assinatura (todos os argumentos inteiros/ponteiro)
+    abyss vein _c1(fp: stone, a: stone) -> void {
+        forge f = fp as vein(stone) -> void;
+        f(a);
+    }
+
+    abyss vein _c2(fp: stone, a: stone, b: stone) -> void {
+        forge f = fp as vein(stone, stone) -> void;
+        f(a, b);
+    }
+
+    abyss vein _c3(fp: stone, a: stone, b: stone, c: stone) -> void {
+        forge f = fp as vein(stone, stone, stone) -> void;
+        f(a, b, c);
+    }
+
+    abyss vein _c4(fp: stone, a: stone, b: stone, c: stone, d: stone) -> void {
+        forge f = fp as vein(stone, stone, stone, stone) -> void;
+        f(a, b, c, d);
+    }
+
+    abyss vein _c5(fp: stone, a: stone, b: stone, c: stone, d: stone, e: stone) -> void {
+        forge f = fp as vein(stone, stone, stone, stone, stone) -> void;
+        f(a, b, c, d, e);
+    }
+
+    abyss vein _c6(fp: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g: stone) -> void {
+        forge f = fp as vein(stone, stone, stone, stone, stone, stone) -> void;
+        f(a, b, c, d, e, g);
+    }
+
+    abyss vein _c9(fp: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g: stone, h: stone, i: stone, j: stone) -> void {
+        forge f = fp as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone) -> void;
+        f(a, b, c, d, e, g, h, i, j);
+    }
+
+    abyss vein _c10(fp: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g: stone, h: stone, i: stone, j: stone, k: stone) -> void {
+        forge f = fp as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone, stone) -> void;
+        f(a, b, c, d, e, g, h, i, j, k);
+    }
+
+    abyss vein _uloc(prog: stone, name: obsidian) -> stone {
+        forge f = _pGetUniformLocation as vein(stone, obsidian) -> stone;
+        return f(prog, name);
+    }
+
+    abyss vein _c_status(fp: stone, a: stone) -> stone {
+        forge f = fp as vein(stone) -> stone;
+        return f(a);
+    }
+
+    abyss vein _u3(loc: stone, a: crystal, b: crystal, c: crystal) -> void {
+        forge f = _pUniform3f as vein(stone, f32, f32, f32) -> void;
+        f(loc, a as f32, b as f32, c as f32);
+    }
+
+    abyss vein _u1(loc: stone, a: crystal) -> void {
+        forge f = _pUniform1f as vein(stone, f32) -> void;
+        f(loc, a as f32);
+    }
+
+    abyss vein _clear_color(r: crystal, g: crystal, b: crystal) -> void {
+        forge f = _pClearColor as vein(f32, f32, f32, f32) -> void;
+        f(r as f32, g as f32, b as f32, 1.0 as f32);
+    }
+
+    abyss vein _clear_depth() -> void {
+        forge f = _pClearDepthf as vein(f32) -> void;
+        f(1.0 as f32);
+    }
+
+    // Carrega as bibliotecas e as funcoes (uma vez). false = sem EGL/GLES.
+    vein _carregar() -> bool {
+        if (_loaded) { return true; }
+        if (!gpu_gles.ok()) { return false; }
+        abyss {
+            _egl_h = dlopen("libEGL.so.1", 258);
+            if (_egl_h == 0) { _egl_h = dlopen("libEGL.so", 258); }
+            _gles_h = dlopen("libGLESv2.so.2", 258);
+            if (_gles_h == 0) { _gles_h = dlopen("libGLESv2.so", 258); }
+            if (_egl_h != 0) { _egpa = _gpu3dgl_dl(_egl_h, "eglGetProcAddress"); }
+            _tmp = ofs_alloc(64) as stone;
+            _mat_a = ofs_alloc(64) as stone;
+            _mat_b = ofs_alloc(64) as stone;
+            _vec = ofs_alloc(32) as stone;
+            _pGenBuffers = _fn("glGenBuffers");
+            _pBindBuffer = _fn("glBindBuffer");
+            _pBufferData = _fn("glBufferData");
+            _pGenVertexArrays = _fn("glGenVertexArrays");
+            _pBindVertexArray = _fn("glBindVertexArray");
+            _pEnableAttrib = _fn("glEnableVertexAttribArray");
+            _pAttribPointer = _fn("glVertexAttribPointer");
+            _pGenFramebuffers = _fn("glGenFramebuffers");
+            _pBindFramebuffer = _fn("glBindFramebuffer");
+            _pGenRenderbuffers = _fn("glGenRenderbuffers");
+            _pBindRenderbuffer = _fn("glBindRenderbuffer");
+            _pRenderbufferStorage = _fn("glRenderbufferStorage");
+            _pFramebufferRenderbuffer = _fn("glFramebufferRenderbuffer");
+            _pCheckFramebufferStatus = _fn("glCheckFramebufferStatus");
+            _pGenTextures = _fn("glGenTextures");
+            _pBindTexture = _fn("glBindTexture");
+            _pTexImage2D = _fn("glTexImage2D");
+            _pTexParameteri = _fn("glTexParameteri");
+            _pPixelStorei = _fn("glPixelStorei");
+            _pGetUniformLocation = _fn("glGetUniformLocation");
+            _pUniformMatrix4fv = _fn("glUniformMatrix4fv");
+            _pUniform3f = _fn("glUniform3f");
+            _pUniform1f = _fn("glUniform1f");
+                        _pDrawElements = _fn("glDrawElements");
+            _pEnable = _fn("glEnable");
+            _pDisable = _fn("glDisable");
+            _pDepthFunc = _fn("glDepthFunc");
+            _pClear = _fn("glClear");
+            _pClearColor = _fn("glClearColor");
+            _pClearDepthf = _fn("glClearDepthf");
+            _pBlitFramebuffer = _fn("glBlitFramebuffer");
+            _pGetIntegerv = _fn("glGetIntegerv");
+            _pViewport = _fn("glViewport");
+        }
+        if (_pGenVertexArrays == 0 || _pBlitFramebuffer == 0 || _pUniformMatrix4fv == 0 || _pClearDepthf == 0) {
+            _crack = "gpu3d: funcoes GLES 3 ausentes";
+            return false;
+        }
+        _loaded = true;
+        return true;
+    }
+
+    // Programa 3D (GLSL ES 3.00): Lambert + ambiente, textura, cor
+    forge _VS3: obsidian = "#version 300 es\nlayout(location = 0) in vec3 a_pos;\nlayout(location = 1) in vec3 a_nrm;\nlayout(location = 2) in vec2 a_uv;\nuniform mat4 u_mvp;\nuniform mat4 u_nm;\nout vec3 v_nrm;\nout vec2 v_uv;\nvoid main() {\n    gl_Position = u_mvp * vec4(a_pos, 1.0);\n    v_nrm = mat3(u_nm) * a_nrm;\n    v_uv = a_uv;\n}\n";
+    forge _FS3: obsidian = "#version 300 es\nprecision mediump float;\nin vec3 v_nrm;\nin vec2 v_uv;\nuniform sampler2D u_tex;\nuniform vec3 u_luz;\nuniform float u_amb;\nuniform float u_dif;\nuniform vec3 u_cor;\nout vec4 o_cor;\nvoid main() {\n    vec3 n = normalize(v_nrm);\n    float l = max(dot(n, normalize(u_luz)), 0.0);\n    vec4 t = texture(u_tex, v_uv) * vec4(u_cor, 1.0);\n    o_cor = vec4(t.rgb * (u_amb + u_dif * l), t.a);\n}\n";
+
+    // Cria o programa e o FBO de tamanho w x h (refaz o FBO se o tamanho mudou)
+    vein _preparar(w: stone, h: stone) -> bool {
+        if (!_carregar()) { return false; }
+        if (_prog == 0) {
+            _prog = gpu_gles.shader(_VS3, _FS3);
+            if (_prog == 0) {
+                _crack = gpu_gles.crack();
+                return false;
+            }
+            abyss {
+                _u_mvp = _uloc(_prog, "u_mvp");
+                _u_nm = _uloc(_prog, "u_nm");
+                _u_luz = _uloc(_prog, "u_luz");
+                _u_amb = _uloc(_prog, "u_amb");
+                _u_dif = _uloc(_prog, "u_dif");
+                _u_cor = _uloc(_prog, "u_cor");
+                _u_tex = _uloc(_prog, "u_tex");
+            }
+        }
+        if (_fbo != 0 && _fw == w && _fh == h) { return true; }
+        abyss {
+            forge t = _tmp;
+            _c2(_pGenRenderbuffers, 1, t);
+            _rb_color = _r32(t, 0);
+            _c2(_pBindRenderbuffer, GL_RENDERBUFFER, _rb_color);
+            _c4(_pRenderbufferStorage, GL_RENDERBUFFER, GL_RGBA8, w, h);
+            _c2(_pGenRenderbuffers, 1, t);
+            _rb_depth = _r32(t, 0);
+            _c2(_pBindRenderbuffer, GL_RENDERBUFFER, _rb_depth);
+            _c4(_pRenderbufferStorage, GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+            _c2(_pGenFramebuffers, 1, t);
+            _fbo = _r32(t, 0);
+            _c2(_pBindFramebuffer, GL_FRAMEBUFFER, _fbo);
+            _c4(_pFramebufferRenderbuffer, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, _rb_color);
+            _c4(_pFramebufferRenderbuffer, GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, _rb_depth);
+        }
+        forge st: stone = 0;
+        abyss {
+            st = _c_status(_pCheckFramebufferStatus, GL_FRAMEBUFFER);
+        }
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            _crack = "gpu3d: FBO com profundidade incompleto";
+            return false;
+        }
+        _fw = w;
+        _fh = h;
+        return true;
+    }
+
+    // Nome GL de uma textura RGBA8 (bytes R,G,B,A por pixel, linha 0 = topo). 0 = erro.
+    vein texture_rgba(w: stone, h: stone, pixels: stone) -> stone {
+        if (!_carregar()) { return 0; }
+        forge name: stone = 0;
+        abyss {
+            _c2(_pGenTextures, 1, _tmp);
+            name = _r32(_tmp, 0);
+            _c2(_pBindTexture, GL_TEXTURE_2D, name);
+            _c2(_pPixelStorei, GL_UNPACK_ALIGNMENT, 1);
+            _c3(_pTexParameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            _c3(_pTexParameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            _c3(_pTexParameteri, GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            _c3(_pTexParameteri, GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            _c9(_pTexImage2D, GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        }
+        return name;
+    }
+
+    // Envia vertices (nv * 32 bytes) e indices u32 (ni) de um mesh: VAO + VBO + IBO.
+    // Guarda o VAO no indice `id` do mesh. Devolve o VAO (0 = erro).
+    vein mesh_upload(id: stone, vaddr: stone, nv: stone, iaddr: stone, ni: stone) -> stone {
+        if (!_carregar()) { return 0; }
+        forge vao: stone = 0;
+        forge vbo: stone = 0;
+        forge ibo: stone = 0;
+        abyss {
+            _c2(_pGenVertexArrays, 1, _tmp);
+            vao = _r32(_tmp, 0);
+            _c1(_pBindVertexArray, vao);
+            _c2(_pGenBuffers, 1, _tmp);
+            vbo = _r32(_tmp, 0);
+            _c2(_pGenBuffers, 1, _tmp);
+            ibo = _r32(_tmp, 0);
+            _c2(_pBindBuffer, GL_ARRAY_BUFFER, vbo);
+            _c4(_pBufferData, GL_ARRAY_BUFFER, nv * VERT_BYTES, vaddr, GL_STATIC_DRAW);
+            _c2(_pBindBuffer, GL_ELEMENT_ARRAY_BUFFER, ibo);
+            _c4(_pBufferData, GL_ELEMENT_ARRAY_BUFFER, ni * 4, iaddr, GL_STATIC_DRAW);
+            _c1(_pEnableAttrib, 0);
+            _c6(_pAttribPointer, 0, 3, GL_FLOAT, 0, VERT_BYTES, 0);
+            _c1(_pEnableAttrib, 1);
+            _c6(_pAttribPointer, 1, 3, GL_FLOAT, 0, VERT_BYTES, 12);
+            _c1(_pEnableAttrib, 2);
+            _c6(_pAttribPointer, 2, 2, GL_FLOAT, 0, VERT_BYTES, 24);
+            _c1(_pBindVertexArray, 0);
+        }
+        while (ofs_array_len(_vaos) <= id) { ofs_array_push(_vaos, 0); }
+        ofs_array_set(_vaos, id, vao);
+        return vao;
+    }
+
+    vein mesh_vao(id: stone) -> stone {
+        if (id < 0 || id >= ofs_array_len(_vaos)) { return 0; }
+        return ofs_array_get(_vaos, id);
+    }
+
+    // Textura 1x1 branca (tex 0 de gpu3d)
+    vein white() -> stone {
+        if (_white == 0) {
+            forge px: stone = 0;
+            abyss {
+                px = ofs_alloc(4) as stone;
+                _wu32(px, 0, 4294967295);
+            }
+            _white = texture_rgba(1, 1, px);
+        }
+        return _white;
+    }
+
+    // Inicia o desenho 3D no quadro atual do gpu_gles (depois de gpu_gles.begin).
+    vein begin(w: stone, h: stone) -> bool {
+        if (_in_pass) { return true; }
+        if (!gpu_gles.ok()) { return false; }
+        if (!_carregar()) { return false; }
+        gpu_gles.flush();
+        // o alvo do 2D tem de ser lido ANTES de _preparar (que liga o FBO 3D)
+        abyss {
+            _c2(_pGetIntegerv, GL_FRAMEBUFFER_BINDING, _tmp);
+            _saved_fb = _r32(_tmp, 0);
+            _c2(_pGetIntegerv, GL_ARRAY_BUFFER_BINDING, _tmp);
+            _saved_vbo = _r32(_tmp, 0);
+        }
+        if (!_preparar(w, h)) { return false; }
+        abyss {
+            _c2(_pBindFramebuffer, GL_FRAMEBUFFER, _fbo);
+            _c4(_pViewport, 0, 0, w, h);
+            _c1(_pEnable, GL_DEPTH_TEST);
+            _c1(_pDepthFunc, GL_LESS);
+            _c1(_pDisable, GL_BLEND);
+        }
+        gpu_gles.use_shader(_prog);
+        _in_pass = true;
+        return true;
+    }
+
+    // Limpa cor (0..1) e profundidade do alvo 3D
+    vein clear(r: crystal, g: crystal, b: crystal) -> void {
+        if (!_in_pass) { return; }
+        abyss {
+            _clear_color(r, g, b);
+            _clear_depth();
+            _c1(_pClear, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+    }
+
+    // Desenha um mesh (VAO de mesh_upload, ni indices). mvp/nm: Array<crystal> de 16
+    // (coluna-maior). tex: nome GL. luz: Array de 3 (direcao PARA a luz). rgb: tom 0xRRGGBB.
+    vein draw(vao: stone, ni: stone, mvp: Array<crystal>, nm: Array<crystal>, tex: stone, luz: Array<crystal>, amb: crystal, dif: crystal, rgb: stone) -> void {
+        if (!_in_pass || vao == 0) { return; }
+        abyss {
+            forge i = 0;
+            while (i < 16) {
+                _wf(_mat_a, i, mvp[i]);
+                _wf(_mat_b, i, nm[i]);
+                i = i + 1;
+            }
+            _u1(_u_amb, amb);
+            _u1(_u_dif, dif);
+            _u3(_u_luz, luz[0], luz[1], luz[2]);
+            _u3(_u_cor, ((rgb >> 16) & 255) as crystal / 255.0, ((rgb >> 8) & 255) as crystal / 255.0, (rgb & 255) as crystal / 255.0);
+            _c4(_pUniformMatrix4fv, _u_mvp, 1, 0, _mat_a);
+            _c4(_pUniformMatrix4fv, _u_nm, 1, 0, _mat_b);
+            _c2(_pBindTexture, GL_TEXTURE_2D, tex);
+            _c1(_pBindVertexArray, vao);
+            _c4(_pDrawElements, GL_TRIANGLES, ni, GL_UNSIGNED_INT, 0);
+            _c1(_pBindVertexArray, 0);
+        }
+    }
+
+    // Termina o desenho 3D: blita a cor para o alvo do quadro e restaura o estado 2D.
+    vein end() -> bool {
+        if (!_in_pass) { return false; }
+        _in_pass = false;
+        forge w = gpu_gles.width();
+        forge h = gpu_gles.height();
+        abyss {
+            _c2(_pBindFramebuffer, GL_READ_FRAMEBUFFER, _fbo);
+            _c2(_pBindFramebuffer, GL_DRAW_FRAMEBUFFER, _saved_fb);
+            _c10(_pBlitFramebuffer, 0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            _c2(_pBindFramebuffer, GL_FRAMEBUFFER, _saved_fb);
+            _c1(_pBindVertexArray, 0);
+            _c2(_pBindBuffer, GL_ARRAY_BUFFER, _saved_vbo);
+            _c1(_pDisable, GL_DEPTH_TEST);
+            _c1(_pEnable, GL_BLEND);
+            _c4(_pViewport, 0, 0, w, h);
+        }
+        gpu_gles.use_shader(0);
+        return true;
+    }
+
+    vein crack() -> obsidian { return _crack; }
+
+    // Ultimo erro do GL (glGetError) ou 0; para diagnostico dos testes
+    vein gl_error() -> stone {
+        forge f: stone = 0;
+        abyss {
+            f = _fn("glGetError");
+            forge g = f as vein() -> stone;
+            return g();
+        }
+        return 0;
+    }
+}

@@ -1,0 +1,183 @@
+claim abyss, quartz
+
+// OFS sem libc (roadmap secao 6): os nomes C que os programas chamam direto (IR gerado) e que
+// nao sao variadicos nem dependem de rede/dlopen/processo. Cada um e OFS sobre core/alloc/fmt
+// ou uma syscall. Os que faltam (variadicos printf/snprintf/sscanf; qsort/bsearch com ponteiro
+// de funcao C; sin/cos/tan; localtime_r; rede; processo; dlopen) ficam de fora de proposito:
+// o ofs build --nolibc os recusa com erro claro (ver launcher, native_link_nolibc).
+
+attach {F:core.ofs}
+attach {F:alloc.ofs}
+attach {F:fmt.ofs}
+
+// ---------------------------------------------------------------- texto
+vein puts(s: obsidian) -> stone {
+    if (s == null) {
+        _ofs_out_put("(null)" as stone, 6);
+    } else {
+        _ofs_out_put(s as stone, strlen(s));
+    }
+    _ofs_out_put("\n" as stone, 1);
+    return 1;
+}
+
+vein strchr(s: obsidian, c: i32) -> obsidian {
+    if (s == null) { return null; }
+    forge ch: stone = (c as stone) & 255;
+    forge i: stone = 0;
+    while (true) {
+        forge b: stone = _nl_byte(s as stone, i);
+        if (b == ch) { return (s as stone + i) as obsidian; }
+        if (b == 0) { return null; }
+        i = i + 1;
+    }
+    return null;
+}
+
+vein strndup(s: obsidian, n: stone) -> obsidian {
+    if (s == null) { return null; }
+    forge k: stone = 0;
+    while (k < n && _nl_byte(s as stone, k) != 0) { k = k + 1; }
+    forge r: *stone = malloc(k + 1);
+    if (r == null) { return null; }
+    memcpy(r, s as *stone, k);
+    fracture {
+        forge pz: *u8 = ((r as stone) + k) as *u8;
+        *pz = 0 as u8;
+    }
+    return r as obsidian;
+}
+
+vein strdup(s: obsidian) -> obsidian {
+    if (s == null) { return null; }
+    return strndup(s, strlen(s) + 1);
+}
+
+vein toupper(c: i32) -> i32 {
+    if (c >= 97 && c <= 122) { return c - 32; }
+    return c;
+}
+
+vein strtoll(s: obsidian, endptr: *stone, base: i32) -> stone {
+    return _ofs_nl_strtoll(s, endptr, base as stone);
+}
+
+vein strtol(s: obsidian, endptr: *stone, base: i32) -> stone {
+    return _ofs_nl_strtoll(s, endptr, base as stone);
+}
+
+vein strtod(s: obsidian, endptr: *stone) -> crystal {
+    return _ofs_nl_strtod(s, endptr);
+}
+
+vein abs(x: i32) -> i32 {
+    if (x < 0) { return -x; }
+    return x;
+}
+
+// inet_addr: "a.b.c.d" em ordem de rede (u32); INADDR_NONE (0xffffffff) se invalido
+vein inet_addr(s: obsidian) -> u32 {
+    if (s == null) { return 4294967295 as u32; }
+    forge p: stone = s as stone;
+    forge i: stone = 0;
+    forge out: stone = 0;
+    forge k: stone = 0;
+    while (k < 4) {
+        forge v: stone = 0;
+        forge digs: stone = 0;
+        forge c: stone = _nl_byte(p, i);
+        while (c >= 48 && c <= 57) {
+            v = v * 10 + (c - 48);
+            if (v > 255) { return 4294967295 as u32; }
+            digs = digs + 1;
+            i = i + 1;
+            c = _nl_byte(p, i);
+        }
+        if (digs == 0) { return 4294967295 as u32; }
+        out = out | (v << (8 * k));
+        k = k + 1;
+        if (k < 4) {
+            if (c != 46) { return 4294967295 as u32; }
+            i = i + 1;
+        }
+    }
+    if (_nl_byte(p, i) != 0) { return 4294967295 as u32; }
+    return out as u32;
+}
+
+// htons: ordem de rede (16 bits)
+vein htons(x: u16) -> u16 {
+    forge v: stone = x as stone;
+    return (((v & 255) << 8) | ((v >> 8) & 255)) as u16;
+}
+
+// ---------------------------------------------------------------- matematica (sem -lm)
+vein sqrt(x: crystal) -> crystal {
+    return _nl_sqrt(x);
+}
+
+// x * 2^e (exato enquanto nao ha subnormal/estouro)
+vein ldexp(x: crystal, e: i32) -> crystal {
+    forge n: stone = e as stone;
+    forge r: crystal = x;
+    forge f: crystal = 2.0;
+    if (n < 0) {
+        f = 0.5;
+        n = -n;
+    }
+    while (n > 0) {
+        r = r * f;
+        n = n - 1;
+    }
+    return r;
+}
+
+// parte fracionaria e inteira (em *iptr); a inteira e truncada, como a libc
+vein modf(x: crystal, iptr: *crystal) -> crystal {
+    forge ip: crystal = x;
+    if (x == x && x < 4503599627370496.0 && x > -4503599627370496.0) {
+        ip = (x as stone) as crystal;
+    }
+    if (iptr != null) {
+        fracture {
+            forge pi: *crystal = iptr as *crystal;
+            *pi = ip;
+        }
+    }
+    return x - ip;
+}
+
+// ---------------------------------------------------------------- sistema
+vein getpid() -> i32 {
+    return _sd_sc6(SYS_getpid, 0, 0, 0, 0, 0, 0) as i32;
+}
+
+vein getuid() -> u32 {
+    return _sd_sc6(SYS_getuid, 0, 0, 0, 0, 0, 0) as u32;
+}
+
+vein getrandom(buf: *stone, n: stone, flags: u32) -> stone {
+    return _nl_ret(_sd_getrandom(buf as stone, n, flags as stone));
+}
+
+vein remove(path: obsidian) -> i32 {
+    // unlinkat(AT_FDCWD, path, 0): arquivos; o remove() da libc tambem apaga diretorio vazio
+    return _nl_ret(_sd_sc6(SYS_unlinkat, -100, path as stone, 0, 0, 0, 0)) as i32;
+}
+
+vein mkdir(path: obsidian, mode: u32) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_mkdirat, -100, path as stone, mode as stone, 0, 0, 0)) as i32;
+}
+
+// fchmodat(AT_FDCWD, path, mode): a syscall nao tem o argumento de flags da funcao da libc
+vein chmod(path: obsidian, mode: u32) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_fchmodat, -100, path as stone, mode as stone, 0, 0, 0)) as i32;
+}
+
+// errno: uma celula (single thread por enquanto; L3 dara uma por thread)
+forge __nl_errno_cell: stone = 0;
+
+vein __errno_location() -> *i32 {
+    if (__nl_errno_cell == 0) { __nl_errno_cell = malloc(8) as stone; }
+    return __nl_errno_cell as *i32;
+}

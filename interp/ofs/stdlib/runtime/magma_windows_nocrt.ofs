@@ -1,0 +1,39 @@
+claim abyss, quartz, rift
+
+// Runtime Windows SEM C runtime (roadmap secao 6, L6): o mesmo papel de magma_windows.ofs, sem
+// msvcrt nem ucrt. So kernel32 (importado pelos `bind` de nocrt_win/win_sys.ofs). Fica ao lado do
+// magma_windows.ofs: este nao muda. O programa ligado com ele nao importa msvcrt/ucrt.
+// Partes do Linux reaproveitadas sem mudanca (puro OFS, sem syscall): nolibc/fmt, libm, math,
+// matrix, outlet, facet, foundation, frame, impulse, input, pulse, reservoir, sortc, prism, xen_str,
+// base_libc. Partes trocadas (nocrt_win/): arch (asm Win64 e variadicos), printf (copia com a leitura
+// posicional de Win64), libc (o resto da libc). Core e alloc entram pela variante de plataforma:
+// `attach {F:core.ofs}` e `attach {F:alloc.ofs}` (dentro dos modulos nolibc) pegam nolibc/core_windows.ofs
+// e nolibc/alloc_windows.ofs no alvo Windows (entrada, fd, saida, exit; HeapAlloc).
+
+attach {F:nocrt_win/win_arch.ofs}
+attach {F:nocrt_win/win_sys.ofs}
+attach {F:xen_sys_windows.ofs}
+attach {F:nocrt_win/win_fs.ofs}
+attach {F:nocrt_win/win_time.ofs}
+attach {F:nocrt_win/libc_win.ofs}
+attach {F:nolibc/base_libc.ofs}
+attach {F:xen_mem.ofs}
+attach {F:nolibc/xen_str.ofs}
+attach {F:nolibc/reservoir.ofs}
+attach {F:nolibc/fmt.ofs}
+attach {F:nolibc/facet.ofs}
+attach {F:nolibc/matrix.ofs}
+attach {F:nolibc/outlet.ofs}
+attach {F:nolibc/foundation.ofs}
+attach {F:nolibc/frame.ofs}
+attach {F:nolibc/impulse.ofs}
+attach {F:nolibc/prism.ofs}
+attach {F:nolibc/input.ofs}
+attach {F:nolibc/math.ofs}
+attach {F:nolibc/libm.ofs}
+attach {F:nocrt_win/printf_win.ofs}
+attach {F:nolibc/sortc.ofs}
+attach {F:nolibc/pulse.ofs}
+attach {F:plume.ofs}
+attach {F:nocrt_win/win_thread.ofs}
+attach {F:nocrt_win/win_libc.ofs}

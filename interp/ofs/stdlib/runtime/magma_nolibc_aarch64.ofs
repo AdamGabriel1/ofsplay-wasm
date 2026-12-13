@@ -1,0 +1,43 @@
+claim rift
+
+// Runtime SEM libc, AArch64 (roadmap secao 6, lote 3; o x86-64 e magma_nolibc.ofs): como magma_windows.ofs, e um arquivo de montagem
+// que troca as pecas dependentes de libc pelas variantes de ofs/stdlib/runtime/nolibc/.
+// Usado por `ofs build --nolibc` (Linux x86-64 e aarch64): o programa e ligado estatico,
+// -nostdlib, sem crt1.o, sem -lc/-lm/-pthread. O magma.ofs padrao (libc) nao muda.
+// Ja entra (lotes 3 e 4): threads (plume/conduit/clasp sobre clone + futex, thread.ofs), printf/
+// snprintf/sprintf/sscanf (printf.ofs, trampolins em arch_*.ofs), qsort/bsearch (sortc.ofs),
+// exp/log/pow/sin/cos/tan (libm.ofs, double-double, ate 1 ulp da glibc).
+// Fica de fora (erro claro no ofs build --nolibc): rede por nome e net/webserver (getaddrinfo,
+// L5), dlopen com bibliotecas que dependem da libc, process, fs, chrono, random (stdlib, L5).
+// dlopen de bibliotecas ELF sem libc: dl_elf.ofs (carregador proprio).
+
+attach {F:nolibc/arch_aarch64.ofs}
+attach {F:nolibc/core.ofs}
+attach {F:nolibc/alloc.ofs}
+attach {F:xen_mem.ofs}
+attach {F:nolibc/xen_str.ofs}
+attach {F:nolibc/xen_sys.ofs}
+attach {F:nolibc/reservoir.ofs}
+attach {F:nolibc/fmt.ofs}
+attach {F:nolibc/facet.ofs}
+attach {F:nolibc/matrix.ofs}
+attach {F:nolibc/outlet.ofs}
+attach {F:nolibc/foundation.ofs}
+attach {F:nolibc/pulse.ofs}
+attach {F:nolibc/frame.ofs}
+attach {F:nolibc/impulse.ofs}
+attach {F:nolibc/prism.ofs}
+attach {F:nolibc/input.ofs}
+attach {F:nolibc/math.ofs}
+attach {F:nolibc/libc_extra.ofs}
+attach {F:nolibc/base_libc.ofs}
+attach {F:nolibc/sock_libc.ofs}
+attach {F:nolibc/tz_libc.ofs}
+attach {F:nolibc/proc_libc.ofs}
+attach {F:nolibc/dl_elf.ofs}
+attach {F:nolibc/fs_libc.ofs}
+attach {F:nolibc/thread.ofs}
+attach {F:nolibc/printf.ofs}
+attach {F:nolibc/sortc.ofs}
+attach {F:nolibc/libm.ofs}
+attach {F:plume.ofs}

@@ -1,0 +1,50 @@
+// Driver minimo do interpretador OFS (sem fossil nem refract).
+// Mesma sequencia de ofscc.ofs (parse, check, interpreter.run), com os mesmos attach do driver.
+
+attach {F:ofs/ofscc/fileio.ofs}
+attach {F:ofs/ofscc/tokens.ofs}
+attach {F:ofs/ofscc/nodes.ofs}
+attach {F:ofs/ofscc/ast.ofs}
+attach {F:ofs/ofscc/symbols.ofs}
+attach {F:ofs/ofscc/symindex.ofs}
+attach {F:ofs/ofscc/lexer.ofs}
+attach {F:ofs/ofscc/parser.ofs}
+attach {F:ofs/ofscc/mono.ofs}
+attach {F:ofs/ofscc/contracts.ofs}
+attach {F:ofs/ofscc/typeck.ofs}
+attach {F:ofs/ofscc/sediment.ofs}
+attach {F:ofs/ofscc/codegen.ofs}
+attach {F:ofs/ofscc/llvmgen.ofs}
+attach {F:ofs/ofscc/interpreter.ofs}
+attach {F:ofs/ofscc/events.ofs}
+attach {F:ofs/ofscc/reporter.ofs}
+attach {F:ofs/ofscc/xenolith.ofs}
+attach {F:ofs/ofscc/cread.ofs}
+attach {F:ofs/ofscc/xlate.ofs}
+attach {F:ofs/tools/oalc_lib.ofs}
+attach {F:ofs/ofscc/oal_attach.ofs}
+attach {F:ofs/ofscc/helpers_wasm.ofs}
+
+extern vein getenv(name: obsidian) -> obsidian
+extern vein clock() -> stone
+extern vein memcpy(dst: *stone, src: *stone, count: stone) -> *stone
+
+vein ofs_run(texto: obsidian) -> stone {
+    forge tokens: Array<Token> = lexer.lex(texto);
+    forge root_id = parser.parse(tokens);
+    if (parser.error_count() > 0) { return -1; }
+    mono.process(root_id);
+    if (mono.error_count() > 0) { return -1; }
+    contracts.process(root_id);
+    if (contracts.error_count() > 0) { return -1; }
+    typeck.reset();
+    typeck.check(root_id);
+    if (typeck.has_errors()) { return -1; }
+    sediment.process(root_id);
+    if (sediment.error_count() > 0) { return -1; }
+    reporter_flush();
+    forge exit_code = interpreter.run(root_id);
+    interpreter.rf_finish();
+    interpreter.fs_finish(exit_code);
+    return exit_code;
+}

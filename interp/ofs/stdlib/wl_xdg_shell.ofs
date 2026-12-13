@@ -1,0 +1,444 @@
+// Gerado por ofs/tools/wlscan.ofs. NAO EDITE A MAO: rode o wlscan de novo.
+// Fontes: /usr/share/qt6/wayland/protocols/xdg-shell/xdg-shell.xml e /usr/share/qt6/wayland/protocols/xdg-decoration/xdg-decoration-unstable-v1.xml e /usr/share/qt6/wayland/protocols/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml
+// Tabelas wl_interface / wl_message em memoria crua (layout C de 64 bits).
+// Uso: wl_xdg_shell.build(lib) com lib = dlopen("libwayland-client.so.0"), uma vez.
+
+claim rift, abyss
+
+// F3: dlsym com o identificador (inteiro) como ponteiro: o `as *stone` so vale dentro de fracture
+vein _wlxdg_dl(h: stone, name: obsidian) -> *stone {
+    fracture { return dlsym(h as *stone, name); }
+}
+
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+// dlsym vem do xenolith (dlfcn.h); os wl_* sao lidos por dlsym em build()
+attach {xenolith:dlfcn.h}
+
+namespace wl_xdg_shell {
+    forge _ready: bool = false;
+    forge _if_xdg_wm_base: stone = 0;
+    forge _if_xdg_positioner: stone = 0;
+    forge _if_xdg_surface: stone = 0;
+    forge _if_xdg_toplevel: stone = 0;
+    forge _if_xdg_popup: stone = 0;
+    forge _if_zxdg_decoration_manager_v1: stone = 0;
+    forge _if_zxdg_toplevel_decoration_v1: stone = 0;
+    forge _if_xdg_toplevel_icon_manager_v1: stone = 0;
+    forge _if_xdg_toplevel_icon_v1: stone = 0;
+
+    vein _w(addr: stone, v: stone) -> void {
+        fracture {
+            forge p: *stone = addr as *stone;
+            fracture {
+                *p = v;
+            }
+        }
+    }
+
+    // copia a string C (terminada em 0) para memoria nova
+    vein _cstr(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        fracture {
+            forge buf: *u8 = ofs_alloc(n + 1) as *u8;
+            forge base = buf as stone;
+            forge k = 0;
+            while (k < n) {
+                forge q: *u8 = (base + k) as *u8;
+                fracture {
+                    *q = ofs_str_char_at(s, k) as u8;
+                }
+                k++;
+            }
+            forge z: *u8 = (base + n) as *u8;
+            fracture {
+                *z = 0 as u8;
+            }
+            return base;
+        }
+    }
+
+    // Monta as tabelas. lib: dlopen do libwayland-client (interfaces do core).
+    abyss vein build(lib: stone) -> bool {
+        if (_ready) { return true; }
+        forge mem: *stone = ofs_alloc(2352);
+        forge b: stone = mem as stone;
+        forge x: stone = 0;
+        _if_xdg_wm_base = b + 0;
+        _if_xdg_positioner = b + 40;
+        _if_xdg_surface = b + 80;
+        _if_xdg_toplevel = b + 120;
+        _if_xdg_popup = b + 160;
+        _if_zxdg_decoration_manager_v1 = b + 200;
+        _if_zxdg_toplevel_decoration_v1 = b + 240;
+        _if_xdg_toplevel_icon_manager_v1 = b + 280;
+        _if_xdg_toplevel_icon_v1 = b + 320;
+
+        // interface xdg_wm_base
+        _w(b + 0, _cstr("xdg_wm_base"));
+        _w(b + 8, 6 + 4 * 4294967296);
+        _w(b + 16, b + 360);
+        _w(b + 24, 1);
+        _w(b + 32, b + 456);
+        _w(b + 360, _cstr("destroy"));
+        _w(b + 368, _cstr(""));
+        _w(b + 376, 0);
+        _w(b + 384, _cstr("create_positioner"));
+        _w(b + 392, _cstr("n"));
+        _w(b + 400, b + 1776);
+        _w(b + 1776, b + 40);
+        _w(b + 408, _cstr("get_xdg_surface"));
+        _w(b + 416, _cstr("no"));
+        _w(b + 424, b + 1784);
+        _w(b + 1784, b + 80);
+        x = _wlxdg_dl(lib, "wl_surface_interface");
+        if (x == 0) { return false; }
+        _w(b + 1792, x);
+        _w(b + 432, _cstr("pong"));
+        _w(b + 440, _cstr("u"));
+        _w(b + 448, b + 1800);
+        _w(b + 1800, 0);
+        _w(b + 456, _cstr("ping"));
+        _w(b + 464, _cstr("u"));
+        _w(b + 472, b + 1808);
+        _w(b + 1808, 0);
+
+        // interface xdg_positioner
+        _w(b + 40, _cstr("xdg_positioner"));
+        _w(b + 48, 6 + 10 * 4294967296);
+        _w(b + 56, b + 480);
+        _w(b + 64, 0);
+        _w(b + 72, 0);
+        _w(b + 480, _cstr("destroy"));
+        _w(b + 488, _cstr(""));
+        _w(b + 496, 0);
+        _w(b + 504, _cstr("set_size"));
+        _w(b + 512, _cstr("ii"));
+        _w(b + 520, b + 1816);
+        _w(b + 1816, 0);
+        _w(b + 1824, 0);
+        _w(b + 528, _cstr("set_anchor_rect"));
+        _w(b + 536, _cstr("iiii"));
+        _w(b + 544, b + 1832);
+        _w(b + 1832, 0);
+        _w(b + 1840, 0);
+        _w(b + 1848, 0);
+        _w(b + 1856, 0);
+        _w(b + 552, _cstr("set_anchor"));
+        _w(b + 560, _cstr("u"));
+        _w(b + 568, b + 1864);
+        _w(b + 1864, 0);
+        _w(b + 576, _cstr("set_gravity"));
+        _w(b + 584, _cstr("u"));
+        _w(b + 592, b + 1872);
+        _w(b + 1872, 0);
+        _w(b + 600, _cstr("set_constraint_adjustment"));
+        _w(b + 608, _cstr("u"));
+        _w(b + 616, b + 1880);
+        _w(b + 1880, 0);
+        _w(b + 624, _cstr("set_offset"));
+        _w(b + 632, _cstr("ii"));
+        _w(b + 640, b + 1888);
+        _w(b + 1888, 0);
+        _w(b + 1896, 0);
+        _w(b + 648, _cstr("set_reactive"));
+        _w(b + 656, _cstr("3"));
+        _w(b + 664, 0);
+        _w(b + 672, _cstr("set_parent_size"));
+        _w(b + 680, _cstr("3ii"));
+        _w(b + 688, b + 1904);
+        _w(b + 1904, 0);
+        _w(b + 1912, 0);
+        _w(b + 696, _cstr("set_parent_configure"));
+        _w(b + 704, _cstr("3u"));
+        _w(b + 712, b + 1920);
+        _w(b + 1920, 0);
+
+        // interface xdg_surface
+        _w(b + 80, _cstr("xdg_surface"));
+        _w(b + 88, 6 + 5 * 4294967296);
+        _w(b + 96, b + 720);
+        _w(b + 104, 1);
+        _w(b + 112, b + 840);
+        _w(b + 720, _cstr("destroy"));
+        _w(b + 728, _cstr(""));
+        _w(b + 736, 0);
+        _w(b + 744, _cstr("get_toplevel"));
+        _w(b + 752, _cstr("n"));
+        _w(b + 760, b + 1928);
+        _w(b + 1928, b + 120);
+        _w(b + 768, _cstr("get_popup"));
+        _w(b + 776, _cstr("n?oo"));
+        _w(b + 784, b + 1936);
+        _w(b + 1936, b + 160);
+        _w(b + 1944, b + 80);
+        _w(b + 1952, b + 40);
+        _w(b + 792, _cstr("set_window_geometry"));
+        _w(b + 800, _cstr("iiii"));
+        _w(b + 808, b + 1960);
+        _w(b + 1960, 0);
+        _w(b + 1968, 0);
+        _w(b + 1976, 0);
+        _w(b + 1984, 0);
+        _w(b + 816, _cstr("ack_configure"));
+        _w(b + 824, _cstr("u"));
+        _w(b + 832, b + 1992);
+        _w(b + 1992, 0);
+        _w(b + 840, _cstr("configure"));
+        _w(b + 848, _cstr("u"));
+        _w(b + 856, b + 2000);
+        _w(b + 2000, 0);
+
+        // interface xdg_toplevel
+        _w(b + 120, _cstr("xdg_toplevel"));
+        _w(b + 128, 6 + 14 * 4294967296);
+        _w(b + 136, b + 864);
+        _w(b + 144, 4);
+        _w(b + 152, b + 1200);
+        _w(b + 864, _cstr("destroy"));
+        _w(b + 872, _cstr(""));
+        _w(b + 880, 0);
+        _w(b + 888, _cstr("set_parent"));
+        _w(b + 896, _cstr("?o"));
+        _w(b + 904, b + 2008);
+        _w(b + 2008, b + 120);
+        _w(b + 912, _cstr("set_title"));
+        _w(b + 920, _cstr("s"));
+        _w(b + 928, b + 2016);
+        _w(b + 2016, 0);
+        _w(b + 936, _cstr("set_app_id"));
+        _w(b + 944, _cstr("s"));
+        _w(b + 952, b + 2024);
+        _w(b + 2024, 0);
+        _w(b + 960, _cstr("show_window_menu"));
+        _w(b + 968, _cstr("ouii"));
+        _w(b + 976, b + 2032);
+        x = _wlxdg_dl(lib, "wl_seat_interface");
+        if (x == 0) { return false; }
+        _w(b + 2032, x);
+        _w(b + 2040, 0);
+        _w(b + 2048, 0);
+        _w(b + 2056, 0);
+        _w(b + 984, _cstr("move"));
+        _w(b + 992, _cstr("ou"));
+        _w(b + 1000, b + 2064);
+        x = _wlxdg_dl(lib, "wl_seat_interface");
+        if (x == 0) { return false; }
+        _w(b + 2064, x);
+        _w(b + 2072, 0);
+        _w(b + 1008, _cstr("resize"));
+        _w(b + 1016, _cstr("ouu"));
+        _w(b + 1024, b + 2080);
+        x = _wlxdg_dl(lib, "wl_seat_interface");
+        if (x == 0) { return false; }
+        _w(b + 2080, x);
+        _w(b + 2088, 0);
+        _w(b + 2096, 0);
+        _w(b + 1032, _cstr("set_max_size"));
+        _w(b + 1040, _cstr("ii"));
+        _w(b + 1048, b + 2104);
+        _w(b + 2104, 0);
+        _w(b + 2112, 0);
+        _w(b + 1056, _cstr("set_min_size"));
+        _w(b + 1064, _cstr("ii"));
+        _w(b + 1072, b + 2120);
+        _w(b + 2120, 0);
+        _w(b + 2128, 0);
+        _w(b + 1080, _cstr("set_maximized"));
+        _w(b + 1088, _cstr(""));
+        _w(b + 1096, 0);
+        _w(b + 1104, _cstr("unset_maximized"));
+        _w(b + 1112, _cstr(""));
+        _w(b + 1120, 0);
+        _w(b + 1128, _cstr("set_fullscreen"));
+        _w(b + 1136, _cstr("?o"));
+        _w(b + 1144, b + 2136);
+        x = _wlxdg_dl(lib, "wl_output_interface");
+        if (x == 0) { return false; }
+        _w(b + 2136, x);
+        _w(b + 1152, _cstr("unset_fullscreen"));
+        _w(b + 1160, _cstr(""));
+        _w(b + 1168, 0);
+        _w(b + 1176, _cstr("set_minimized"));
+        _w(b + 1184, _cstr(""));
+        _w(b + 1192, 0);
+        _w(b + 1200, _cstr("configure"));
+        _w(b + 1208, _cstr("iia"));
+        _w(b + 1216, b + 2144);
+        _w(b + 2144, 0);
+        _w(b + 2152, 0);
+        _w(b + 2160, 0);
+        _w(b + 1224, _cstr("close"));
+        _w(b + 1232, _cstr(""));
+        _w(b + 1240, 0);
+        _w(b + 1248, _cstr("configure_bounds"));
+        _w(b + 1256, _cstr("4ii"));
+        _w(b + 1264, b + 2168);
+        _w(b + 2168, 0);
+        _w(b + 2176, 0);
+        _w(b + 1272, _cstr("wm_capabilities"));
+        _w(b + 1280, _cstr("5a"));
+        _w(b + 1288, b + 2184);
+        _w(b + 2184, 0);
+
+        // interface xdg_popup
+        _w(b + 160, _cstr("xdg_popup"));
+        _w(b + 168, 6 + 3 * 4294967296);
+        _w(b + 176, b + 1296);
+        _w(b + 184, 3);
+        _w(b + 192, b + 1368);
+        _w(b + 1296, _cstr("destroy"));
+        _w(b + 1304, _cstr(""));
+        _w(b + 1312, 0);
+        _w(b + 1320, _cstr("grab"));
+        _w(b + 1328, _cstr("ou"));
+        _w(b + 1336, b + 2192);
+        x = _wlxdg_dl(lib, "wl_seat_interface");
+        if (x == 0) { return false; }
+        _w(b + 2192, x);
+        _w(b + 2200, 0);
+        _w(b + 1368, _cstr("configure"));
+        _w(b + 1376, _cstr("iiii"));
+        _w(b + 1384, b + 2208);
+        _w(b + 2208, 0);
+        _w(b + 2216, 0);
+        _w(b + 2224, 0);
+        _w(b + 2232, 0);
+        _w(b + 1392, _cstr("popup_done"));
+        _w(b + 1400, _cstr(""));
+        _w(b + 1408, 0);
+        _w(b + 1344, _cstr("reposition"));
+        _w(b + 1352, _cstr("3ou"));
+        _w(b + 1360, b + 2240);
+        _w(b + 2240, b + 40);
+        _w(b + 2248, 0);
+        _w(b + 1416, _cstr("repositioned"));
+        _w(b + 1424, _cstr("3u"));
+        _w(b + 1432, b + 2256);
+        _w(b + 2256, 0);
+
+        // interface zxdg_decoration_manager_v1
+        _w(b + 200, _cstr("zxdg_decoration_manager_v1"));
+        _w(b + 208, 2 + 2 * 4294967296);
+        _w(b + 216, b + 1440);
+        _w(b + 224, 0);
+        _w(b + 232, 0);
+        _w(b + 1440, _cstr("destroy"));
+        _w(b + 1448, _cstr(""));
+        _w(b + 1456, 0);
+        _w(b + 1464, _cstr("get_toplevel_decoration"));
+        _w(b + 1472, _cstr("no"));
+        _w(b + 1480, b + 2264);
+        _w(b + 2264, b + 240);
+        _w(b + 2272, b + 120);
+
+        // interface zxdg_toplevel_decoration_v1
+        _w(b + 240, _cstr("zxdg_toplevel_decoration_v1"));
+        _w(b + 248, 2 + 3 * 4294967296);
+        _w(b + 256, b + 1488);
+        _w(b + 264, 1);
+        _w(b + 272, b + 1560);
+        _w(b + 1488, _cstr("destroy"));
+        _w(b + 1496, _cstr(""));
+        _w(b + 1504, 0);
+        _w(b + 1512, _cstr("set_mode"));
+        _w(b + 1520, _cstr("u"));
+        _w(b + 1528, b + 2280);
+        _w(b + 2280, 0);
+        _w(b + 1536, _cstr("unset_mode"));
+        _w(b + 1544, _cstr(""));
+        _w(b + 1552, 0);
+        _w(b + 1560, _cstr("configure"));
+        _w(b + 1568, _cstr("u"));
+        _w(b + 1576, b + 2288);
+        _w(b + 2288, 0);
+
+        // interface xdg_toplevel_icon_manager_v1
+        _w(b + 280, _cstr("xdg_toplevel_icon_manager_v1"));
+        _w(b + 288, 1 + 3 * 4294967296);
+        _w(b + 296, b + 1584);
+        _w(b + 304, 2);
+        _w(b + 312, b + 1656);
+        _w(b + 1584, _cstr("destroy"));
+        _w(b + 1592, _cstr(""));
+        _w(b + 1600, 0);
+        _w(b + 1608, _cstr("create_icon"));
+        _w(b + 1616, _cstr("n"));
+        _w(b + 1624, b + 2296);
+        _w(b + 2296, b + 320);
+        _w(b + 1632, _cstr("set_icon"));
+        _w(b + 1640, _cstr("o?o"));
+        _w(b + 1648, b + 2304);
+        _w(b + 2304, b + 120);
+        _w(b + 2312, b + 320);
+        _w(b + 1656, _cstr("icon_size"));
+        _w(b + 1664, _cstr("i"));
+        _w(b + 1672, b + 2320);
+        _w(b + 2320, 0);
+        _w(b + 1680, _cstr("done"));
+        _w(b + 1688, _cstr(""));
+        _w(b + 1696, 0);
+
+        // interface xdg_toplevel_icon_v1
+        _w(b + 320, _cstr("xdg_toplevel_icon_v1"));
+        _w(b + 328, 1 + 3 * 4294967296);
+        _w(b + 336, b + 1704);
+        _w(b + 344, 0);
+        _w(b + 352, 0);
+        _w(b + 1704, _cstr("destroy"));
+        _w(b + 1712, _cstr(""));
+        _w(b + 1720, 0);
+        _w(b + 1728, _cstr("set_name"));
+        _w(b + 1736, _cstr("s"));
+        _w(b + 1744, b + 2328);
+        _w(b + 2328, 0);
+        _w(b + 1752, _cstr("add_buffer"));
+        _w(b + 1760, _cstr("oi"));
+        _w(b + 1768, b + 2336);
+        x = _wlxdg_dl(lib, "wl_buffer_interface");
+        if (x == 0) { return false; }
+        _w(b + 2336, x);
+        _w(b + 2344, 0);
+
+        _ready = true;
+        return true;
+    }
+
+    vein interface_xdg_wm_base() -> stone {
+        return _if_xdg_wm_base;
+    }
+
+    vein interface_xdg_positioner() -> stone {
+        return _if_xdg_positioner;
+    }
+
+    vein interface_xdg_surface() -> stone {
+        return _if_xdg_surface;
+    }
+
+    vein interface_xdg_toplevel() -> stone {
+        return _if_xdg_toplevel;
+    }
+
+    vein interface_xdg_popup() -> stone {
+        return _if_xdg_popup;
+    }
+
+    vein interface_zxdg_decoration_manager_v1() -> stone {
+        return _if_zxdg_decoration_manager_v1;
+    }
+
+    vein interface_zxdg_toplevel_decoration_v1() -> stone {
+        return _if_zxdg_toplevel_decoration_v1;
+    }
+
+    vein interface_xdg_toplevel_icon_manager_v1() -> stone {
+        return _if_xdg_toplevel_icon_manager_v1;
+    }
+
+    vein interface_xdg_toplevel_icon_v1() -> stone {
+        return _if_xdg_toplevel_icon_v1;
+    }
+
+}

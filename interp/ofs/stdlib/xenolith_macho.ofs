@@ -1,0 +1,397 @@
+// xenolith_macho (roadmap secao 6, L0 macOS): leitor de Mach-O 64 bits em OFS puro, para os numeros
+// das syscalls que a libsystem_kernel.dylib chama (o macOS nao garante as syscalls; a biblioteca e a
+// fronteira). Le o arquivo universal (fat, big-endian) e escolhe a fatia da arquitetura, os load
+// commands (LC_SEGMENT_64 com as secoes, LC_SYMTAB, LC_DYLD_EXPORTS_TRIE e LC_DYLD_INFO com o
+// export trie), a tabela de simbolos (nlist_64) e os stubs:
+//   arm64:  mov x16, #N ; svc #0x80      (movz x16 = 0xD2800010 | N<<5, svc = 0xD4001001)
+//   x86-64: mov eax, 0x2000000+N ; syscall (B8 imm32, 0F 05)
+// Sem libc: ponteiros em fracture e funcoes ofs_str_* do runtime.
+// Limite: o dyld shared cache (um arquivo unico com todas as bibliotecas do sistema) nao e lido aqui:
+// so os arquivos Mach-O comuns (objetos, dylibs). Sem macOS na maquina, o teste usa objetos e dylibs
+// gerados pelo clang/lld; o CI do macOS valida a libsystem_kernel real.
+
+// ------------------------------------------------------------ leitura de bytes
+vein xmo_u8(a: stone) -> stone {
+    fracture {
+        forge p: *u8 = a as *u8;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein xmo_u16(a: stone) -> stone {
+    fracture {
+        forge p: *u16 = a as *u16;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein xmo_u32(a: stone) -> stone {
+    fracture {
+        forge p: *u32 = a as *u32;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein xmo_u64(a: stone) -> stone {
+    fracture {
+        forge p: *stone = a as *stone;
+        return *p;
+    }
+    return 0;
+}
+
+// u32 em big-endian (o cabecalho fat e big-endian; o resto do Mach-O e little-endian)
+vein xmo_u32be(a: stone) -> stone {
+    return (xmo_u8(a) << 24) | (xmo_u8(a + 1) << 16) | (xmo_u8(a + 2) << 8) | xmo_u8(a + 3);
+}
+
+// ------------------------------------------------------------ cabecalho e fatia
+const XMO_MAGIC64: stone = 4277009103;     // 0xFEEDFACF (MH_MAGIC_64, little-endian)
+const XMO_FAT: stone = 3405691582;         // 0xCAFEBABE (FAT_MAGIC, big-endian)
+const XMO_CPU_ARM64: stone = 16777228;     // 0x0100000C
+const XMO_CPU_X86_64: stone = 16777223;    // 0x01000007
+
+// Deslocamento da fatia da arquitetura `arq` ("arm64", "x86_64" ou "" = a primeira) no arquivo.
+// Arquivo thin: 0. Erro (fat sem a arquitetura, ou nao e Mach-O): -1. (constantes conferidas em Python.)
+vein xmo_fatia(buf: stone, arq: obsidian) -> stone {
+    if (xmo_u32be(buf) != XMO_FAT) {
+        if (xmo_u32(buf) == XMO_MAGIC64) { return 0; }
+        return -1;
+    }
+    forge cpu: stone = 0;
+    if (arq == "arm64") {
+        cpu = XMO_CPU_ARM64;
+    } else if (arq == "x86_64") {
+        cpu = XMO_CPU_X86_64;
+    } else if (ofs_str_len(arq) > 0) {
+        return -1;
+    }
+    forge n = xmo_u32be(buf + 4);
+    forge i = 0;
+    while (i < n) {
+        forge e = buf + 8 + i * 20;
+        if (cpu == 0 || xmo_u32be(e) == cpu) { return xmo_u32be(e + 8); }
+        i++;
+    }
+    return -1;
+}
+
+// nome da arquitetura do cabecalho (cputype LE em +4)
+vein xmo_cpu(img: stone) -> stone {
+    return xmo_u32(img + 4);
+}
+
+// ------------------------------------------------------------ load commands
+// Primeiro load command (o cabecalho tem 32 bytes); ncmds em +16.
+vein xmo_primeiro_cmd(img: stone) -> stone {
+    return img + 32;
+}
+
+vein xmo_ncmds(img: stone) -> stone {
+    return xmo_u32(img + 16);
+}
+
+// Procura o load command `tipo` (cmd em +0; LC_SYMTAB 2, LC_SEGMENT_64 25, LC_DYLD_INFO_ONLY 0x80000022,
+// LC_DYLD_EXPORTS_TRIE 0x80000033). Devolve o endereco dele dentro do arquivo, ou 0.
+vein xmo_acha_cmd(img: stone, tipo: stone) -> stone {
+    forge p = xmo_primeiro_cmd(img);
+    forge n = xmo_ncmds(img);
+    forge i = 0;
+    while (i < n) {
+        if (xmo_u32(p) == tipo) { return p; }
+        p = p + xmo_u32(p + 4);
+        i++;
+    }
+    return 0;
+}
+
+// Endereco virtual -> deslocamento no arquivo, pelas secoes de LC_SEGMENT_64 (cmd 0x19).
+// Secao: section_64 de 80 bytes a partir de +72 do segmento; addr +32, size +40, offset +48.
+vein xmo_vm_para_off(img: stone, v: stone) -> stone {
+    forge p = xmo_primeiro_cmd(img);
+    forge n = xmo_ncmds(img);
+    forge i = 0;
+    while (i < n) {
+        if (xmo_u32(p) == 25) {
+            forge ns = xmo_u32(p + 64);
+            forge s = p + 72;
+            forge j = 0;
+            while (j < ns) {
+                forge addr = xmo_u64(s + 32);
+                forge tam = xmo_u64(s + 40);
+                if (v >= addr && v < addr + tam) { return xmo_u32(s + 48) + (v - addr); }
+                s = s + 80;
+                j++;
+            }
+        }
+        p = p + xmo_u32(p + 4);
+        i++;
+    }
+    return -1;
+}
+
+// Numero da syscall do stub em `f` (deslocamento no arquivo): arm64, x86-64 ou -1 (sem stub
+// reconhecido: nunca chuta um numero).
+vein xmo_numero_stub(img: stone, f: stone) -> stone {
+    return xmo_stub_em(xmo_cpu(img), img + f);
+}
+
+// Mesmo calculo, a partir do ponteiro para o codigo (cpu = cputype do cabecalho); 0 = sem stub (-1).
+vein xmo_stub_em(cpu: stone, a: stone) -> stone {
+    if (a == 0) { return -1; }
+    if (cpu == XMO_CPU_ARM64) {
+        forge w0 = xmo_u32(a);
+        if ((w0 & 4292870175) == 3531603984 && xmo_u32(a + 4) == 3556773889) {
+            return (w0 >> 5) & 65535;
+        }
+        return -1;
+    }
+    if (cpu == XMO_CPU_X86_64) {
+        if (xmo_u8(a) == 184 && xmo_u8(a + 5) == 15 && xmo_u8(a + 6) == 5) {
+            forge imm = xmo_u32(a + 1);
+            if (imm >= 33554432) { return imm - 33554432; }
+        }
+        return -1;
+    }
+    return -1;
+}
+
+// ------------------------------------------------------------ tabela de simbolos (LC_SYMTAB, cmd 2)
+// symoff +8, nsyms +12, stroff +16, strsize +20. nlist_64 (16 bytes): n_strx u32, n_type u8,
+// n_sect u8, n_desc u16, n_value u64.
+// Nome da string na tabela (deslocamento em strtab, relativo ao arquivo da fatia).
+vein xmo_nome_sym(img: stone, strx: stone) -> obsidian {
+    forge sym = xmo_acha_cmd(img, 2);
+    if (sym == 0) { return ""; }
+    forge base = img + xmo_u32(sym + 16);
+    fracture { return (base + strx) as obsidian; }
+    return "";
+}
+
+// Lista os simbolos externos definidos em secao (N_EXT e N_SECT): "addr nome", para o modo
+// de objetos (sem export trie). Escreve em out.
+vein xmo_simbolos_def(img: stone, out: Array<obsidian>) -> void {
+    forge sym = xmo_acha_cmd(img, 2);
+    if (sym == 0) { return; }
+    forge off = img + xmo_u32(sym + 8);
+    forge n = xmo_u32(sym + 12);
+    forge i = 0;
+    while (i < n) {
+        forge e = off + i * 16;
+        forge tipo = xmo_u8(e + 4);
+        if ((tipo & 1) == 1 && (tipo & 14) == 14) {
+            forge nome = xmo_nome_sym(img, xmo_u32(e));
+            ofs_array_push(out, ofs_stone_to_obsidian(xmo_u64(e + 8)) + " " + nome);
+        }
+        i++;
+    }
+}
+
+// ------------------------------------------------------------ export trie (LC_DYLD_EXPORTS_TRIE 0x80000033,
+// ou LC_DYLD_INFO_ONLY 0x80000022 com export_off +40 e export_size +44)
+// uleb128: valor, e o numero de bytes em __xmo_len.
+forge __xmo_len: stone = 0;
+vein xmo_uleb(p: stone) -> stone {
+    forge v: stone = 0;
+    forge sh: stone = 0;
+    forge k: stone = 0;
+    while (true) {
+        forge b = xmo_u8(p + k);
+        v = v | ((b & 127) << sh);
+        k++;
+        sh = sh + 7;
+        if ((b & 128) == 0) { break; }
+    }
+    __xmo_len = k;
+    return v;
+}
+
+// Caminha pelo trie a partir do no `no` (deslocamento dentro do trie `t`), com o prefixo `pre`.
+// Cada simbolo exportado sai em out como "addr nome" (addr = endereco virtual do simbolo).
+vein xmo_trie(img: stone, t: stone, no: stone, pre: obsidian, out: Array<obsidian>) -> void {
+    forge p = t + no;
+    forge tam = xmo_uleb(p);
+    forge c = __xmo_len;
+    if (tam > 0) {
+        forge info = p + c;
+        forge fl = xmo_uleb(info);
+        forge c2 = __xmo_len;
+        forge endereco = xmo_uleb(info + c2);
+        if ((fl & 8) == 0) {
+            ofs_array_push(out, ofs_stone_to_obsidian(endereco) + " " + pre);
+        }
+    }
+    forge q = p + c + tam;
+    forge nf = xmo_u8(q);
+    q = q + 1;
+    forge i = 0;
+    while (i < nf) {
+        forge rot = xmo_cstr_do(q);
+        q = q + ofs_str_len(rot) + 1;
+        forge filho = xmo_uleb(q);
+        q = q + __xmo_len;
+        xmo_trie(img, t, filho, pre + rot, out);
+        i++;
+    }
+}
+
+vein xmo_cstr_do(a: stone) -> obsidian {
+    fracture { return a as obsidian; }
+    return "";
+}
+
+// Exportacoes do dylib (trie): "addr nome" por simbolo. Vazio se o arquivo nao tem trie.
+vein xmo_exportacoes(img: stone, out: Array<obsidian>) -> void {
+    forge cmd = xmo_acha_cmd(img, 2147483699);
+    forge off = 0;
+    forge tam = 0;
+    if (cmd != 0) {
+        off = xmo_u32(cmd + 8);
+        tam = xmo_u32(cmd + 12);
+    } else {
+        cmd = xmo_acha_cmd(img, 2147483682);
+        if (cmd != 0) {
+            off = xmo_u32(cmd + 40);
+            tam = xmo_u32(cmd + 44);
+        }
+    }
+    if (tam == 0) { return; }
+    xmo_trie(img, img + off, 0, "", out);
+}
+
+// ------------------------------------------------------------ dyld shared cache (L0 macOS)
+// Layout de dyld_cache_format.h (apple-oss-distributions/dyld, include/mach-o/dyld_cache_format.h).
+// ATENCAO: os offsets abaixo vieram de uma leitura do texto da fonte (conversao HTML->texto), nao de
+// um compilador; por isso o teste sintetico so prova a consistencia interna e a validacao contra a
+// cache real fica para o CI do macOS (job build-macos, passo "dyld shared cache").
+//   cabecalho (552 bytes): magic[16] em +0 (ex. "dyld_v1  arm64e"); mappingOffset +16, mappingCount +20;
+//     imagesOffsetOld +24, imagesCountOld +28 ("UNUSED: moved to imagesOffset"); subCacheArrayOffset +392,
+//     subCacheArrayCount +396; imagesOffset +448, imagesCount +452.
+//   dyld_cache_mapping_info (32 bytes): address +0, size +8, fileOffset +16 (no arquivo onde ela mora).
+//   dyld_cache_image_info (32 bytes): address +0 (mach header, virtual), pathFileOffset +24 (no arquivo principal).
+//   dyld_subcache_entry: v1 = 24 bytes (uuid, cacheVMOffset +16; o sufixo e ".NN"); v2 = 56 bytes
+//     (fileSuffix[32] em +24, ex. ".01").
+// Regras escolhidas aqui (a fonte nao diz explicitamente): a tabela de imagens e a nova se
+// imagesCount != 0, senao a Old; sub-cache v2 quando as n entradas de 56 bytes trazem '.' em +24.
+// Enderecos: o __LINKEDIT da imagem fica em vm = vmaddr + (off - fileoff) (offsets de linkedit podem
+// estar em outro arquivo da cache); vm -> ponteiro pelos mappings de cada arquivo (principal e sub).
+// Esta parte so interpreta arquivos ja mapeados (a ferramenta faz o mmap).
+const XMO_DSC_HDR: stone = 552;
+
+vein dsc_bytes_iguais(p: stone, s: obsidian) -> bool {
+    forge i = 0;
+    while (i < ofs_str_len(s)) {
+        if (xmo_u8(p + i) != ofs_str_char_at(s, i)) { return false; }
+        i++;
+    }
+    return true;
+}
+
+// Cabecalho de dyld shared cache: o magic comeca com "dyld_v1" (o sufixo da arquitetura varia).
+vein dsc_eh_cache(base: stone) -> bool {
+    return dsc_bytes_iguais(base, "dyld_v1");
+}
+
+// Ponteiro para o endereco virtual `vm`, procurando nos mappings de cada arquivo de `arquivos`
+// (arquivos[0] = principal; cada um com o proprio cabecalho). 0 se nenhum mapping cobre vm.
+vein dsc_ponteiro(arquivos: Array<stone>, vm: stone) -> stone {
+    forge i = 0;
+    while (i < ofs_array_len(arquivos)) {
+        forge base: stone = ofs_array_get(arquivos, i);
+        forge n = xmo_u32(base + 20);
+        forge m = base + xmo_u32(base + 16);
+        forge j = 0;
+        while (j < n) {
+            forge addr = xmo_u64(m);
+            forge tam = xmo_u64(m + 8);
+            if (vm >= addr && vm < addr + tam) { return base + xmo_u64(m + 16) + (vm - addr); }
+            m = m + 32;
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// Tabela de imagens do arquivo principal: campos novos se imagesCount != 0, senao os Old.
+vein dsc_imagens_ptr(main: stone) -> stone {
+    if (xmo_u32(main + 452) != 0) { return main + xmo_u32(main + 448); }
+    return main + xmo_u32(main + 24);
+}
+
+vein dsc_imagens_n(main: stone) -> stone {
+    if (xmo_u32(main + 452) != 0) { return xmo_u32(main + 452); }
+    return xmo_u32(main + 28);
+}
+
+// Endereco virtual (mach header) da imagem cujo caminho termina em `alvo` como nome completo
+// (ex. "libsystem_kernel.dylib" casa "/usr/lib/system/libsystem_kernel.dylib"). 0 se nao achar.
+vein dsc_imagem_vm(main: stone, alvo: obsidian) -> stone {
+    forge t = dsc_imagens_ptr(main);
+    forge n = dsc_imagens_n(main);
+    forge i = 0;
+    while (i < n) {
+        forge e = t + i * 32;
+        forge caminho: obsidian = xmo_cstr_do(main + xmo_u32(e + 24));
+        forge lc = ofs_str_len(caminho);
+        forge la = ofs_str_len(alvo);
+        if (lc >= la && ofs_str_eq(ofs_str_substr(caminho, lc - la, la), alvo)) {
+            if (lc == la || ofs_str_char_at(caminho, lc - la - 1) == 47) { return xmo_u64(e); }
+        }
+        i++;
+    }
+    return 0;
+}
+
+// Formato da tabela de sub-caches: v2 (56 bytes, sufixo em +24) ou v1 (24 bytes). `tam` = tamanho do
+// arquivo principal; sem espaco para a tabela de 56 bytes, cai em v1.
+vein dsc_sub_v2(main: stone, tam: stone) -> bool {
+    forge n = xmo_u32(main + 396);
+    forge off = xmo_u32(main + 392);
+    if (off + n * 56 > tam) { return false; }
+    forge i = 0;
+    while (i < n) {
+        if (xmo_u8(main + off + i * 56 + 24) != 46) { return false; }
+        i++;
+    }
+    return true;
+}
+
+// Ponteiro do export trie da imagem `img`: vm = vmaddr do __LINKEDIT + (dataoff - fileoff).
+// 0 se a imagem nao tem trie ou o __LINKEDIT nao esta mapeado.
+vein dsc_trie(arquivos: Array<stone>, img: stone) -> stone {
+    forge le = dsc_linkedit(img);
+    if (le == 0) { return 0; }
+    forge off = 0;
+    forge tam = 0;
+    forge cmd = xmo_acha_cmd(img, 2147483699);
+    if (cmd != 0) {
+        off = xmo_u32(cmd + 8);
+        tam = xmo_u32(cmd + 12);
+    } else {
+        cmd = xmo_acha_cmd(img, 2147483682);
+        if (cmd != 0) {
+            off = xmo_u32(cmd + 40);
+            tam = xmo_u32(cmd + 44);
+        }
+    }
+    if (tam == 0) { return 0; }
+    forge vm = xmo_u64(le + 24) + (off - xmo_u64(le + 40));
+    return dsc_ponteiro(arquivos, vm);
+}
+
+// Load command LC_SEGMENT_64 do __LINKEDIT (ou 0).
+vein dsc_linkedit(img: stone) -> stone {
+    forge p = xmo_primeiro_cmd(img);
+    forge n = xmo_ncmds(img);
+    forge i = 0;
+    while (i < n) {
+        if (xmo_u32(p) == 25 && dsc_bytes_iguais(p + 8, "__LINKEDIT")) { return p; }
+        p = p + xmo_u32(p + 4);
+        i++;
+    }
+    return 0;
+}

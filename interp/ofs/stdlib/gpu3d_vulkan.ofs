@@ -1,0 +1,67 @@
+// OFS Standard Library — gpu3d_vulkan: backend Vulkan do 3D (gpu3d, fase G5).
+//
+// Mesma superficie de gpu3d_gles, usada por gpu3d quando o contexto e Vulkan
+// (OFS_GPU=vulkan). As malhas sobem para buffers do host (gpu_vulkan.mesh3d_upload),
+// o desenho usa profundidade (D32) e a textura base pelo conjunto de descritores,
+// e as constantes de empurrao levam mvp, a matriz normal, a cor e a luz (128 bytes).
+// Matrizes: o gpu3d monta as do GL (NDC com y para cima e z em -1..1); aqui elas
+// passam por FIX, que inverte y e leva z para 0..1 (o NDC do Vulkan).
+
+claim rift
+
+attach {vecmath}
+attach {gpu_vulkan}
+
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_set(a: Array, index: stone, value: stone) -> void
+extern vein ofs_array_push(a: Array, value: stone) -> void
+
+namespace gpu3d_vulkan {
+    // mesh do gpu3d -> handle do gpu_vulkan (0 = ainda nao enviada)
+    forge _mh: Array<stone> = [];
+    // GL (y para cima, z -1..1) -> Vulkan (y para baixo, z 0..1), coluna-maior
+    forge _fix: Array<crystal> = [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0];
+
+    vein crack() -> obsidian { return gpu_vulkan.crack(); }
+
+    // Textura RGBA (bytes R,G,B,A por pixel, linha 0 = topo). Devolve o handle (>= 1), 0 = erro.
+    vein texture_rgba(w: stone, h: stone, pixels: stone) -> stone {
+        return gpu_vulkan.texture_canvas(w, h, pixels, true);
+    }
+
+    // Textura 1x1 branca (textura 0 de gpu3d)
+    vein white() -> stone { return gpu_vulkan.white_tex(); }
+
+    // Inicia o 3D no quadro atual (depois de gpu.frame_begin). false = sem 3D.
+    vein begin(w: stone, h: stone) -> bool {
+        return gpu_vulkan.begin3d(w, h);
+    }
+
+    vein clear(r: crystal, g: crystal, b: crystal) -> void {
+        gpu_vulkan.clear3d(r, g, b);
+    }
+
+    // Handle do gpu_vulkan para o mesh `id` (sobe os buffers na primeira vez). 0 = erro.
+    vein mesh_upload(id: stone, vaddr: stone, nv: stone, iaddr: stone, ni: stone) -> stone {
+        forge h = gpu_vulkan.mesh3d_upload(vaddr, nv, iaddr, ni);
+        while (ofs_array_len(_mh) <= id) { ofs_array_push(_mh, 0); }
+        ofs_array_set(_mh, id, h);
+        return h;
+    }
+
+    vein mesh_handle(id: stone) -> stone {
+        if (id < 0 || id >= ofs_array_len(_mh)) { return 0; }
+        return ofs_array_get(_mh, id);
+    }
+
+    // mvp e nm: 16 floats (coluna-maior) do gpu3d; tex: handle de textura (0 = branca)
+    vein draw(h: stone, ni: stone, mvp: Array<crystal>, nm: Array<crystal>, tex: stone, luz: Array<crystal>, amb: crystal, dif: crystal, rgb: stone) -> void {
+        gpu_vulkan.draw3d(h, tex, vecmath.mat4_mul(_fix, mvp), nm, luz, amb, dif, rgb);
+    }
+
+    vein end() -> bool {
+        gpu_vulkan.end3d();
+        return true;
+    }
+}

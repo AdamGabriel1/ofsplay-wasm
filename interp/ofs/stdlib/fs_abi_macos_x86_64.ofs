@@ -1,0 +1,6 @@
+// OFS Standard Library — fs_abi: posicoes do struct dirent (macOS x86_64 (readdir sem $INODE64: inode de 32 bits)).
+// Usado pelo fs_sys.ofs; as variantes por sistema escolhem o arquivo (fs_abi_macos...).
+namespace fs_abi {
+    vein name_off() -> stone { return 8; }
+    vein type_off() -> stone { return 6; }
+}

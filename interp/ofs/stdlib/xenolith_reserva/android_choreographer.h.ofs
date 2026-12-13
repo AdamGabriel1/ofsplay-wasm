@@ -1,0 +1,6 @@
+//! claim rift
+// reserva do xenolith (X4) para android/choreographer.h: so as funcoes que a stdlib usa.
+// Gerada do clang do NDK (android26); nao edite a mao sem refazer a geracao.
+extern vein __system_property_get(a0: obsidian, a1: obsidian) -> i32
+extern vein AChoreographer_getInstance() -> *stone
+extern vein AChoreographer_postFrameCallback(a0: *stone, a1: stone, a2: *stone) -> void

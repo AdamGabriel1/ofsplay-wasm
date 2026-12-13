@@ -1,0 +1,358 @@
+claim abyss, quartz
+
+// OFS sem libc (roadmap, secao 6, L4 + parte de L2) - variante Linux x86-64.
+// Substitui na magma_nolibc: o _start, o TLS (PT_TLS via auxv), o argc/argv/envp,
+// as funcoes C que o runtime e o codigo gerado chamam (memcpy, strlen, write,
+// open, getenv, time, exit...) e a saida com buffer (stdout igual ao stdio:
+// buffer de 4 KiB, linha se for terminal; stderr sem buffer).
+// Nada aqui chama a libc: so syscalls (xen_sys_direta_linux_x86_64).
+
+
+extern vein main() -> i32
+
+// ---------------------------------------------------------------- estado
+forge __ofs_nl_argc: stone = 0;
+forge __ofs_nl_argv: stone = 0;
+forge __ofs_nl_envp: stone = 0;
+forge __ofs_nl_auxv: stone = 0;
+forge __ofs_nl_page: stone = 0;     // 8 KiB: [0..4096) saida, [4096..8192) scratch (termios)
+forge __ofs_nl_out_n: stone = 0;
+forge __ofs_nl_out_tty: stone = -1; // -1 = ainda nao perguntado
+forge __ofs_nl_in_buf: stone = 0;
+forge __ofs_nl_in_pos: stone = 0;
+forge __ofs_nl_in_n: stone = 0;
+// template do PT_TLS (threads novas montam o bloco delas com isto: thread.ofs)
+forge __ofs_nl_tls_v: stone = 0;
+forge __ofs_nl_tls_f: stone = 0;
+forge __ofs_nl_tls_m: stone = 0;
+forge __ofs_nl_tls_a: stone = 1;
+
+// ---------------------------------------------------------------- acesso cru
+vein _nl_u64(a: stone) -> stone {
+    fracture {
+        forge p: *stone = a as *stone;
+        return *p;
+    }
+    return 0;
+}
+
+vein _nl_u32(a: stone) -> stone {
+    fracture {
+        forge p: *u32 = a as *u32;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _nl_put_u64(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *stone = a as *stone;
+        *p = v;
+    }
+}
+
+// pagina anonima de n bytes (0 se falhar)
+vein _nl_map(n: stone) -> stone {
+    forge r: stone = _sd_mmap(0, n, 3, 34, -1, 0);
+    if (r < 0 && r > -4096) { return 0; }
+    return r;
+}
+
+// ---------------------------------------------------------------- entrada
+vein _ofs_nolibc_entry(sp: stone) -> void {
+    __ofs_nl_argc = _nl_u64(sp);
+    __ofs_nl_argv = sp + 8;
+    __ofs_nl_envp = sp + 16 + __ofs_nl_argc * 8;
+    forge e: stone = __ofs_nl_envp;
+    while (_nl_u64(e) != 0) {
+        e = e + 8;
+    }
+    __ofs_nl_auxv = e + 8;
+    _nl_cpu_init();
+    _nl_tls_init();
+    _nl_heads();
+    forge rc: i32 = main();
+    exit(rc as stone);
+}
+
+// TLS: le o PT_TLS do auxv (AT_PHDR) e entrega a _nl_tls_arch (arch_*.ofs), que monta o bloco
+// e o registrador de thread. Sem PT_TLS o bloco tem tamanho 0.
+vein _nl_tls_init() -> void {
+    forge ph: stone = 0;
+    forge phnum: stone = 0;
+    forge phent: stone = 56;
+    forge a: stone = __ofs_nl_auxv;
+    while (_nl_u64(a) != 0) {
+        forge t: stone = _nl_u64(a);
+        if (t == 3) { ph = _nl_u64(a + 8); }
+        if (t == 4) { phent = _nl_u64(a + 8); }
+        if (t == 5) { phnum = _nl_u64(a + 8); }
+        a = a + 16;
+    }
+    forge memsz: stone = 0;
+    forge filesz: stone = 0;
+    forge vaddr: stone = 0;
+    forge align: stone = 1;
+    forge i: stone = 0;
+    while (ph != 0 && i < phnum) {
+        forge q: stone = ph + i * phent;
+        if (_nl_u32(q) == 7) {
+            vaddr = _nl_u64(q + 16);
+            filesz = _nl_u64(q + 32);
+            memsz = _nl_u64(q + 40);
+            align = _nl_u64(q + 48);
+        }
+        i = i + 1;
+    }
+    if (align < 1) { align = 1; }
+    // o layout do bloco TLS e o registrador de thread dependem da arquitetura: arch_*.ofs
+    __ofs_nl_tls_v = vaddr;
+    __ofs_nl_tls_f = filesz;
+    __ofs_nl_tls_m = memsz;
+    __ofs_nl_tls_a = align;
+    _nl_tls_arch(vaddr, filesz, memsz, align);
+}
+
+vein memcmp(a: *stone, b: *stone, n: stone) -> i32 {
+    forge pa: stone = a as stone;
+    forge pb: stone = b as stone;
+    forge i: stone = 0;
+    while (i < n) {
+        forge x: stone = 0;
+        forge y: stone = 0;
+        fracture {
+            forge xa: *u8 = (pa + i) as *u8;
+            forge yb: *u8 = (pb + i) as *u8;
+            x = (*xa) as stone;
+            y = (*yb) as stone;
+        }
+        if (x != y) { return (x - y) as i32; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+vein bcmp(a: *stone, b: *stone, n: stone) -> i32 {
+    return memcmp(a, b, n);
+}
+
+vein strcmp(a: obsidian, b: obsidian) -> i32 {
+    forge pa: stone = a as stone;
+    forge pb: stone = b as stone;
+    forge i: stone = 0;
+    while (true) {
+        forge x: stone = 0;
+        forge y: stone = 0;
+        fracture {
+            forge xa: *u8 = (pa + i) as *u8;
+            forge yb: *u8 = (pb + i) as *u8;
+            x = (*xa) as stone;
+            y = (*yb) as stone;
+        }
+        if (x != y) { return (x - y) as i32; }
+        if (x == 0) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- syscalls (nomes C)
+// Erro: -1 (como a libc); o errno nao e guardado (o runtime nao le).
+vein _nl_ret(r: stone) -> stone {
+    if (r < 0 && r > -4096) { return -1; }
+    return r;
+}
+
+vein write(fd: i32, buf: *stone, n: stone) -> stone {
+    return _nl_ret(_sd_write(fd as stone, buf as stone, n));
+}
+
+vein read(fd: i32, buf: *stone, n: stone) -> stone {
+    return _nl_ret(_sd_read(fd as stone, buf as stone, n));
+}
+
+vein open(path: obsidian, flags: i32, mode: i32) -> i32 {
+    return _nl_ret(_sd_openat(-100, path as stone, flags as stone, mode as stone)) as i32;
+}
+
+vein close(fd: i32) -> i32 {
+    return _nl_ret(_sd_close(fd as stone)) as i32;
+}
+
+vein lseek(fd: i32, off: stone, whence: i32) -> stone {
+    return _nl_ret(_sd_lseek(fd as stone, off, whence as stone));
+}
+
+// getenv: procura NOME=valor no envp guardado pelo _start
+vein getenv(name: obsidian) -> obsidian {
+    if (name == null) { return null; }
+    forge nl: stone = strlen(name);
+    forge e: stone = __ofs_nl_envp;
+    while (_nl_u64(e) != 0) {
+        forge s: stone = _nl_u64(e);
+        if (memcmp(s as *stone, name as *stone, nl) == 0) {
+            forge c: u8 = 0 as u8;
+            fracture {
+                forge pc: *u8 = (s + nl) as *u8;
+                c = *pc;
+            }
+            if (c == 61 as u8) { return (s + nl + 1) as obsidian; }
+        }
+        e = e + 8;
+    }
+    return null;
+}
+
+vein time(tloc: *stone) -> stone {
+    forge ts: stone = _nl_map(4096);
+    if (ts == 0) { return 0; }
+    _sd_clock_gettime(0, ts);
+    forge s: stone = _nl_u64(ts);
+    if (tloc != null) { _nl_put_u64(tloc as stone, s); }
+    _sd_munmap(ts, 4096);
+    return s;
+}
+
+// clock_gettime por syscall (o relogio do vDSO fica nos modulos que o usam, ver pulse)
+vein clock_gettime(clk: i32, tp: *stone) -> i32 {
+    return _nl_ret(_sd_clock_gettime(clk as stone, tp as stone)) as i32;
+}
+
+vein usleep(us: u32) -> i32 {
+    forge ts: stone = _nl_map(4096);
+    if (ts == 0) { return -1; }
+    _nl_put_u64(ts, (us as stone) / 1000000);
+    _nl_put_u64(ts + 8, ((us as stone) % 1000000) * 1000);
+    forge r: stone = _sd_nanosleep(ts, 0);
+    _sd_munmap(ts, 4096);
+    if (r < 0) { return -1; }
+    return 0;
+}
+
+// ---------------------------------------------------------------- saida
+// Escreve tudo (laço de write parcial).
+vein _nl_write_all(fd: stone, p: stone, n: stone) -> void {
+    forge done: stone = 0;
+    while (done < n) {
+        forge r: stone = _sd_write(fd, p + done, n - done);
+        if (r < 0 && r > -4096) { return; }
+        if (r <= 0) { return; }
+        done = done + r;
+    }
+}
+
+vein _nl_out_base() -> stone {
+    if (__ofs_nl_page == 0) {
+        __ofs_nl_page = _nl_map(8192);
+        if (__ofs_nl_page == 0) {
+            write(2, "ofs: sem memoria para a saida\n", 30);
+            exit(127);
+        }
+    }
+    return __ofs_nl_page;
+}
+
+// stdout e terminal? (TCGETS no fd 1; 0 = sim)
+vein _nl_stdout_tty() -> bool {
+    if (__ofs_nl_out_tty < 0) {
+        forge base: stone = _nl_out_base();
+        forge r: stone = _sd_ioctl(1, 21505, base + 4096);
+        if (r == 0) { __ofs_nl_out_tty = 1; } else { __ofs_nl_out_tty = 0; }
+    }
+    return __ofs_nl_out_tty == 1;
+}
+
+vein _ofs_out_flush() -> void {
+    if (__ofs_nl_out_n > 0) {
+        _nl_write_all(1, _nl_out_base(), __ofs_nl_out_n);
+        __ofs_nl_out_n = 0;
+    }
+}
+
+// saida de stdout: buffer de 4096 bytes; linha (flush a cada \n) se for terminal
+vein _ofs_out_put(p: stone, n: stone) -> void {
+    _nl_hlk();
+    _ofs_out_put_u(p, n);
+    _nl_hul();
+}
+
+vein _ofs_out_put_u(p: stone, n: stone) -> void {
+    forge base: stone = _nl_out_base();
+    forge tty: bool = _nl_stdout_tty();
+    forge i: stone = 0;
+    while (i < n) {
+        forge chunk: stone = n - i;
+        if (chunk > 4096 - __ofs_nl_out_n) { chunk = 4096 - __ofs_nl_out_n; }
+        forge cut: bool = false;
+        if (tty) {
+            // corta no \n para o flush de linha
+            forge j: stone = 0;
+            while (j < chunk) {
+                forge c: u8 = 0 as u8;
+                fracture {
+                    forge pc: *u8 = (p + i + j) as *u8;
+                    c = *pc;
+                }
+                if (c == 10 as u8) { chunk = j + 1; cut = true; break; }
+                j = j + 1;
+            }
+        }
+        memcpy((base + __ofs_nl_out_n) as *stone, (p + i) as *stone, chunk);
+        __ofs_nl_out_n = __ofs_nl_out_n + chunk;
+        i = i + chunk;
+        if (__ofs_nl_out_n >= 4096 || cut) {
+            _ofs_out_flush();
+        }
+    }
+}
+
+// saida de stderr: sem buffer
+vein _ofs_err_put(p: stone, n: stone) -> void {
+    _nl_write_all(2, p, n);
+}
+
+vein exit(code: stone) -> void {
+    _ofs_out_flush();
+    _sd_exit_group(code);
+}
+
+vein _exit(code: stone) -> void {
+    _sd_exit_group(code);
+}
+
+// ---------------------------------------------------------------- entrada padrao
+// getchar: stdin com buffer de 4096; antes de ler, se stdout e terminal, descarrega a saida
+vein getchar() -> stone {
+    if (__ofs_nl_in_buf == 0) {
+        __ofs_nl_in_buf = _nl_map(4096);
+        if (__ofs_nl_in_buf == 0) { return -1; }
+    }
+    if (__ofs_nl_in_pos >= __ofs_nl_in_n) {
+        if (_nl_stdout_tty()) { _ofs_out_flush(); }
+        forge r: stone = _sd_read(0, __ofs_nl_in_buf, 4096);
+        if (r <= 0) { return -1; }
+        __ofs_nl_in_n = r;
+        __ofs_nl_in_pos = 0;
+    }
+    forge c: stone = 0;
+    fracture {
+        forge pc: *u8 = (__ofs_nl_in_buf + __ofs_nl_in_pos) as *u8;
+        c = (*pc) as stone;
+    }
+    __ofs_nl_in_pos = __ofs_nl_in_pos + 1;
+    return c;
+}
+
+// ---------------------------------------------------------------- argv/envp (para process/env)
+vein ofs_nolibc_argc() -> stone {
+    return __ofs_nl_argc;
+}
+
+vein ofs_nolibc_argv(i: stone) -> obsidian {
+    if (i < 0 || i >= __ofs_nl_argc) { return null; }
+    return _nl_u64(__ofs_nl_argv + i * 8) as obsidian;
+}
+
+vein ofs_nolibc_envp() -> *stone {
+    return __ofs_nl_envp as *stone;
+}

@@ -1,0 +1,161 @@
+// `attach {F:app.oal}` num programa OFS: a interface faz parte da linguagem.
+//
+// O .oal e compilado aqui mesmo (tools/oalc_lib.ofs, o mesmo compilador da CLI oalc) e o
+// codigo OFS gerado entra no lugar do attach, como um arquivo anexado qualquer. A janela abre
+// por oal_app_abrir() (ou oal.abrir() no codigo do usuario), e o main fica assim:
+//
+//   - o programa nao tem `core main`: o ofscc cria um que so abre a janela;
+//   - o programa tem `core main`: o main roda e, no fim, a janela abre se ele nao abriu
+//     (oal.abrir() abre antes; oal.aberta() diz se ja abriu). Com `core main() -> stone`,
+//     um codigo diferente de 0 sai sem abrir a janela.
+//
+// Um programa tem uma interface .oal so. Precisa de build nativo (ofs build / ofs run);
+// o interpretador nao abre janelas.
+
+forge _oal_iface: obsidian = "";      // o .oal anexado (caminho normalizado), "" = nenhum
+forge _oal_from: obsidian = "";       // arquivo e linha do attach (mensagens)
+forge _oal_from_line: stone = 0;
+
+vein oal_is_iface(path: obsidian) -> bool {
+    forge n = ofs_str_len(path);
+    return n > 4 && ofs_str_eq(ofs_str_substr(path, n - 4, 4), ".oal");
+}
+
+vein oal_expand(from: obsidian, file_line: stone, oal_path: obsidian) -> obsidian {
+    forge p = normalize_path(oal_path);
+    if (path_seen(p)) { return ""; }
+    if (ofs_str_len(_oal_iface) > 0) {
+        _attach_errors++;
+        diag_emit("ERRO DE ATTACH", from + ":" + ofs_stone_to_obsidian(file_line), from, file_line, 0, LEVEL_FAULT,
+            "o programa ja tem a interface '" + _oal_iface + "'", "",
+            "um programa tem uma interface .oal so; junte as telas num arquivo .oal", false);
+        return "";
+    }
+    // Android: a interface vai pelo .oal (manifesto, icone, assets); o codigo gerado aqui e o do desktop
+    if (ofs_str_contains(_env("OFSCC_TARGET"), "android")) {
+        _attach_errors++;
+        diag_emit("ERRO DE OAL", from + ":" + ofs_stone_to_obsidian(file_line), from, file_line, 0, LEVEL_FAULT,
+            "attach de .oal no alvo Android ainda nao existe", "",
+            "use 'ofs build --target android " + oal_path + "'", false);
+        return "";
+    }
+    _oal_iface = p;
+    _oal_from = from;
+    _oal_from_line = file_line;
+    _oalc_modo_ofs = true;
+    forge gen = "";
+    tremor {
+        gen = oalc_gerar(p, "", "desktop", "");
+    } catch (e: obsidian) {
+        gen = "";
+        echo("oalc: " + e);
+    }
+    if (_errors > 0 || ofs_str_len(gen) == 0) {
+        _attach_errors++;
+        diag_emit("ERRO DE OAL", from + ":" + ofs_stone_to_obsidian(file_line), from, file_line, 0, LEVEL_FAULT,
+            "a interface '" + p + "' nao compilou", "",
+            "os erros do .oal estao acima (arquivo.oal:linha)", false);
+        return "";
+    }
+    return expand_attaches(p, gen);
+}
+
+// o programa tem interface? (depois da expansao)
+// o despejo OALC_TREE (migracao OLL) so existe na CLI oalc, que anexa o oll;
+// o ofscc nao liga _tree_on, entao aqui basta um corpo vazio
+vein olp_tree_dump() -> obsidian { return ""; }
+
+vein oal_has_iface() -> bool { return ofs_str_len(_oal_iface) > 0; }
+
+vein _oal_skip_ws(s: obsidian, i: stone, n: stone) -> stone {
+    while (i < n) {
+        forge c = ofs_str_char_at(s, i);
+        if (c != 32 && c != 9) { return i; }
+        i++;
+    }
+    return i;
+}
+
+// `core main(` ou `vein main(` comecando em i (depois do recuo)? Devolve o tamanho do
+// prefixo ate o nome inclusive ("core main"), ou 0.
+vein _oal_main_at(s: obsidian, i: stone, n: stone) -> stone {
+    forge kw = 0;
+    if (i + 4 <= n && (ofs_str_eq(ofs_str_substr(s, i, 4), "core") || ofs_str_eq(ofs_str_substr(s, i, 4), "vein"))) { kw = 4; }
+    if (kw == 0) { return 0; }
+    forge j = _oal_skip_ws(s, i + kw, n);
+    if (j == i + kw) { return 0; }
+    if (j + 4 > n || !ofs_str_eq(ofs_str_substr(s, j, 4), "main")) { return 0; }
+    forge k = _oal_skip_ws(s, j + 4, n);
+    if (k < n && ofs_str_char_at(s, k) == 40) { return j + 4 - i; }
+    return 0;
+}
+
+vein _oal_append(parts: Array<obsidian>, text: obsidian) -> void {
+    // as linhas novas apontam para o attach do .oal (mensagens de erro)
+    forge n = ofs_str_len(text);
+    forge i = 0;
+    while (i < n) {
+        if (ofs_str_char_at(text, i) == 10) {
+            ast_srcmap_add(_expanded_lines + 1, _oal_from, _oal_from_line);
+            _expanded_lines++;
+        }
+        i++;
+    }
+    ofs_array_push(parts, text);
+}
+
+// Ajusta o main do programa com interface (ver o topo do arquivo). src: o programa expandido.
+vein oal_main_policy(src: obsidian) -> obsidian {
+    forge n = ofs_str_len(src);
+    forge found = -1;     // inicio do `core main`
+    forge flen = 0;
+    forge count = 0;
+    forge ls = 0;
+    forge line = 1;       // linha do fonte expandido
+    forge k = 0;          // faixa do mapa de linhas (ast.ofs) que contem `line`
+    forge nmap = ofs_array_len(_srcmap_exp);
+    while (ls < n) {
+        while (k + 1 < nmap && ofs_array_get(_srcmap_exp, k + 1) <= line) { k++; }
+        // so o main do arquivo principal (modulo 0), na coluna 0: `vein main` dentro de
+        // namespace de biblioteca (odl.main, ofshtml.main) nao e o ponto de entrada
+        forge do_principal = nmap > 0 && ofs_array_get(_srcmap_mod, k) == 0;
+        if (do_principal) {
+            forge m = _oal_main_at(src, ls, n);
+            if (m > 0) {
+                count++;
+                found = ls;
+                flen = m;
+            }
+        }
+        // proxima linha
+        while (ls < n && ofs_str_char_at(src, ls) != 10) { ls++; }
+        ls++;
+        line++;
+    }
+    // mais de um main: o verificador mostra o erro de sempre
+    if (count > 1) { return src; }
+
+    forge parts: Array<obsidian> = [];
+    if (count == 0) {
+        ofs_array_push(parts, src);
+        if (n > 0 && ofs_str_char_at(src, n - 1) != 10) { _oal_append(parts, "\n"); }
+        _oal_append(parts, "core main() {\n    oal_app_abrir()\n}\n");
+        return join_parts(parts);
+    }
+
+    // o resto da linha do main diz se ele devolve um codigo (`-> stone`)
+    forge le = found + flen;
+    while (le < n && ofs_str_char_at(src, le) != 10) { le++; }
+    forge resto = ofs_str_substr(src, found + flen, le - found - flen);
+    forge devolve = ofs_str_contains(resto, "->") && !ofs_str_contains(resto, "void");
+    ofs_array_push(parts, ofs_str_substr(src, 0, found));
+    ofs_array_push(parts, "vein _ofs_main_app");
+    ofs_array_push(parts, ofs_str_substr(src, found + flen, n - found - flen));
+    if (n > 0 && ofs_str_char_at(src, n - 1) != 10) { _oal_append(parts, "\n"); }
+    if (devolve) {
+        _oal_append(parts, "core main() {\n    forge _rc = _ofs_main_app()\n    if (_rc != 0) { exit(_rc) }\n    if (!oal.aberta()) { oal_app_abrir() }\n}\n");
+    } else {
+        _oal_append(parts, "core main() {\n    _ofs_main_app()\n    if (!oal.aberta()) { oal_app_abrir() }\n}\n");
+    }
+    return join_parts(parts);
+}

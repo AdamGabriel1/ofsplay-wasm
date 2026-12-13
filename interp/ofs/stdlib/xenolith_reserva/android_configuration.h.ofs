@@ -1,0 +1,12 @@
+//! claim rift
+// reserva do xenolith (X4) para android/configuration.h: so as funcoes que a stdlib usa.
+// Gerada do clang do NDK (android26); nao edite a mao sem refazer a geracao.
+extern vein __system_property_get(a0: obsidian, a1: obsidian) -> i32
+extern vein AAssetManager_open(a0: *stone, a1: obsidian, a2: i32) -> *stone
+extern vein AAsset_read(a0: *stone, a1: *stone, a2: stone) -> i32
+extern vein AAsset_close(a0: *stone) -> void
+extern vein AAsset_getLength(a0: *stone) -> stone
+extern vein AConfiguration_new() -> *stone
+extern vein AConfiguration_delete(a0: *stone) -> void
+extern vein AConfiguration_fromAssetManager(a0: *stone, a1: *stone) -> void
+extern vein AConfiguration_getDensity(a0: *stone) -> i32

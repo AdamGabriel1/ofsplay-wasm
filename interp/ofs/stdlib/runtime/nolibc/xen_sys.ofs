@@ -1,0 +1,598 @@
+claim rift
+
+attach {F:core.ofs}
+
+// xenolith nativo (X2, parte 2): camada de sistema, versao POSIX (Linux e macOS).
+// Esta e a UNICA parte do xenolith que fala com o sistema; o resto (memoria,
+// texto, alocador) e OFS puro. Escolhas:
+//  - Esta e a via LIBC (padrao). Cada funcao chama o wrapper POSIX com nome
+//    proprio (read, write, open, lseek, clock_gettime...): a mesma interface do
+//    kernel, com assinatura fixa. A via DIRETA (syscall pelo quartz, sem libc) fica
+//    em xen_sys_direta*.ofs e entra pela Metamorfose (_met_modo, abaixo):
+//    OFS_METAMORFOSE=libc (padrao) | direta | sombra. Nenhuma funcao muda de via
+//    sem essa escolha.
+//  - so se usa o que e igual em Linux e macOS: O_RDONLY = 0, SEEK_SET/CUR/END =
+//    0/1/2, creat() (= O_WRONLY|O_CREAT|O_TRUNC, sem constante de flag), 0666.
+//    Os valores de O_CREAT/O_TRUNC/O_APPEND mudam entre as plataformas, por
+//    isso nenhum deles aparece aqui.
+//  - clock_gettime: CLOCK_MONOTONIC e 1 no Linux e 6 no macOS. Tenta-se 1 e, se
+//    falhar (so acontece no macOS), 6.
+//  - nomes com `_xs_` sao internos; a interface publica e xen_* (ver
+//    stdlib/xenolith.ofs). Erros viram -1.
+// Windows: ofs/stdlib/runtime/xen_sys_windows.ofs (kernel32), mesma interface.
+
+vein _xs_open(path: obsidian, flags: i32, mode: i32) -> i32 { return open(path, flags, mode); }
+vein _xs_creat(path: obsidian, mode: i32) -> i32 { return open(path, 577, mode); }
+vein _xs_read(fd: i32, buf: *stone, n: stone) -> stone { return read(fd, buf, n); }
+vein _xs_write(fd: i32, buf: *stone, n: stone) -> stone { return write(fd, buf, n); }
+vein _xs_close(fd: i32) -> i32 { return close(fd); }
+vein _xs_lseek(fd: i32, off: stone, whence: i32) -> stone { return lseek(fd, off, whence); }
+vein _xs_clock_gettime(clk: i32, ts: *stone) -> i32 { return clock_gettime(clk, ts); }
+vein _xs_time(tloc: *stone) -> stone { return time(tloc); }
+vein _xs_usleep(us: u32) -> i32 { return usleep(us); }
+
+// Abre um arquivo: mode 0 = so leitura (existente); 1 = escrita (cria ou
+// trunca, permissao 0666). Devolve o descritor, ou -1.
+vein xen_open(path: obsidian, mode: stone) -> stone {
+    if (_met_modo() == 1) {
+        _met_uso(1, "xen_open");
+        if (mode == 1) { return _sd_norm(_sd_openat(-100, _sd_t(path), 577, 438)); }
+        return _sd_norm(_sd_openat(-100, _sd_t(path), 0, 0));
+    }
+    if (mode == 1) { return _xs_creat(path, 438 as i32) as stone; }
+    return _xs_open(path, 0 as i32, 0 as i32) as stone;
+}
+
+// Le ate n bytes para buf. Devolve o total lido (0 no fim), ou -1.
+vein xen_read(fd: stone, buf: *stone, n: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(2, "xen_read"); return _sd_norm(_sd_read(fd, _sd_p(buf), n)); }
+    return _xs_read(fd as i32, buf, n);
+}
+
+// Escreve n bytes de buf. Devolve o total escrito, ou -1.
+vein xen_write(fd: stone, buf: *stone, n: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(4, "xen_write"); return _sd_norm(_sd_write(fd, _sd_p(buf), n)); }
+    return _xs_write(fd as i32, buf, n);
+}
+
+// Fecha o descritor. 0 ou -1.
+vein xen_close(fd: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(8, "xen_close"); return _sd_norm(_sd_close(fd)); }
+    return _xs_close(fd as i32) as stone;
+}
+
+// Move o ponteiro do arquivo: whence 0 = inicio, 1 = atual, 2 = fim. Devolve a
+// nova posicao, ou -1.
+vein xen_seek(fd: stone, off: stone, whence: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(16, "xen_seek"); return _sd_norm(_sd_lseek(fd, off, whence)); }
+    // sombra: so a consulta da posicao (off 0, whence 1) nao muda o arquivo
+    if (_met_modo() == 2 && off == 0 && whence == 1 && _met_c4 < _met_n) {
+        _met_c4 = _met_c4 + 1;
+        _met_uso(16, "xen_seek");
+        forge a = _xs_lseek(fd as i32, off, whence as i32);
+        forge b = _sd_norm(_sd_lseek(fd, off, whence));
+        _met_cmp(a, b, "xen_seek", "exato");
+        return a;
+    }
+    return _xs_lseek(fd as i32, off, whence as i32);
+}
+
+// "stat" simples: tamanho em bytes do arquivo, ou -1 se nao abre.
+vein xen_size(path: obsidian) -> stone {
+    forge fd = xen_open(path, 0);
+    if (fd < 0) { return -1; }
+    forge n = xen_seek(fd, 0, 2);
+    xen_close(fd);
+    return n;
+}
+
+// Relogio monotonico em nanossegundos desde um ponto qualquer (so diferencas
+// valem). Usa um bloco de 16 bytes (struct timespec) alocado pelo xen_alloc.
+vein xen_now_ns() -> stone {
+    if (_met_modo() == 1) { _met_uso(32, "xen_now_ns"); return _sd_clock_ns(1); }
+    if (_met_modo() == 2 && _met_c5 < _met_n) {
+        _met_c5 = _met_c5 + 1;
+        _met_uso(32, "xen_now_ns");
+        forge a = _xs_now_libc();
+        forge b = _sd_clock_ns(1);
+        _met_cmp_tempo(a, b, "xen_now_ns");
+        return a;
+    }
+    return _xs_now_libc();
+}
+
+vein _xs_now_libc() -> stone {
+    forge t = _xs_clock_ns(1 as i32);
+    if (t < 0) { t = _xs_clock_ns(6 as i32); }
+    return t;
+}
+
+// Relogio de parede em nanossegundos desde 1970 UTC (CLOCK_REALTIME = 0 no
+// Linux e no macOS). -1 se o relogio falhar.
+vein xen_wall_ns() -> stone {
+    if (_met_modo() == 1) { _met_uso(64, "xen_wall_ns"); return _sd_clock_ns(0); }
+    if (_met_modo() == 2 && _met_c6 < _met_n) {
+        _met_c6 = _met_c6 + 1;
+        _met_uso(64, "xen_wall_ns");
+        forge a = _xs_clock_ns(0 as i32);
+        forge b = _sd_clock_ns(0);
+        _met_cmp_tempo(a, b, "xen_wall_ns");
+        return a;
+    }
+    return _xs_clock_ns(0 as i32);
+}
+
+// Le um relogio com clock_gettime e devolve nanossegundos, ou -1 se falhar.
+vein _xs_clock_ns(clk: i32) -> stone {
+    forge ts: *stone = xen_alloc(16);
+    forge rc = _xs_clock_gettime(clk, ts);
+    forge sec: stone = 0;
+    forge nsec: stone = 0;
+    if (rc == 0) {
+        fracture {
+            forge w: *stone = ((ts as stone) + 8) as *stone;
+            sec = *ts;
+            nsec = *w;
+        }
+    }
+    xen_free(ts);
+    if (rc != 0) { return -1; }
+    return sec * 1000000000 + nsec;
+}
+
+// Tempo real (relogio de parede) em segundos desde 1970: time(NULL).
+vein xen_time() -> stone {
+    return _xs_time(null);
+}
+
+// Dorme ns nanossegundos (ns <= 0 nao dorme). Em pedacos de usleep, que
+// aceita ate 999999 microssegundos por chamada.
+vein xen_sleep_ns(ns: stone) -> void {
+    if (ns <= 0) { return; }
+    if (_met_modo() == 1) { _met_uso(128, "xen_sleep_ns"); _sd_sleep_ns(ns); return; }
+    forge us = ns / 1000;
+    while (us > 999999) {
+        _xs_usleep(999999 as u32);
+        us = us - 999999;
+    }
+    if (us > 0) { _xs_usleep(us as u32); }
+}
+
+
+// stone -> ponteiro (o `as` de ponteiro so vale dentro de fracture)
+vein _xs_ptr(x: stone) -> *stone {
+    forge p: *stone = null;
+    fracture { p = x as *stone; }
+    return p;
+}
+
+// ---- L1: via direta (syscall pelo quartz) e Metamorfose ---------------------
+// OFS_METAMORFOSE=libc (padrao) | direta | sombra, lida UMA vez (memo). direta usa a
+// syscall do kernel nas funcoes com via direta (ver _met_uso). sombra roda a libc e a
+// direta nas primeiras OFS_METAMORFOSE_N chamadas (padrao 16) de cada funcao sem efeito
+// colateral (relogio; posicao do arquivo so na consulta), compara, devolve a da libc e
+// registra em OFS_METAMORFOSE_RELATORIO. Fora do Linux (ou sem a variante) vale libc.
+vein _xs_getenv(name: obsidian) -> obsidian { return getenv(name); }
+forge _met_modo_v: stone = -1;
+forge _met_n: stone = 16;
+forge _met_mask: stone = 0;
+forge _met_c4: stone = 0;
+forge _met_c5: stone = 0;
+forge _met_c6: stone = 0;
+
+// 0 = libc, 1 = direta, 2 = sombra (com a via direta disponivel; senao 0)
+vein _met_modo() -> stone {
+    if (_met_modo_v >= 0) { return _met_modo_v; }
+    _met_modo_v = 0;
+    forge m = ofs_getenv("OFS_METAMORFOSE");
+    if (ofs_str_eq(m, "direta") && _sd_disponivel()) { _met_modo_v = 1; }
+    if (ofs_str_eq(m, "sombra") && _sd_disponivel()) { _met_modo_v = 2; }
+    forge nt = ofs_getenv("OFS_METAMORFOSE_N");
+    if (ofs_str_len(nt) > 0) {
+        forge v: stone = 0;
+        forge i = 0;
+        while (i < ofs_str_len(nt)) {
+            forge c = ofs_str_char_at(nt, i);
+            if (c >= 48 && c <= 57) { v = v * 10 + (c - 48); }
+            i++;
+        }
+        _met_n = v;
+    }
+    return _met_modo_v;
+}
+
+// texto -> endereco (para a syscall); o `as` de ponteiro so vale dentro de fracture
+vein _sd_t(s: obsidian) -> stone {
+    forge x: stone = 0;
+    fracture { x = s as stone; }
+    return x;
+}
+
+// *stone -> endereco
+vein _sd_p(p: *stone) -> stone {
+    forge x: stone = 0;
+    fracture { x = p as stone; }
+    return x;
+}
+
+// valor do kernel -> valor do xen_sys: negativo (-errno) vira -1
+vein _sd_norm(r: stone) -> stone {
+    if (r < 0) { return -1; }
+    return r;
+}
+
+// relogio pela syscall (sem vDSO): nanossegundos, ou -1
+vein _sd_clock_ns(clk: stone) -> stone {
+    forge ts: *stone = xen_alloc(16);
+    forge rc = _sd_clock_gettime(clk, _sd_p(ts));
+    forge sec: stone = 0;
+    forge nsec: stone = 0;
+    if (rc == 0) {
+        fracture {
+            forge w: *stone = ((ts as stone) + 8) as *stone;
+            sec = *ts;
+            nsec = *w;
+        }
+    }
+    xen_free(ts);
+    if (rc != 0) { return -1; }
+    return sec * 1000000000 + nsec;
+}
+
+// dorme pela syscall; EINTR (-4) recomeca com o tempo que faltou
+vein _sd_sleep_ns(ns: stone) -> void {
+    forge req: *stone = xen_alloc(16);
+    forge rem: *stone = xen_alloc(16);
+    fracture {
+        *req = ns / 1000000000;
+        *(((req as stone) + 8) as *stone) = ns % 1000000000;
+    }
+    forge rc = _sd_nanosleep(_sd_p(req), _sd_p(rem));
+    while (rc == -4) {
+        fracture {
+            *req = *rem;
+            *(((req as stone) + 8) as *stone) = *(((rem as stone) + 8) as *stone);
+        }
+        rc = _sd_nanosleep(_sd_p(req), _sd_p(rem));
+    }
+    xen_free(req);
+    xen_free(rem);
+}
+
+// primeiro uso de uma funcao no processo, com OFS_METAMORFOSE_RELATORIO: bit em _met_mask
+vein _met_uso(bit: stone, nome: obsidian) -> void {
+    if ((_met_mask / bit) % 2 == 1) { return; }
+    _met_mask = _met_mask + bit;
+    _met_log("uso " + nome + " " + _met_nome_modo());
+}
+
+vein _met_nome_modo() -> obsidian {
+    if (_met_modo_v == 2) { return "sombra"; }
+    return "direta";
+}
+
+// uma linha no relatorio (acrescenta; sem relatorio, nao faz nada)
+vein _met_log(linha: obsidian) -> void {
+    forge r = ofs_getenv("OFS_METAMORFOSE_RELATORIO");
+    if (ofs_str_len(r) == 0) { return; }
+    forge fd = _xs_open(r, 1089 as i32, 420 as i32);
+    if (fd < 0) { return; }
+    forge l = linha + "\n";
+    _xs_write(fd as i32, _xs_ptr(_sd_t(l)), ofs_str_len(l));
+    _xs_close(fd as i32);
+}
+
+// sombra de um relogio: nas duas, a diferenca fica abaixo de 1 segundo
+vein _met_cmp_tempo(a: stone, b: stone, nome: obsidian) -> void {
+    forge d = a - b;
+    if (d < 0) { d = -d; }
+    if (a >= 0 && b >= 0 && d < 1000000000) { _met_log("sombra " + nome + " ok"); return; }
+    _met_log("sombra " + nome + " difere libc=" + ofs_stone_to_obsidian(a) + " direta=" + ofs_stone_to_obsidian(b));
+}
+
+// sombra de um valor que tem de ser igual (rotulo: "exato")
+vein _met_cmp(a: stone, b: stone, nome: obsidian, regra: obsidian) -> void {
+    if (a == b) { _met_log("sombra " + nome + " ok"); return; }
+    _met_log("sombra " + nome + " difere libc=" + ofs_stone_to_obsidian(a) + " direta=" + ofs_stone_to_obsidian(b) + " (" + regra + ")");
+}
+
+// ---- X2, parte 3: rede (sockets IPv4) e threads ---------------------------
+// Rede: IPv4 e IPv6 (sockaddr_in e sockaddr_in6 do Linux; sin_family de 2 bytes, sem sin_len).
+// O layout do macOS (sin_len + sin_family de 1 byte) nao e validado aqui.
+// Nome: literal ("a.b.c.d", "::1") ou nome ("localhost"), pelo getaddrinfo (AF_UNSPEC
+// em xen_connect_host e xen_listen_host; na familia do socket em xen_connect e xen_bind).
+// Threads: pthread_create/join; o mutex e pthread_mutex_init (nao zero), para
+// valer tambem onde o inicializador zerado nao e o padrao (macOS).
+
+// As assinaturas dos simbolos de rede (socket, connect, bind, listen, accept,
+// send, recv, setsockopt, getaddrinfo) sao as do C, iguais as de net.ofs: o
+// compilador confere que um mesmo simbolo C tem uma so assinatura (int = i32,
+// socklen_t = u32, size_t/ssize_t = stone). Quem chama converte com `as`.
+vein _xs_socket(domain: i32, type: i32, proto: i32) -> i32 { return _nl_ret(_sd_socket(domain as stone, type as stone, proto as stone)) as i32; }
+vein _xs_connect(fd: i32, addr: *stone, len: u32) -> i32 { return _nl_ret(_sd_connect(fd as stone, addr as stone, len as stone)) as i32; }
+vein _xs_bind(fd: i32, addr: *stone, len: u32) -> i32 { return _nl_ret(_sd_bind(fd as stone, addr as stone, len as stone)) as i32; }
+vein _xs_listen(fd: i32, backlog: i32) -> i32 { return _nl_ret(_sd_listen(fd as stone, backlog as stone)) as i32; }
+vein _xs_accept(fd: i32, addr: *stone, len: *u32) -> i32 { return _nl_ret(_sd_accept4(fd as stone, addr as stone, len as stone, 0)) as i32; }
+vein _xs_send(fd: i32, buf: *stone, n: stone, flags: i32) -> stone { return _nl_ret(_sd_sendto(fd as stone, buf as stone, n, flags as stone, 0, 0)); }
+vein _xs_recv(fd: i32, buf: *stone, n: stone, flags: i32) -> stone { return _nl_ret(_sd_recvfrom(fd as stone, buf as stone, n, flags as stone, 0, 0)); }
+vein _xs_setsockopt(fd: i32, level: i32, name: i32, val: *stone, len: u32) -> i32 { return _nl_ret(_sd_setsockopt(fd as stone, level as stone, name as stone, val as stone, len as stone)) as i32; }
+vein _xs_pthread_create(th: *stone, attr: *stone, start: *stone, arg: *stone) -> i32 { return pthread_create(th, attr, start, arg); }
+vein _xs_pthread_join(th: stone, ret: *stone) -> i32 { return pthread_join(th, ret); }
+vein _xs_pthread_mutex_init(m: *stone, attr: *stone) -> i32 { return pthread_mutex_init(m, attr); }
+vein _xs_pthread_mutex_lock(m: *stone) -> i32 { return pthread_mutex_lock(m); }
+vein _xs_pthread_mutex_unlock(m: *stone) -> i32 { return pthread_mutex_unlock(m); }
+vein _xs_pthread_mutex_destroy(m: *stone) -> i32 { return 0; }
+vein _xs_getaddrinfo(node: obsidian, service: obsidian, hints: *stone, res: *stone) -> i32 { return getaddrinfo(node, service, hints, res); }
+vein _xs_freeaddrinfo(res: *stone) -> void { freeaddrinfo(res); }
+vein _xs_getsockname(fd: stone, addr: *stone, len: *stone) -> stone { return _nl_ret(_sd_getsockname(fd, addr as stone, len as stone)); }
+
+// 0xFFFFFFFF (um -1 de C int lido como stone) vira -1
+vein _xs_i32(x: stone) -> stone {
+    if (x == 4294967295) { return -1; }
+    return x;
+}
+
+// zero (sucesso) vira 0; qualquer outro valor vira -1
+vein _xs_ok(x: stone) -> stone {
+    if (x == 0) { return 0; }
+    return -1;
+}
+
+// Cria um socket (domain/type como em socket(2); AF_INET = 2, SOCK_STREAM = 1,
+// SOCK_DGRAM = 2 valem em Linux e macOS). Devolve o descritor, ou -1.
+vein xen_socket(domain: stone, type: stone, proto: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(256, "xen_socket"); return _sd_norm(_sd_socket(domain, type, proto)); }
+    return _xs_i32(_xs_socket(domain as i32, type as i32, proto as i32) as stone);
+}
+
+// Enderecos (IPv4 e IPv6) pelo getaddrinfo, AF_UNSPEC quando o host pede.
+// Campos do struct addrinfo, por deslocamento: ai_family +4 (int), ai_socktype +8,
+// ai_protocol +12, ai_addrlen +16 (4 bytes lidos), ai_addr +24 e ai_next +40. No
+// bionic e no macOS, ai_addr fica em +32 (o +24 e ai_canonname, nulo sem
+// AI_CANONNAME): por isso +24 e, se nulo, +32.
+
+// Resolve host:port (SOCK_STREAM) para a familia `fam` (0 = qualquer). Devolve a
+// cabeca da lista (liberar com _xs_ai_free), ou 0 se nao resolver.
+vein _xs_ai_get(host: obsidian, port: stone, fam: stone) -> stone {
+    forge hints: *stone = xen_alloc(48);
+    forge res: *stone = xen_alloc(8);
+    forge rb: stone = 0;
+    fracture {
+        *hints = fam * 4294967296;   // ai_flags = 0 e ai_family = fam (em +4)
+        *(((hints as stone) + 8) as *stone) = 1;   // ai_socktype = SOCK_STREAM
+        *(((hints as stone) + 16) as *stone) = 0;
+        *(((hints as stone) + 24) as *stone) = 0;
+        *(((hints as stone) + 32) as *stone) = 0;
+        *(((hints as stone) + 40) as *stone) = 0;
+        *res = 0;
+    }
+    forge rc = _xs_getaddrinfo(host, ofs_stone_to_obsidian(port), hints, res) as stone;
+    fracture { rb = *res; }
+    xen_free(hints);
+    xen_free(res);
+    if (rc != 0) { return 0; }
+    return rb;
+}
+
+vein _xs_ai_free(rb: stone) -> void {
+    _xs_freeaddrinfo(_xs_ptr(rb));
+}
+
+// inteiro de 4 bytes do addrinfo no deslocamento `off`
+vein _xs_ai_i32(p: stone, off: stone) -> stone {
+    forge v: stone = 0;
+    fracture { v = (*((p + off) as *i32)) as stone; }
+    return v;
+}
+
+// ponteiro (8 bytes) do addrinfo no deslocamento `off`
+vein _xs_ai_ptr(p: stone, off: stone) -> stone {
+    forge v: stone = 0;
+    fracture { v = *((p + off) as *stone); }
+    return v;
+}
+
+// Familia (sa_family, 2 bytes) do socket fd pelo getsockname (Linux e macOS: um
+// socket sem endereco ja devolve a familia). -1 se falhar.
+vein _xs_fd_family(fd: stone) -> stone {
+    forge buf: *stone = xen_alloc(128);
+    forge lenbuf: *stone = xen_alloc(8);
+    fracture { *lenbuf = 128; }
+    forge rc = _xs_getsockname(fd, buf, lenbuf);
+    forge fam: stone = -1;
+    if (_xs_ok(_xs_i32(rc)) == 0) {
+        fracture { fam = (*buf) & 65535; }
+    }
+    xen_free(buf);
+    xen_free(lenbuf);
+    return fam;
+}
+
+// connect (op 0) ou bind (op 1) do fd num endereco da lista (um so, `ai`).
+// 0 se deu certo, ou -1.
+vein _xs_try_entry(fd: stone, ai: stone, op: stone) -> stone {
+    forge sa = _xs_ai_ptr(ai, 24);
+    if (sa == 0) { sa = _xs_ai_ptr(ai, 32); }
+    forge alen = _xs_ai_i32(ai, 16);
+    if (sa == 0 || alen <= 0) { return -1; }
+    forge rc: stone = 0;
+    if (op == 0) {
+        rc = _xs_connect(fd as i32, _xs_ptr(sa), alen as u32) as stone;
+    } else {
+        rc = _xs_bind(fd as i32, _xs_ptr(sa), alen as u32) as stone;
+    }
+    return _xs_ok(_xs_i32(rc));
+}
+
+// Tenta cada endereco da lista no MESMO fd (a familia ja bate: a lista foi
+// filtrada por ela), na ordem. 0 no primeiro que der certo, ou -1.
+vein _xs_try_list(fd: stone, rb: stone, op: stone) -> stone {
+    forge cur = rb;
+    while (cur != 0) {
+        if (_xs_try_entry(fd, cur, op) == 0) { return 0; }
+        cur = _xs_ai_ptr(cur, 40);
+    }
+    return -1;
+}
+
+// Liga SO_REUSEADDR (SOL_SOCKET = 1, SO_REUSEADDR = 2: valores do Linux; no
+// macOS sao 0xffff e 4, ainda sem gancho). Assim um servidor religa a porta
+// logo depois de fechar (sem TIME_WAIT). 0, ou -1.
+vein xen_reuse(fd: stone) -> stone {
+    if (_met_modo() == 1) {
+        _met_uso(8192, "xen_reuse");
+        forge vd: *stone = xen_alloc(8);
+        fracture { *vd = 1; }
+        forge rd = _sd_norm(_sd_setsockopt(fd, 1, 2, _sd_p(vd), 4));
+        xen_free(vd);
+        return rd;
+    }
+    forge v: *stone = xen_alloc(8);
+    fracture { *v = 1; }
+    forge rc = _xs_setsockopt(fd as i32, 1 as i32, 2 as i32, v, 4 as u32) as stone;
+    xen_free(v);
+    return _xs_ok(_xs_i32(rc));
+}
+
+// Entrada publica: connect e bind num fd ja criado. A familia vem do proprio fd
+// (getsockname), e a lista de enderecos e filtrada por ela: "127.0.0.1" num
+// socket IPv6 da erro, e "::1" num socket IPv4 tambem. 0, ou -1.
+vein xen_connect(fd: stone, host: obsidian, port: stone) -> stone {
+    forge fam = _xs_fd_family(fd);
+    if (fam < 0) { return -1; }
+    forge rb = _xs_ai_get(host, port, fam);
+    if (rb == 0) { return -1; }
+    forge rc = _xs_try_list(fd, rb, 0);
+    _xs_ai_free(rb);
+    return rc;
+}
+
+vein xen_bind(fd: stone, host: obsidian, port: stone) -> stone {
+    forge fam = _xs_fd_family(fd);
+    if (fam < 0) { return -1; }
+    forge rb = _xs_ai_get(host, port, fam);
+    if (rb == 0) { return -1; }
+    forge rc = _xs_try_list(fd, rb, 1);
+    _xs_ai_free(rb);
+    return rc;
+}
+
+// Conecta a host:port criando o socket: tenta os enderecos na ordem do
+// resolvedor (IPv6 e IPv4). Devolve o descritor conectado, ou -1.
+vein xen_connect_host(host: obsidian, port: stone) -> stone {
+    forge rb = _xs_ai_get(host, port, 0);
+    if (rb == 0) { return -1; }
+    forge out: stone = -1;
+    forge cur = rb;
+    while (cur != 0 && out < 0) {
+        forge fd = xen_socket(_xs_ai_i32(cur, 4), _xs_ai_i32(cur, 8), _xs_ai_i32(cur, 12));
+        if (fd >= 0) {
+            if (_xs_try_entry(fd, cur, 0) == 0) { out = fd; } else { xen_close(fd); }
+        }
+        cur = _xs_ai_ptr(cur, 40);
+    }
+    _xs_ai_free(rb);
+    return out;
+}
+
+// Escuta em host:port criando o socket (SO_REUSEADDR ligado, como em xen_reuse).
+// Tenta os enderecos na ordem do resolvedor. Devolve o descritor, ou -1.
+vein xen_listen_host(host: obsidian, port: stone, backlog: stone) -> stone {
+    forge rb = _xs_ai_get(host, port, 0);
+    if (rb == 0) { return -1; }
+    forge out: stone = -1;
+    forge cur = rb;
+    while (cur != 0 && out < 0) {
+        forge fd = xen_socket(_xs_ai_i32(cur, 4), _xs_ai_i32(cur, 8), _xs_ai_i32(cur, 12));
+        if (fd >= 0) {
+            xen_reuse(fd);
+            if (_xs_try_entry(fd, cur, 1) == 0 && xen_listen(fd, backlog) == 0) { out = fd; } else { xen_close(fd); }
+        }
+        cur = _xs_ai_ptr(cur, 40);
+    }
+    _xs_ai_free(rb);
+    return out;
+}
+
+// Escuta no socket fd com a fila `backlog`. 0, ou -1.
+vein xen_listen(fd: stone, backlog: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(512, "xen_listen"); return _sd_norm(_sd_listen(fd, backlog)); }
+    return _xs_ok(_xs_i32(_xs_listen(fd as i32, backlog as i32) as stone));
+}
+
+// Aceita uma conexao (o endereco do cliente nao e devolvido). Devolve o novo
+// descritor, ou -1.
+vein xen_accept(fd: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(1024, "xen_accept"); return _sd_norm(_sd_accept4(fd, 0, 0, 0)); }
+    return _xs_i32(_xs_accept(fd as i32, null, null) as stone);
+}
+
+// Envia ate n bytes de buf. Devolve o total enviado, ou -1. Um envio para
+// conexao fechada pelo outro lado pode disparar SIGPIPE (sem MSG_NOSIGNAL, que
+// nao e igual em todas as plataformas).
+vein xen_send(fd: stone, buf: *stone, n: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(2048, "xen_send"); return _sd_norm(_sd_sendto(fd, _sd_p(buf), n, 0, 0, 0)); }
+    return _xs_send(fd as i32, buf, n, 0 as i32);
+}
+
+// Recebe ate n bytes em buf. Devolve o total (0 = conexao fechada), ou -1.
+vein xen_recv(fd: stone, buf: *stone, n: stone) -> stone {
+    if (_met_modo() == 1) { _met_uso(4096, "xen_recv"); return _sd_norm(_sd_recvfrom(fd, _sd_p(buf), n, 0, 0, 0)); }
+    return _xs_recv(fd as i32, buf, n, 0 as i32);
+}
+
+// Cria uma thread que roda `rotina` com `arg`. `rotina` e o endereco de uma vein
+// com a forma `vein(stone) -> stone` (fault_addr(minha_vein)). Devolve o
+// identificador (para xen_thread_join), ou -1.
+vein xen_thread_create(rotina: stone, arg: stone) -> stone {
+    __ofs_gen_mt_init();
+    forge th: *stone = xen_alloc(8);
+    forge rc: i32 = 0;
+    fracture { rc = _xs_pthread_create(th, null, rotina as *stone, arg as *stone); }
+    if (rc != 0) {
+        xen_free(th);
+        return -1;
+    }
+    forge out: stone = 0;
+    fracture { out = th as stone; }
+    return out;
+}
+
+// Espera a thread h (criada por xen_thread_create) terminar e libera o
+// identificador. Devolve 0, ou -1 se h nao e valido.
+vein xen_thread_join(h: stone) -> stone {
+    if (h <= 0) { return -1; }
+    forge th: *stone = _xs_ptr(h);
+    forge tid: stone = 0;
+    fracture { tid = *th; }
+    forge rc = _xs_pthread_join(tid, null);
+    xen_free(th);
+    return rc as stone;
+}
+
+// Mutex de threads: cria (ja inicializado), trava, destrava e libera.
+vein xen_mutex_new() -> stone {
+    forge m: *stone = xen_alloc(64);
+    if (_xs_pthread_mutex_init(m, null) != 0) {
+        xen_free(m);
+        return -1;
+    }
+    forge out: stone = 0;
+    fracture { out = m as stone; }
+    return out;
+}
+
+vein xen_mutex_lock(m: stone) -> stone {
+    return _xs_pthread_mutex_lock(_xs_ptr(m)) as stone;
+}
+
+vein xen_mutex_unlock(m: stone) -> stone {
+    return _xs_pthread_mutex_unlock(_xs_ptr(m)) as stone;
+}
+
+vein xen_mutex_free(m: stone) -> stone {
+    if (m <= 0) { return -1; }
+    forge rc = _xs_pthread_mutex_destroy(_xs_ptr(m));
+    xen_free(_xs_ptr(m));
+    return rc as stone;
+}

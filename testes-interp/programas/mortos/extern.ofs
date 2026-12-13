@@ -1,0 +1,6 @@
+// Declaracao extern: exige FFI, nao existe no WASM (linha 2)
+extern vein ofs_pow(base: crystal, exp: crystal) -> crystal
+
+core main() {
+    echo(ofs_pow(2.0, 3.0));
+}

@@ -1,0 +1,72 @@
+claim rift
+
+// xenolith nativo (X2): memoria, texto e alocador escritos em OFS, dentro do
+// runtime magma (stdlib/runtime/xen_*.ofs). Estas declaracoes apontam para
+// essas funcoes; use `attach {xenolith}` para chamar. Ponteiros: *stone e
+// o endereco; obsidian e texto C (terminado em 0). Null e tratado como texto
+// vazio nas funcoes de texto (xen_strlen devolve 0).
+//
+// Memoria: xen_memcpy (sem sobreposicao), xen_memmove, xen_memset (c e um byte),
+// xen_memcmp (bytes sem sinal; devolve a diferenca do primeiro byte diferente).
+// Texto: xen_strlen, xen_strcmp, xen_strncmp, xen_strchr, xen_strdup.
+// Alocador: xen_alloc (zerado), xen_realloc, xen_free. Um bloco de xen_alloc so
+// se libera com xen_free (ou xen_realloc). xen_strdup e xen_free/xen_realloc
+// aceitam blocos da libc (calloc/malloc): esses ficam liberaveis por ofs_free.
+
+extern vein xen_memcpy(dst: *stone, src: *stone, n: stone) -> *stone
+extern vein xen_memmove(dst: *stone, src: *stone, n: stone) -> *stone
+extern vein xen_memset(dst: *stone, c: i32, n: stone) -> *stone
+extern vein xen_memcmp(a: *stone, b: *stone, n: stone) -> stone
+extern vein xen_strlen(s: obsidian) -> stone
+extern vein xen_strcmp(a: obsidian, b: obsidian) -> stone
+extern vein xen_strncmp(a: obsidian, b: obsidian, n: stone) -> stone
+extern vein xen_strchr(s: obsidian, c: stone) -> obsidian
+extern vein xen_strdup(s: obsidian) -> obsidian
+extern vein xen_alloc(size: stone) -> *stone
+extern vein xen_realloc(ptr: *stone, size: stone) -> *stone
+extern vein xen_free(ptr: *stone) -> void
+
+// Camada de sistema (X2, parte 2): xen_sys.ofs (POSIX) ou xen_sys_windows.ofs
+// (kernel32), a mesma interface. Descritor: -1 = erro. xen_open: mode 0 le,
+// 1 cria ou trunca. xen_seek: whence 0 inicio, 1 atual, 2 fim. xen_now_ns e
+// monotonico (so diferencas valem); xen_wall_ns e o relogio de parede em
+// nanossegundos desde 1970 UTC (CLOCK_REALTIME ou FILETIME); xen_time e o
+// mesmo relogio em segundos inteiros.
+extern vein xen_open(path: obsidian, mode: stone) -> stone
+extern vein xen_read(fd: stone, buf: *stone, n: stone) -> stone
+extern vein xen_write(fd: stone, buf: *stone, n: stone) -> stone
+extern vein xen_close(fd: stone) -> stone
+extern vein xen_seek(fd: stone, off: stone, whence: stone) -> stone
+extern vein xen_size(path: obsidian) -> stone
+extern vein xen_now_ns() -> stone
+extern vein xen_wall_ns() -> stone
+extern vein xen_time() -> stone
+extern vein xen_sleep_ns(ns: stone) -> void
+
+// Rede (X2, parte 3; IPv4 e IPv6): xen_socket(domain, type, proto); xen_connect,
+// xen_bind(fd, host, porta) com host "a.b.c.d", "::1" ou "localhost" (a familia
+// vem do fd); xen_connect_host(host, porta) e xen_listen_host(host, porta,
+// backlog) criam o socket e tentam os enderecos em ordem; xen_listen;
+// xen_accept (devolve o descritor do cliente); xen_send/xen_recv(fd, buf, n).
+// xen_close (acima) fecha o socket. Erro = -1.
+extern vein xen_socket(domain: stone, type: stone, proto: stone) -> stone
+extern vein xen_connect(fd: stone, host: obsidian, port: stone) -> stone
+extern vein xen_bind(fd: stone, host: obsidian, port: stone) -> stone
+extern vein xen_connect_host(host: obsidian, port: stone) -> stone
+extern vein xen_listen_host(host: obsidian, port: stone, backlog: stone) -> stone
+extern vein xen_reuse(fd: stone) -> stone
+extern vein xen_listen(fd: stone, backlog: stone) -> stone
+extern vein xen_accept(fd: stone) -> stone
+extern vein xen_send(fd: stone, buf: *stone, n: stone) -> stone
+extern vein xen_recv(fd: stone, buf: *stone, n: stone) -> stone
+
+// Threads e mutex (X2, parte 3): xen_thread_create(fault_addr(vein), arg)
+// roda a vein (vein(stone) -> stone) numa thread e devolve o identificador;
+// xen_thread_join(h) espera e libera. xen_mutex_new/lock/unlock/free.
+// So funcionam no nativo: o `ofs run` nao cria threads sobre veins interpretadas.
+extern vein xen_thread_create(entry: stone, arg: stone) -> stone
+extern vein xen_thread_join(h: stone) -> stone
+extern vein xen_mutex_new() -> stone
+extern vein xen_mutex_lock(m: stone) -> stone
+extern vein xen_mutex_unlock(m: stone) -> stone
+extern vein xen_mutex_free(m: stone) -> stone

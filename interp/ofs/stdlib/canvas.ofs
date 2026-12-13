@@ -1,0 +1,873 @@
+claim rift
+
+attach {F:bedrock.ofs}
+attach {F:window.ofs}
+attach {F:fs.ofs}
+
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein ofs_stone_to_obsidian(v: stone) -> obsidian
+extern vein ofs_sqrt(v: crystal) -> crystal
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_array_pop(a: Array) -> stone
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fclose(f: *stone) -> i32
+extern vein fputs(s: obsidian, f: *stone) -> i32
+extern vein fputc(c: i32, f: *stone) -> i32
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+
+rift vein ofs_window_present_pixels(buf: *stone) -> void bind "ofs_window_present_stone_rgba" abi c
+
+// Pixel opaco do buffer: 4 bytes (u32), ja na ordem da janela e com alfa 0xFF:
+//   ordem padrao (X11, XImage BGRA): 0xFFRRGGBB
+//   ordem RGBA (Android RGBA_8888, ligada pelo oal_android): 0xFFBBGGRR
+// clear_transparent usa 0x00000000 nas areas sem desenho da janela; o que se mistura
+// por cima guarda alfa PRE-MULTIPLICADO (RGB ja multiplicado pelo alfa).
+// A API continua recebendo e devolvendo cores 0xRRGGBB (pixel_of/rgb_of
+// convertem uma vez por chamada); a mistura alfa trata os 3 canais igual e
+// nao depende da ordem. Antes: 1 stone (8 bytes) por pixel, convertido a
+// cada quadro na copia para a janela.
+monolith Canvas {
+    width: stone
+    height: stone
+    buffer: *stone      // w*h pixels u32 (ver acima); use canvas.px_ptr/read_px/write_px
+}
+
+namespace canvas {
+    forge BYTES_PER_PIXEL: stone = 4;
+    forge _rgba: bool = false;
+
+    // Ordem RGBA_8888 (R no byte baixo). Chame antes de criar canvases.
+    vein set_rgba_order(on: bool) -> bool {
+        _rgba = on;
+        return on;
+    }
+
+    vein rgba_order() -> bool { return _rgba; }
+
+    // 0xRRGGBB -> valor gravado no buffer
+    vein pixel_of(rgb: stone) -> stone {
+        forge v = rgb & 16777215;
+        if (_rgba) { v = ((v & 255) << 16) | (v & 65280) | ((v >> 16) & 255); }
+        return 4278190080 | v;
+    }
+
+    // valor do buffer -> 0xRRGGBB
+    vein rgb_of(px: stone) -> stone {
+        forge v = px & 16777215;
+        if (_rgba) { v = ((v & 255) << 16) | (v & 65280) | ((v >> 16) & 255); }
+        return v;
+    }
+
+    // ponteiro para o pixel i do buffer
+    vein px_ptr(buf: *stone, i: stone) -> *u32 {
+        fracture {
+            forge b: *u32 = buf as *u32;
+            return fault_step(b, i);
+        }
+    }
+
+    vein read_px(buf: *stone, i: stone) -> stone {
+        fracture {
+            forge p: *u32 = px_ptr(buf, i);
+            forge v: u32 = *p;
+            return v as stone;
+        }
+    }
+
+    vein write_px(buf: *stone, i: stone, px: stone) -> void {
+        fracture {
+            forge p: *u32 = px_ptr(buf, i);
+            *p = px as u32;
+        }
+    }
+
+    // buffer de pixels w*h (para quem monta o proprio Canvas)
+    vein alloc_pixels(w: stone, h: stone) -> *stone {
+        forge n = w * h * 4;
+        if (n < 4) { n = 4; }
+        return ofs_alloc(n);
+    }
+
+    vein create(w: stone, h: stone) -> Canvas {
+        forge cv: Canvas;
+        cv.width = w;
+        cv.height = h;
+        cv.buffer = alloc_pixels(w, h);
+        clear(cv, 16777215);
+        return cv;
+    }
+
+    vein destroy(cv: Canvas) -> void {
+        ofs_free(cv.buffer);
+    }
+
+    // Limpa para transparencia real (alfa zero), para superficies RGBA.
+    vein clear_transparent(cv: Canvas) -> void {
+        forge n = cv.width * cv.height;
+        if (n <= 0 || cv.buffer == null) { return; }
+        fracture {
+            forge p: *u32 = cv.buffer as *u32;
+            forge i = 0;
+            while (i < n) {
+                *p = 0;
+                p = fault_step(p, 1);
+                i++;
+            }
+        }
+    }
+
+    vein index_of(cv: Canvas, x: stone, y: stone) -> stone {
+        return y * cv.width + x;
+    }
+
+    vein in_bounds(cv: Canvas, x: stone, y: stone) -> bool {
+        return x >= 0 && y >= 0 && x < cv.width && y < cv.height;
+    }
+
+    // Tela inteira (sem clip, a cor como veio): 1a linha direto no buffer e
+    // as outras copiadas dela (antes uma chamada por pixel).
+    vein clear(cv: Canvas, color: stone) -> void {
+        forge cw = cv.width;
+        forge chh = cv.height;
+        if (cw <= 0 || chh <= 0) { return; }
+        forge buf = cv.buffer;
+        forge px: u32 = pixel_of(color) as u32;
+        fracture {
+            forge p: *u32 = buf as *u32;
+            forge k = cw;
+            while (k > 0) {
+                *p = px;
+                p = fault_step(p, 1);
+                k--;
+            }
+            forge bytes = cw * 4;
+            forge bu: *u32 = buf as *u32;
+            forge yy = 1;
+            while (yy < chh) {
+                memcpy(fault_step(bu, yy * cw) as *stone, buf, bytes);
+                yy++;
+            }
+        }
+    }
+
+    vein set_pixel(cv: Canvas, x: stone, y: stone, color: stone) -> void {
+        if (!in_bounds(cv, x, y)) {
+            return;
+        }
+        if (!_clip_contains(x, y)) {
+            return;
+        }
+        forge idx: stone = index_of(cv, x, y);
+        write_px(cv.buffer, idx, pixel_of(color));
+    }
+
+    vein get_pixel(cv: Canvas, x: stone, y: stone) -> stone {
+        if (!in_bounds(cv, x, y)) {
+            return 0;
+        }
+        forge idx: stone = index_of(cv, x, y);
+        return rgb_of(read_px(cv.buffer, idx));
+    }
+
+    // Recorta o retangulo uma vez (tela + clip atual) e preenche as linhas direto
+    // no buffer: o mesmo resultado de set_pixel em cada ponto, sem a chamada por pixel.
+    vein fill_rect(cv: Canvas, x: stone, y: stone, w: stone, h: stone, color: stone) -> void {
+        forge l = x;
+        forge t = y;
+        forge r = x + w;
+        forge b = y + h;
+        if (l < 0) { l = 0; }
+        if (t < 0) { t = 0; }
+        if (r > cv.width) { r = cv.width; }
+        if (b > cv.height) { b = cv.height; }
+        forge n = ofs_array_len(_clip_l);
+        if (n > 0) {
+            forge cl = ofs_array_get(_clip_l, n - 1);
+            forge ct = ofs_array_get(_clip_t, n - 1);
+            forge cr = ofs_array_get(_clip_r, n - 1);
+            forge cb = ofs_array_get(_clip_b, n - 1);
+            if (l < cl) { l = cl; }
+            if (t < ct) { t = ct; }
+            if (r > cr) { r = cr; }
+            if (b > cb) { b = cb; }
+        }
+        if (r <= l || b <= t) { return; }
+        forge c: u32 = pixel_of(color) as u32;
+        forge cw = cv.width;
+        forge buf = cv.buffer;
+        fracture {
+            // 1a linha pixel a pixel; as outras sao copias dela (memcpy)
+            forge bu: *u32 = buf as *u32;
+            forge row: *u32 = fault_step(bu, t * cw + l);
+            forge p: *u32 = row;
+            forge k = r - l;
+            while (k >= 4) {
+                forge p1: *u32 = fault_step(p, 1);
+                forge p2: *u32 = fault_step(p, 2);
+                forge p3: *u32 = fault_step(p, 3);
+                *p = c;
+                *p1 = c;
+                *p2 = c;
+                *p3 = c;
+                p = fault_step(p, 4);
+                k = k - 4;
+            }
+            while (k > 0) {
+                *p = c;
+                p = fault_step(p, 1);
+                k--;
+            }
+            forge bytes = (r - l) * 4;
+            forge yy = t + 1;
+            while (yy < b) {
+                memcpy(fault_step(bu, yy * cw + l) as *stone, row as *stone, bytes);
+                yy++;
+            }
+        }
+    }
+
+    vein draw_rect(cv: Canvas, x: stone, y: stone, w: stone, h: stone, color: stone) -> void {
+        // as 4 bordas como faixas de 1 px (mesmo recorte do set_pixel)
+        if (w > 0 && h > 0) {
+            fill_rect(cv, x, y, w, 1, color);
+            fill_rect(cv, x, y + h - 1, w, 1, color);
+            fill_rect(cv, x, y, 1, h, color);
+            fill_rect(cv, x + w - 1, y, 1, h, color);
+            return;
+        }
+        cycle (forge xx: stone = 0; xx < w; xx++) {
+            set_pixel(cv, x + xx, y, color);
+            set_pixel(cv, x + xx, y + h - 1, color);
+        }
+        cycle (forge yy: stone = 0; yy < h; yy++) {
+            set_pixel(cv, x, y + yy, color);
+            set_pixel(cv, x + w - 1, y + yy, color);
+        }
+    }
+
+    vein fill_rounded_rect(cv: Canvas, x: stone, y: stone, w: stone, h: stone, r: stone, color: stone) -> void {
+        if (r <= 0) {
+            fill_rect(cv, x, y, w, h, color);
+            return;
+        }
+        if (r * 2 > w) { r = w / 2; }
+        if (r * 2 > h) { r = h / 2; }
+        forge r2 = r * r;
+        // Cada linha e um trecho continuo: os cantos tiram `cut` pixels de
+        // cada lado (simetricos). Um fill_rect por linha, em vez de set_pixel.
+        if (w > 0 && h > 0) {
+            forge ry = 0;
+            while (ry < h) {
+                forge cut = 0;
+                forge dyc = 0;
+                if (ry < r) { dyc = r - ry; }
+                if (ry >= h - r) { dyc = ry - (h - r - 1); }
+                if (dyc > 0) {
+                    while (cut < r && ((r - cut) * (r - cut) + dyc * dyc) > r2) { cut++; }
+                }
+                if (w - 2 * cut > 0) { fill_rect(cv, x + cut, y + ry, w - 2 * cut, 1, color); }
+                ry++;
+            }
+            return;
+        }
+        cycle (forge yy: stone = 0; yy < h; yy++) {
+            cycle (forge xx: stone = 0; xx < w; xx++) {
+                forge inside = true;
+                if (xx < r && yy < r) {
+                    forge dx = r - xx;
+                    forge dy = r - yy;
+                    if ((dx * dx + dy * dy) > r2) { inside = false; }
+                } else if (xx >= w - r && yy < r) {
+                    forge dx2 = xx - (w - r - 1);
+                    forge dy2 = r - yy;
+                    if ((dx2 * dx2 + dy2 * dy2) > r2) { inside = false; }
+                } else if (xx < r && yy >= h - r) {
+                    forge dx3 = r - xx;
+                    forge dy3 = yy - (h - r - 1);
+                    if ((dx3 * dx3 + dy3 * dy3) > r2) { inside = false; }
+                } else if (xx >= w - r && yy >= h - r) {
+                    forge dx4 = xx - (w - r - 1);
+                    forge dy4 = yy - (h - r - 1);
+                    if ((dx4 * dx4 + dy4 * dy4) > r2) { inside = false; }
+                }
+                if (inside) {
+                    set_pixel(cv, x + xx, y + yy, color);
+                }
+            }
+        }
+    }
+
+    vein draw_rounded_border(cv: Canvas, x: stone, y: stone, w: stone, h: stone, r: stone, color: stone) -> void {
+        if (r <= 0) {
+            draw_rect(cv, x, y, w, h, color);
+            return;
+        }
+        if (r * 2 > w) { r = w / 2; }
+        if (r * 2 > h) { r = h / 2; }
+        forge r2 = r * r;
+        forge r_inner2 = (r - 1) * (r - 1);
+        cycle (forge yy: stone = 0; yy < h; yy++) {
+            cycle (forge xx: stone = 0; xx < w; xx++) {
+                forge edge = false;
+                if (xx < r && yy < r) {
+                    forge dx = r - xx;
+                    forge dy = r - yy;
+                    forge dist2 = dx * dx + dy * dy;
+                    if (dist2 <= r2 && dist2 >= r_inner2) { edge = true; }
+                } else if (xx >= w - r && yy < r) {
+                    forge dx2 = xx - (w - r - 1);
+                    forge dy2 = r - yy;
+                    forge dist22 = dx2 * dx2 + dy2 * dy2;
+                    if (dist22 <= r2 && dist22 >= r_inner2) { edge = true; }
+                } else if (xx < r && yy >= h - r) {
+                    forge dx3 = r - xx;
+                    forge dy3 = yy - (h - r - 1);
+                    forge dist23 = dx3 * dx3 + dy3 * dy3;
+                    if (dist23 <= r2 && dist23 >= r_inner2) { edge = true; }
+                } else if (xx >= w - r && yy >= h - r) {
+                    forge dx4 = xx - (w - r - 1);
+                    forge dy4 = yy - (h - r - 1);
+                    forge dist24 = dx4 * dx4 + dy4 * dy4;
+                    if (dist24 <= r2 && dist24 >= r_inner2) { edge = true; }
+                } else if (yy == 0 || yy == h - 1 || xx == 0 || xx == w - 1) {
+                    edge = true;
+                }
+                if (edge) {
+                    set_pixel(cv, x + xx, y + yy, color);
+                }
+            }
+        }
+    }
+
+
+    // ── Camada 2: alpha, antialiasing, clip, sombra, gradiente ────────────
+    // Cores ARGB sao empacotadas como 0xAARRGGBB em stone. Valores menores
+    // que 0x01000000 (RGB puro 0xRRGGBB) sao tratados como totalmente opacos.
+
+    forge _clip_l: Array<stone> = [];
+    forge _clip_t: Array<stone> = [];
+    forge _clip_r: Array<stone> = [];
+    forge _clip_b: Array<stone> = [];
+
+    vein argb(a: stone, r: stone, g: stone, b: stone) -> stone {
+        return (a * 16777216) + (r * 65536) + (g * 256) + b;
+    }
+
+    vein color_alpha(color: stone) -> stone {
+        forge a = color / 16777216;
+        if (a <= 0) { return 255; }
+        return a;
+    }
+
+    vein _clip_contains(x: stone, y: stone) -> bool {
+        forge n = ofs_array_len(_clip_l);
+        if (n <= 0) { return true; }
+        forge l = ofs_array_get(_clip_l, n - 1);
+        forge t = ofs_array_get(_clip_t, n - 1);
+        forge r = ofs_array_get(_clip_r, n - 1);
+        forge b = ofs_array_get(_clip_b, n - 1);
+        return x >= l && y >= t && x < r && y < b;
+    }
+
+    vein push_clip(cv: Canvas, x: stone, y: stone, w: stone, h: stone) -> void {
+        forge l = x;
+        forge t = y;
+        forge r = x + w;
+        forge b = y + h;
+        forge n = ofs_array_len(_clip_l);
+        if (n > 0) {
+            forge pl = ofs_array_get(_clip_l, n - 1);
+            forge pt2 = ofs_array_get(_clip_t, n - 1);
+            forge pr = ofs_array_get(_clip_r, n - 1);
+            forge pb = ofs_array_get(_clip_b, n - 1);
+            if (pl > l) { l = pl; }
+            if (pt2 > t) { t = pt2; }
+            if (pr < r) { r = pr; }
+            if (pb < b) { b = pb; }
+            if (r < l) { r = l; }
+            if (b < t) { b = t; }
+        }
+        ofs_array_push(_clip_l, l);
+        ofs_array_push(_clip_t, t);
+        ofs_array_push(_clip_r, r);
+        ofs_array_push(_clip_b, b);
+    }
+
+    vein pop_clip(cv: Canvas) -> void {
+        if (ofs_array_len(_clip_l) > 0) {
+            ofs_array_pop(_clip_l);
+            ofs_array_pop(_clip_t);
+            ofs_array_pop(_clip_r);
+            ofs_array_pop(_clip_b);
+        }
+    }
+
+    vein clear_clips(cv: Canvas) -> void {
+        _clip_l = [];
+        _clip_t = [];
+        _clip_r = [];
+        _clip_b = [];
+    }
+
+    // Retangulo visivel (tela + clip atual) para desenhar (x,y,w,h): grava em
+    // _vr_l.._vr_b; devolve false se nada aparece.
+    forge _vr_l: stone = 0;
+    forge _vr_t: stone = 0;
+    forge _vr_r: stone = 0;
+    forge _vr_b: stone = 0;
+    vein _visible(cv: Canvas, x: stone, y: stone, w: stone, h: stone) -> bool {
+        forge l = x;
+        forge t = y;
+        forge r = x + w;
+        forge b = y + h;
+        if (l < 0) { l = 0; }
+        if (t < 0) { t = 0; }
+        if (r > cv.width) { r = cv.width; }
+        if (b > cv.height) { b = cv.height; }
+        forge n = ofs_array_len(_clip_l);
+        if (n > 0) {
+            forge cl = ofs_array_get(_clip_l, n - 1);
+            forge ct = ofs_array_get(_clip_t, n - 1);
+            forge cr = ofs_array_get(_clip_r, n - 1);
+            forge cb = ofs_array_get(_clip_b, n - 1);
+            if (l < cl) { l = cl; }
+            if (t < ct) { t = ct; }
+            if (r > cr) { r = cr; }
+            if (b > cb) { b = cb; }
+        }
+        _vr_l = l;
+        _vr_t = t;
+        _vr_r = r;
+        _vr_b = b;
+        return r > l && b > t;
+    }
+
+    // v / 255 exato para 0 <= v <= 65025 = 255*255 (sem divisao)
+    vein _div255(v: stone) -> stone { return (v + 1 + (v >> 8)) >> 8; }
+
+    // Mascara alfa (w*h celulas 0..255, linha a linha) pintada com color em (x,y).
+    // Mesmo resultado de blend_pixel(cv, x+i, y+j, color, mask[j*w+i]) em cada
+    // ponto, mas recortando uma vez e lendo/gravando direto no buffer.
+    vein blend_mask(cv: Canvas, x: stone, y: stone, w: stone, h: stone, mask: *stone, color: stone) -> void {
+        if (w <= 0 || h <= 0) { return; }
+        if (!_visible(cv, x, y, w, h)) { return; }
+        forge ca = color_alpha(color);
+        forge pc = pixel_of(color);
+        forge pcu: u32 = pc as u32;
+        forge sr = (pc >> 16) & 255;
+        forge sg = (pc >> 8) & 255;
+        forge sb = pc & 255;
+        forge cw = cv.width;
+        forge buf = cv.buffer;
+        fracture {
+            forge bu: *u32 = buf as *u32;
+            forge yy = _vr_t;
+            while (yy < _vr_b) {
+                forge mrow: *stone = fault_step(mask, (yy - y) * w + (_vr_l - x));
+                forge drow: *u32 = fault_step(bu, yy * cw + _vr_l);
+                forge k = _vr_r - _vr_l;
+                while (k > 0) {
+                    forge cover = 0;
+                    cover = *mrow;
+                    if (cover > 0) {
+                        forge a2 = _div255(ca * cover);
+                        if (a2 >= 255) {
+                            *drow = pcu;
+                        } else if (a2 > 0) {
+                            forge du: u32 = *drow;
+                            forge dst = du as stone;
+                            forge inv = 255 - a2;
+                            forge mr = _div255(a2 * sr + inv * ((dst >> 16) & 255));
+                            forge mg = _div255(a2 * sg + inv * ((dst >> 8) & 255));
+                            forge mb = _div255(a2 * sb + inv * (dst & 255));
+                            // alfa pre-multiplicado: sobre pixel opaco da 255 (igual a antes)
+                            forge ma = a2 + _div255(inv * ((dst >> 24) & 255));
+                            *drow = ((ma << 24) | (mr << 16) | (mg << 8) | mb) as u32;
+                        }
+                    }
+                    mrow = fault_step(mrow, 1);
+                    drow = fault_step(drow, 1);
+                    k--;
+                }
+                yy++;
+            }
+        }
+    }
+
+    // Pixel com mistura alfa: cover 0..255 modula a cobertura da borda (AA).
+    vein blend_pixel(cv: Canvas, x: stone, y: stone, color: stone, cover: stone) -> void {
+        if (!in_bounds(cv, x, y)) { return; }
+        if (!_clip_contains(x, y)) { return; }
+        if (cover <= 0) { return; }
+        forge a = color_alpha(color);
+        forge a2 = (a * cover) / 255;
+        if (a2 <= 0) { return; }
+        forge idx: stone = index_of(cv, x, y);
+        forge pc = pixel_of(color);
+        if (a2 >= 255) {
+            write_px(cv.buffer, idx, pc);
+            return;
+        }
+        forge dst = read_px(cv.buffer, idx);
+        forge inv = 255 - a2;
+        forge dst_a = (dst >> 24) & 255;
+        forge out_a = a2 + _div255(dst_a * inv);
+        if (out_a <= 0) { write_px(cv.buffer, idx, 0); return; }
+        forge srgb = rgb_of(pc);
+        forge drgb = rgb_of(dst);
+        forge sr = (srgb >> 16) & 255;
+        forge sg = (srgb >> 8) & 255;
+        forge sb = srgb & 255;
+        forge dr = (drgb >> 16) & 255;
+        forge dg = (drgb >> 8) & 255;
+        forge db = drgb & 255;
+        // alfa pre-multiplicado (o que o Wayland ARGB e o X11 de 32 bits esperam): o RGB do
+        // destino ja vem multiplicado pelo alfa dele; sobre pixel opaco da o mesmo de antes
+        forge out_r = (a2 * sr + inv * dr) / 255;
+        forge out_g = (a2 * sg + inv * dg) / 255;
+        forge out_b = (a2 * sb + inv * db) / 255;
+        forge packed = pixel_of((out_r << 16) | (out_g << 8) | out_b);
+        write_px(cv.buffer, idx, (out_a << 24) | (packed & 16777215));
+    }
+
+    // SDF de retangulo arredondado: retorna distancia assinalada em pixels
+    // (negativo dentro). p e o centro em coordenadas de tela.
+    vein _rrect_dist(px: crystal, py: crystal, cx: crystal, cy: crystal, hw: crystal, hh: crystal, rr: crystal) -> crystal {
+        forge qx = px - cx;
+        if (qx < 0.0) { qx = 0.0 - qx; }
+        forge qy = py - cy;
+        if (qy < 0.0) { qy = 0.0 - qy; }
+        qx = qx - (hw - rr);
+        qy = qy - (hh - rr);
+        forge ax = qx;
+        if (ax < 0.0) { ax = 0.0; }
+        forge ay = qy;
+        if (ay < 0.0) { ay = 0.0; }
+        forge d_out = ofs_sqrt(ax * ax + ay * ay);
+        forge d_in = qx;
+        if (qy > d_in) { d_in = qy; }
+        if (d_in > 0.0) { d_in = 0.0; }
+        return d_out + d_in - rr;
+    }
+
+    // Retangulo arredondado com antialiasing de 1px na borda (SDF) e alfa.
+    vein fill_rounded_rect_aa(cv: Canvas, x: stone, y: stone, w: stone, h: stone, r: stone, color: stone) -> void {
+        if (r <= 0) {
+            cycle (forge yy: stone = 0; yy < h; yy++) {
+                cycle (forge xx: stone = 0; xx < w; xx++) {
+                    blend_pixel(cv, x + xx, y + yy, color, 255);
+                }
+            }
+            return;
+        }
+        if (r * 2 > w) { r = w / 2; }
+        if (r * 2 > h) { r = h / 2; }
+        forge cx = (x as crystal) + (w as crystal) / 2.0;
+        forge cy = (y as crystal) + (h as crystal) / 2.0;
+        forge hw = (w as crystal) / 2.0;
+        forge hh = (h as crystal) / 2.0;
+        forge rr = r as crystal;
+        cycle (forge yy: stone = 0; yy < h; yy++) {
+            cycle (forge xx: stone = 0; xx < w; xx++) {
+                forge px = (x as crystal) + (xx as crystal) + 0.5;
+                forge py = (y as crystal) + (yy as crystal) + 0.5;
+                forge d = _rrect_dist(px, py, cx, cy, hw, hh, rr);
+                forge cover_f = 0.5 - d;
+                if (cover_f > 0.0) {
+                    if (cover_f > 1.0) { cover_f = 1.0; }
+                    forge cover = (cover_f * 255.0) as stone;
+                    blend_pixel(cv, x + xx, y + yy, color, cover);
+                }
+            }
+        }
+    }
+
+    // Borda arredondada com espessura e antialiasing.
+    vein stroke_rounded_rect_aa(cv: Canvas, x: stone, y: stone, w: stone, h: stone, r: stone, width: stone, color: stone) -> void {
+        if (width <= 0) { return; }
+        if (r <= 0) {
+            cycle (forge yy: stone = 0; yy < h; yy++) {
+                cycle (forge xx: stone = 0; xx < w; xx++) {
+                    if (yy < width || yy >= h - width || xx < width || xx >= w - width) {
+                        blend_pixel(cv, x + xx, y + yy, color, 255);
+                    }
+                }
+            }
+            return;
+        }
+        if (r * 2 > w) { r = w / 2; }
+        if (r * 2 > h) { r = h / 2; }
+        forge cx = (x as crystal) + (w as crystal) / 2.0;
+        forge cy = (y as crystal) + (h as crystal) / 2.0;
+        forge hw = (w as crystal) / 2.0;
+        forge hh = (h as crystal) / 2.0;
+        forge rr = r as crystal;
+        forge th = width as crystal;
+        cycle (forge yy: stone = 0; yy < h; yy++) {
+            cycle (forge xx: stone = 0; xx < w; xx++) {
+                forge px = (x as crystal) + (xx as crystal) + 0.5;
+                forge py = (y as crystal) + (yy as crystal) + 0.5;
+                forge d = _rrect_dist(px, py, cx, cy, hw, hh, rr);
+                // anel entre d = -th e d = 0, com rampa de 1px dos dois lados
+                forge cov_out = 0.5 - d;
+                forge cov_in = 0.5 + d + th;
+                forge cover_f = cov_out;
+                if (cov_in < cover_f) { cover_f = cov_in; }
+                if (cover_f > 0.0) {
+                    if (cover_f > 1.0) { cover_f = 1.0; }
+                    forge cover = (cover_f * 255.0) as stone;
+                    blend_pixel(cv, x + xx, y + yy, color, cover);
+                }
+            }
+        }
+    }
+
+    vein fill_circle_aa(cv: Canvas, cx: stone, cy: stone, r: stone, color: stone) -> void {
+        if (r <= 0) { return; }
+        forge rr = r as crystal;
+        cycle (forge yy: stone = 0 - r - 1; yy <= r; yy++) {
+            cycle (forge xx: stone = 0 - r - 1; xx <= r; xx++) {
+                forge dx = (xx as crystal) + 0.5;
+                forge dy = (yy as crystal) + 0.5;
+                forge d = ofs_sqrt(dx * dx + dy * dy) - rr;
+                forge cover_f = 0.5 - d;
+                if (cover_f > 0.0) {
+                    if (cover_f > 1.0) { cover_f = 1.0; }
+                    forge cover = (cover_f * 255.0) as stone;
+                    blend_pixel(cv, cx + xx, cy + yy, color, cover);
+                }
+            }
+        }
+    }
+
+    // sin/cos por serie de Taylor (graus -> radianos).
+    // O angulo e reduzido a [-pi/2, pi/2] por simetria antes da serie; sem
+    // isso a serie truncada erra ~20% perto de 180 graus (arcos deformados).
+    vein _sin_rad_half(x: crystal) -> crystal {
+        forge x2 = x * x;
+        forge t = x;
+        forge s = x;
+        t = (0.0 - t) * x2 / 6.0;
+        s = s + t;
+        t = (0.0 - t) * x2 / 20.0;
+        s = s + t;
+        t = (0.0 - t) * x2 / 42.0;
+        s = s + t;
+        t = (0.0 - t) * x2 / 72.0;
+        s = s + t;
+        t = (0.0 - t) * x2 / 110.0;
+        s = s + t;
+        return s;
+    }
+
+    vein _sin_deg(deg: crystal) -> crystal {
+        forge pi = 3.14159265358979;
+        forge rad = deg * pi / 180.0;
+        forge wrap = 6.28318530717959;
+        while (rad > pi) { rad = rad - wrap; }
+        while (rad < 0.0 - pi) { rad = rad + wrap; }
+        // sin(x) = sin(pi - x): leva [pi/2, pi] para [0, pi/2]
+        if (rad > pi / 2.0) { rad = pi - rad; }
+        if (rad < 0.0 - pi / 2.0) { rad = (0.0 - pi) - rad; }
+        return _sin_rad_half(rad);
+    }
+
+    vein _cos_deg(deg: crystal) -> crystal {
+        return _sin_deg(deg + 90.0);
+    }
+
+    // Arco com antialiasing (graus; 0 = leste, sentido horario, Y para baixo).
+    vein stroke_arc(cv: Canvas, cx: stone, cy: stone, r: stone, a0: stone, a1: stone, width: stone, color: stone) -> void {
+        if (r <= 0 || width <= 0) { return; }
+        forge half = width / 2;
+        if (half < 1) { half = 1; }
+        forge deg = a0;
+        while (deg <= a1) {
+            forge dx = _cos_deg(deg as crystal);
+            forge dy = _sin_deg(deg as crystal);
+            forge px = cx + (dx * (r as crystal)) as stone;
+            forge py = cy + (dy * (r as crystal)) as stone;
+            fill_circle_aa(cv, px, py, half, color);
+            deg = deg + 1;
+        }
+    }
+
+    // Sombra suave: camadas arredondadas com queda quadratica de alfa.
+    vein draw_shadow(cv: Canvas, x: stone, y: stone, w: stone, h: stone, r: stone, blur: stone, color: stone) -> void {
+        if (blur <= 0) { return; }
+        forge base_a = color_alpha(color);
+        if (base_a <= 0) { base_a = 64; }
+        forge i = 1;
+        while (i <= blur) {
+            forge fall = blur - i;
+            forge layer_a = (base_a * fall * fall) / (blur * blur);
+            if (layer_a > 0) {
+                forge layer_color = argb(layer_a, 0, 0, 0);
+                fill_rounded_rect_aa(cv, x - i / 2, y - i / 2 + (i * 3) / 4, w + i, h + i, r + i / 2, layer_color);
+            }
+            i++;
+        }
+    }
+
+    // Gradiente linear vertical entre duas cores RGB.
+    vein fill_gradient_v(cv: Canvas, x: stone, y: stone, w: stone, h: stone, top_color: stone, bottom_color: stone) -> void {
+        forge tr = (top_color / 65536) % 256;
+        forge tg = (top_color / 256) % 256;
+        forge tb_ = top_color % 256;
+        forge br = (bottom_color / 65536) % 256;
+        forge bg = (bottom_color / 256) % 256;
+        forge bb = bottom_color % 256;
+        cycle (forge yy: stone = 0; yy < h; yy++) {
+            forge cr = tr + ((br - tr) * yy) / h;
+            forge cg = tg + ((bg - tg) * yy) / h;
+            forge cb = tb_ + ((bb - tb_) * yy) / h;
+            forge col = (cr * 65536) + (cg * 256) + cb;
+            cycle (forge xx: stone = 0; xx < w; xx++) {
+                blend_pixel(cv, x + xx, y + yy, col, 255);
+            }
+        }
+    }
+
+    vein draw_glyph_row(cv: Canvas, x: stone, y: stone, row_bits: stone, color: stone) -> void {
+        if (row_bits >= 16) { set_pixel(cv, x, y, color); row_bits = row_bits - 16; }
+        if (row_bits >= 8) { set_pixel(cv, x + 1, y, color); row_bits = row_bits - 8; }
+        if (row_bits >= 4) { set_pixel(cv, x + 2, y, color); row_bits = row_bits - 4; }
+        if (row_bits >= 2) { set_pixel(cv, x + 3, y, color); row_bits = row_bits - 2; }
+        if (row_bits >= 1) { set_pixel(cv, x + 4, y, color); }
+    }
+
+    vein draw_char(cv: Canvas, x: stone, y: stone, ch: stone, color: stone) -> void {
+        if (ch == 32) {
+            return;
+        }
+        if (ch >= 97 && ch <= 122) {
+            ch = ch - 32;
+        }
+
+        forge r0 = 0;
+        forge r1 = 0;
+        forge r2 = 0;
+        forge r3 = 0;
+        forge r4 = 0;
+        forge r5 = 0;
+        forge r6 = 0;
+
+        if (ch == 65) { r0 = 14; r1 = 17; r2 = 17; r3 = 31; r4 = 17; r5 = 17; r6 = 17; }
+        else if (ch == 66) { r0 = 30; r1 = 17; r2 = 17; r3 = 30; r4 = 17; r5 = 17; r6 = 30; }
+        else if (ch == 67) { r0 = 14; r1 = 17; r2 = 16; r3 = 16; r4 = 16; r5 = 17; r6 = 14; }
+        else if (ch == 68) { r0 = 28; r1 = 18; r2 = 17; r3 = 17; r4 = 17; r5 = 18; r6 = 28; }
+        else if (ch == 69) { r0 = 31; r1 = 16; r2 = 16; r3 = 30; r4 = 16; r5 = 16; r6 = 31; }
+        else if (ch == 70) { r0 = 31; r1 = 16; r2 = 16; r3 = 30; r4 = 16; r5 = 16; r6 = 16; }
+        else if (ch == 71) { r0 = 14; r1 = 17; r2 = 16; r3 = 23; r4 = 17; r5 = 17; r6 = 14; }
+        else if (ch == 72) { r0 = 17; r1 = 17; r2 = 17; r3 = 31; r4 = 17; r5 = 17; r6 = 17; }
+        else if (ch == 73) { r0 = 14; r1 = 4; r2 = 4; r3 = 4; r4 = 4; r5 = 4; r6 = 14; }
+        else if (ch == 74) { r0 = 7; r1 = 2; r2 = 2; r3 = 2; r4 = 18; r5 = 18; r6 = 12; }
+        else if (ch == 75) { r0 = 17; r1 = 18; r2 = 20; r3 = 24; r4 = 20; r5 = 18; r6 = 17; }
+        else if (ch == 76) { r0 = 16; r1 = 16; r2 = 16; r3 = 16; r4 = 16; r5 = 16; r6 = 31; }
+        else if (ch == 77) { r0 = 17; r1 = 27; r2 = 21; r3 = 21; r4 = 17; r5 = 17; r6 = 17; }
+        else if (ch == 78) { r0 = 17; r1 = 25; r2 = 21; r3 = 19; r4 = 17; r5 = 17; r6 = 17; }
+        else if (ch == 79) { r0 = 14; r1 = 17; r2 = 17; r3 = 17; r4 = 17; r5 = 17; r6 = 14; }
+        else if (ch == 80) { r0 = 30; r1 = 17; r2 = 17; r3 = 30; r4 = 16; r5 = 16; r6 = 16; }
+        else if (ch == 81) { r0 = 14; r1 = 17; r2 = 17; r3 = 17; r4 = 21; r5 = 18; r6 = 13; }
+        else if (ch == 82) { r0 = 30; r1 = 17; r2 = 17; r3 = 30; r4 = 20; r5 = 18; r6 = 17; }
+        else if (ch == 83) { r0 = 14; r1 = 17; r2 = 16; r3 = 14; r4 = 1; r5 = 17; r6 = 14; }
+        else if (ch == 84) { r0 = 31; r1 = 4; r2 = 4; r3 = 4; r4 = 4; r5 = 4; r6 = 4; }
+        else if (ch == 85) { r0 = 17; r1 = 17; r2 = 17; r3 = 17; r4 = 17; r5 = 17; r6 = 14; }
+        else if (ch == 86) { r0 = 17; r1 = 17; r2 = 17; r3 = 17; r4 = 17; r5 = 10; r6 = 4; }
+        else if (ch == 87) { r0 = 17; r1 = 17; r2 = 17; r3 = 21; r4 = 21; r5 = 27; r6 = 17; }
+        else if (ch == 88) { r0 = 17; r1 = 17; r2 = 10; r3 = 4; r4 = 10; r5 = 17; r6 = 17; }
+        else if (ch == 89) { r0 = 17; r1 = 17; r2 = 10; r3 = 4; r4 = 4; r5 = 4; r6 = 4; }
+        else if (ch == 90) { r0 = 31; r1 = 1; r2 = 2; r3 = 4; r4 = 8; r5 = 16; r6 = 31; }
+        else if (ch == 48) { r0 = 14; r1 = 17; r2 = 19; r3 = 21; r4 = 25; r5 = 17; r6 = 14; }
+        else if (ch == 49) { r0 = 4; r1 = 12; r2 = 4; r3 = 4; r4 = 4; r5 = 4; r6 = 14; }
+        else if (ch == 50) { r0 = 14; r1 = 17; r2 = 1; r3 = 6; r4 = 8; r5 = 16; r6 = 31; }
+        else if (ch == 51) { r0 = 31; r1 = 2; r2 = 4; r3 = 2; r4 = 1; r5 = 17; r6 = 14; }
+        else if (ch == 52) { r0 = 2; r1 = 6; r2 = 10; r3 = 18; r4 = 31; r5 = 2; r6 = 2; }
+        else if (ch == 53) { r0 = 31; r1 = 16; r2 = 30; r3 = 1; r4 = 1; r5 = 17; r6 = 14; }
+        else if (ch == 54) { r0 = 6; r1 = 8; r2 = 16; r3 = 30; r4 = 17; r5 = 17; r6 = 14; }
+        else if (ch == 55) { r0 = 31; r1 = 1; r2 = 2; r3 = 4; r4 = 4; r5 = 4; r6 = 4; }
+        else if (ch == 56) { r0 = 14; r1 = 17; r2 = 17; r3 = 14; r4 = 17; r5 = 17; r6 = 14; }
+        else if (ch == 57) { r0 = 14; r1 = 17; r2 = 17; r3 = 15; r4 = 1; r5 = 2; r6 = 12; }
+        else if (ch == 58) { r0 = 0; r1 = 4; r2 = 4; r3 = 0; r4 = 4; r5 = 4; r6 = 0; }
+        else if (ch == 47) { r0 = 1; r1 = 2; r2 = 4; r3 = 8; r4 = 16; r5 = 0; r6 = 0; }
+        else if (ch == 46) { r0 = 0; r1 = 0; r2 = 0; r3 = 0; r4 = 0; r5 = 6; r6 = 6; }
+        else if (ch == 45) { r0 = 0; r1 = 0; r2 = 0; r3 = 31; r4 = 0; r5 = 0; r6 = 0; }
+        else if (ch == 95) { r0 = 0; r1 = 0; r2 = 0; r3 = 0; r4 = 0; r5 = 0; r6 = 31; }
+        else if (ch == 40) { r0 = 2; r1 = 4; r2 = 4; r3 = 4; r4 = 4; r5 = 4; r6 = 2; }
+        else if (ch == 41) { r0 = 8; r1 = 4; r2 = 4; r3 = 4; r4 = 4; r5 = 4; r6 = 8; }
+        else if (ch == 91) { r0 = 14; r1 = 8; r2 = 8; r3 = 8; r4 = 8; r5 = 8; r6 = 14; }
+        else if (ch == 93) { r0 = 14; r1 = 2; r2 = 2; r3 = 2; r4 = 2; r5 = 2; r6 = 14; }
+        else if (ch == 123) { r0 = 6; r1 = 4; r2 = 4; r3 = 8; r4 = 4; r5 = 4; r6 = 6; }
+        else if (ch == 125) { r0 = 12; r1 = 4; r2 = 4; r3 = 2; r4 = 4; r5 = 4; r6 = 12; }
+        else if (ch == 34) { r0 = 10; r1 = 10; r2 = 10; r3 = 0; r4 = 0; r5 = 0; r6 = 0; }
+        else if (ch == 39) { r0 = 4; r1 = 4; r2 = 4; r3 = 0; r4 = 0; r5 = 0; r6 = 0; }
+        else if (ch == 61) { r0 = 0; r1 = 0; r2 = 31; r3 = 0; r4 = 31; r5 = 0; r6 = 0; }
+        else if (ch == 60) { r0 = 2; r1 = 4; r2 = 8; r3 = 16; r4 = 8; r5 = 4; r6 = 2; }
+        else if (ch == 62) { r0 = 8; r1 = 4; r2 = 2; r3 = 1; r4 = 2; r5 = 4; r6 = 8; }
+        else if (ch == 42) { r0 = 0; r1 = 10; r2 = 4; r3 = 31; r4 = 4; r5 = 10; r6 = 0; }
+        else if (ch == 33) { r0 = 4; r1 = 4; r2 = 4; r3 = 4; r4 = 0; r5 = 4; r6 = 0; }
+        else if (ch == 44) { r0 = 0; r1 = 0; r2 = 0; r3 = 0; r4 = 0; r5 = 4; r6 = 8; }
+        else if (ch == 59) { r0 = 0; r1 = 4; r2 = 0; r3 = 0; r4 = 4; r5 = 4; r6 = 8; }
+        else if (ch == 43) { r0 = 0; r1 = 4; r2 = 4; r3 = 31; r4 = 4; r5 = 4; r6 = 0; }
+        else { r0 = 31; r1 = 17; r2 = 17; r3 = 17; r4 = 17; r5 = 17; r6 = 31; }
+
+        draw_glyph_row(cv, x, y, r0, color);
+        draw_glyph_row(cv, x, y + 1, r1, color);
+        draw_glyph_row(cv, x, y + 2, r2, color);
+        draw_glyph_row(cv, x, y + 3, r3, color);
+        draw_glyph_row(cv, x, y + 4, r4, color);
+        draw_glyph_row(cv, x, y + 5, r5, color);
+        draw_glyph_row(cv, x, y + 6, r6, color);
+    }
+
+    vein draw_text(cv: Canvas, x: stone, y: stone, text: obsidian, color: stone) -> void {
+        forge len = ofs_str_len(text);
+        forge cx = x;
+        forge i = 0;
+        while (i < len) {
+            forge ch = ofs_str_char_at(text, i);
+            if (ch == 10) {
+                cx = x;
+                y = y + 10;
+            } else {
+                draw_char(cv, cx, y, ch, color);
+                cx = cx + 7;
+            }
+            i++;
+        }
+    }
+
+    vein save_ppm(cv: Canvas, path: obsidian) -> bool {
+        forge f = fopen(path, "wb");
+        if (f == null) { return false; }
+        forge header = "P6\n" + ofs_stone_to_obsidian(cv.width) + " " + ofs_stone_to_obsidian(cv.height) + "\n255\n";
+        fputs(header, f);
+        forge total = cv.width * cv.height;
+        forge i = 0;
+        forge col = 0;
+        forge r = 0;
+        forge g = 0;
+        forge b = 0;
+        while (i < total) {
+            col = rgb_of(read_px(cv.buffer, i));
+            r = (col / 65536) % 256;
+            g = (col / 256) % 256;
+            b = col % 256;
+            fputc(r, f);
+            fputc(g, f);
+            fputc(b, f);
+            i++;
+        }
+        fclose(f);
+        return true;
+    }
+
+    // window.ofs: o runtime (frame.ofs) ainda nao desenha nada aqui (stub);
+    // a janela de verdade e o x11win.present / oal (u32 direto).
+    vein present(cv: Canvas) -> void {
+        ofs_window_present_pixels(cv.buffer);
+    }
+}

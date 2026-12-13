@@ -1,0 +1,139 @@
+claim rift
+
+// OFS sem libc (roadmap secao 6, L5): base comum dos modulos *_libc.ofs (rede, fuso horario,
+// processos, arquivos). Acesso a bytes/inteiros de largura fixa por endereco, leitura de arquivo
+// inteiro e numeros de texto. Tudo OFS sobre as syscalls (_sd_*) e o alocador do runtime.
+
+// le 1, 2 e 4 bytes sem sinal (little endian do host, que e o do x86-64 e aarch64 aqui)
+vein _nl_u8(a: stone) -> stone {
+    fracture {
+        forge p: *u8 = a as *u8;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _nl_u16(a: stone) -> stone {
+    fracture {
+        forge p: *u16 = a as *u16;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _nl_put_u8(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u8 = a as *u8;
+        *p = (v & 255) as u8;
+    }
+}
+
+vein _nl_put_u16(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u16 = a as *u16;
+        *p = (v & 65535) as u16;
+    }
+}
+
+vein _nl_put_u32(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u32 = a as *u32;
+        *p = (v & 4294967295) as u32;
+    }
+}
+
+// 16 bits em ordem de rede (big endian), lidos e escritos por byte
+vein _nl_be16(a: stone) -> stone {
+    return _nl_u8(a) * 256 + _nl_u8(a + 1);
+}
+
+vein _nl_put_be16(a: stone, v: stone) -> void {
+    _nl_put_u8(a, (v >> 8) & 255);
+    _nl_put_u8(a + 1, v & 255);
+}
+
+// zera n bytes em p
+vein _nl_zero_bytes(p: stone, n: stone) -> void {
+    forge i: stone = 0;
+    while (i < n) {
+        _nl_put_u8(p + i, 0);
+        i = i + 1;
+    }
+}
+
+// copia n bytes de src para dst (bytes em laco; pequeno e so para o que e texto/endereco)
+vein _nl_copy_bytes(dst: stone, src: stone, n: stone) -> void {
+    forge i: stone = 0;
+    while (i < n) {
+        _nl_put_u8(dst + i, _nl_u8(src + i));
+        i = i + 1;
+    }
+}
+
+// igualdade de bytes sem diferenciar maiusculas (so ASCII)
+vein _nl_ieq(a: stone, na: stone, b: stone, nb: stone) -> bool {
+    if (na != nb) { return false; }
+    forge i: stone = 0;
+    while (i < na) {
+        forge x = _nl_u8(a + i);
+        forge y = _nl_u8(b + i);
+        if (x >= 65 && x <= 90) { x = x + 32; }
+        if (y >= 65 && y <= 90) { y = y + 32; }
+        if (x != y) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// stone -> ponteiro (o `as` de ponteiro so vale dentro de fracture)
+vein _nl_ptr(x: stone) -> *stone {
+    forge p: *stone = null;
+    fracture { p = x as *stone; }
+    return p;
+}
+
+// le o arquivo inteiro (path em C). Devolve o bloco (com um NUL a mais) e grava o tamanho em
+// *lenp (um stone); 0 se nao abrir. Liberar com free.
+vein _nl_read_file(path: obsidian, lenp: *stone) -> stone {
+    forge fd = open(path, 0 as i32, 0 as i32);
+    if (fd < 0) { return 0; }
+    forge cap: stone = 65536;
+    forge buf: stone = calloc(1, cap + 1) as stone;
+    forge len: stone = 0;
+    while (true) {
+        if (cap - len < 4096) {
+            forge ncap = cap * 2;
+            forge nb: stone = calloc(1, ncap + 1) as stone;
+            memcpy(_nl_ptr(nb), _nl_ptr(buf), len);
+            free(_nl_ptr(buf));
+            buf = nb;
+            cap = ncap;
+        }
+        forge n = read(fd, _nl_ptr(buf + len), cap - len);
+        if (n <= 0) { break; }
+        len = len + n;
+    }
+    close(fd);
+    _nl_put_u64(lenp as stone, len);
+    return buf;
+}
+
+// valor de variavel de ambiente, ou 0 (ponteiro C) se nao existe
+vein _nl_env_or_null(name: obsidian) -> obsidian {
+    return getenv(name);
+}
+
+// inteiro decimal de (p, n), ou -1 se vazio ou com caractere que nao e digito
+vein _nl_dec(p: stone, n: stone) -> stone {
+    if (n <= 0) { return -1; }
+    forge v: stone = 0;
+    forge i: stone = 0;
+    while (i < n) {
+        forge c = _nl_u8(p + i);
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+        if (v > 1000000000000) { return -1; }
+        i = i + 1;
+    }
+    return v;
+}

@@ -1,0 +1,275 @@
+// OFS Standard Library — utf8: caracteres UTF-8 sobre strings de bytes
+//
+// Uma `obsidian` e uma sequencia de bytes; estas rotinas leem os bytes como
+// code points UTF-8 (1 a 4 bytes). Um byte que nao comeca sequencia valida
+// (byte solto, sequencia truncada, overlong, surrogate, acima de U+10FFFF)
+// conta como um caractere proprio, com o valor do byte (como Latin-1). Assim
+// nenhuma funcao falha com entrada invalida; `valid` diz se o texto e UTF-8.
+//
+//   attach {utf8}
+//   utf8.len("João")          // 4
+//   utf8.sub("João", 1, 2)    // "oã"
+//   utf8.upper("ação")        // "AÇÃO"
+//
+// `upper`/`lower` cobrem ASCII, Latin-1 Supplement (U+00C0-U+00FE) e Latin
+// Extended-A (U+0100-U+017E); o resto (ß, µ, ı, İ, ŉ, ſ...) fica igual.
+// Rotinas puras (sem estado): rodam igual no build nativo e no `ofs run`.
+
+attach {strbuf}
+
+namespace utf8 {
+
+    // ---- decodificacao ----
+
+    vein _cont(s: obsidian, i: stone, lo: stone, hi: stone, n: stone) -> bool {
+        if (i >= n) { return false; }
+        forge c = ofs_str_char_at(s, i);
+        return c >= lo && c <= hi;
+    }
+
+    // Tamanho (1 a 4 bytes) do caractere que comeca em i. 0 se i esta fora
+    // do texto. Byte que nao comeca sequencia valida conta como 1.
+    vein seq_len(s: obsidian, i: stone) -> stone {
+        return seq_len_n(s, i, ofs_str_len(s));
+    }
+
+    // Mesmo que seq_len, com o comprimento de s ja calculado (use em laco:
+    // ofs_str_len e O(n) no build nativo).
+    vein seq_len_n(s: obsidian, i: stone, n: stone) -> stone {
+        if (i < 0 || i >= n) { return 0; }
+        forge b = ofs_str_char_at(s, i);
+        if (b < 128) { return 1; }
+        if (b >= 194 && b <= 223) {
+            if (_cont(s, i + 1, 128, 191, n)) { return 2; }
+            return 1;
+        }
+        if (b >= 224 && b <= 239) {
+            forge lo = 128;
+            forge hi = 191;
+            if (b == 224) { lo = 160; }
+            if (b == 237) { hi = 159; }
+            if (_cont(s, i + 1, lo, hi, n) && _cont(s, i + 2, 128, 191, n)) { return 3; }
+            return 1;
+        }
+        if (b >= 240 && b <= 244) {
+            forge lo4 = 128;
+            forge hi4 = 191;
+            if (b == 240) { lo4 = 144; }
+            if (b == 244) { hi4 = 143; }
+            if (_cont(s, i + 1, lo4, hi4, n) && _cont(s, i + 2, 128, 191, n) && _cont(s, i + 3, 128, 191, n)) { return 4; }
+            return 1;
+        }
+        return 1;
+    }
+
+    // Code point que comeca em i (-1 se i esta fora do texto).
+    vein cp_at(s: obsidian, i: stone) -> stone {
+        return cp_at_n(s, i, ofs_str_len(s));
+    }
+
+    vein cp_at_n(s: obsidian, i: stone, tot: stone) -> stone {
+        forge n = seq_len_n(s, i, tot);
+        if (n == 0) { return -1; }
+        forge b = ofs_str_char_at(s, i);
+        if (n == 1) { return b; }
+        if (n == 2) {
+            return ((b & 31) << 6) | (ofs_str_char_at(s, i + 1) & 63);
+        }
+        if (n == 3) {
+            return ((b & 15) << 12) | ((ofs_str_char_at(s, i + 1) & 63) << 6) | (ofs_str_char_at(s, i + 2) & 63);
+        }
+        return ((b & 7) << 18) | ((ofs_str_char_at(s, i + 1) & 63) << 12) | ((ofs_str_char_at(s, i + 2) & 63) << 6) | (ofs_str_char_at(s, i + 3) & 63);
+    }
+
+    // Indice do proximo caractere (i + seq_len). Fora do texto devolve i.
+    vein next(s: obsidian, i: stone) -> stone {
+        forge k = seq_len(s, i);
+        if (k == 0) { return i; }
+        return i + k;
+    }
+
+    // Numero de caracteres (code points).
+    vein len(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        forge c = 0;
+        while (i < n) {
+            i = i + seq_len_n(s, i, n);
+            c++;
+        }
+        return c;
+    }
+
+    // Verdadeiro se todo o texto e UTF-8 valido.
+    vein valid(s: obsidian) -> bool {
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        while (i < n) {
+            forge k = seq_len_n(s, i, n);
+            if (k == 1 && ofs_str_char_at(s, i) >= 128) { return false; }
+            i = i + k;
+        }
+        return true;
+    }
+
+    // Cada caractere como string propria, em ordem.
+    vein chars(s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        while (i < n) {
+            forge k = seq_len_n(s, i, n);
+            ofs_array_push(out, ofs_str_substr(s, i, k));
+            i = i + k;
+        }
+        return out;
+    }
+
+    // Recorte por caracteres: `count` caracteres a partir do caractere `start`.
+    vein sub(s: obsidian, start: stone, count: stone) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        forge k = 0;
+        while (k < start && i < n) {
+            i = i + seq_len_n(s, i, n);
+            k++;
+        }
+        forge j = i;
+        forge m = 0;
+        while (m < count && j < n) {
+            j = j + seq_len_n(s, j, n);
+            m++;
+        }
+        return ofs_str_substr(s, i, j - i);
+    }
+
+    // ---- codificacao ----
+
+    // Escreve o code point como UTF-8. Valor fora de 0..U+10FFFF ou surrogate
+    // vira U+FFFD.
+    vein _put(b: StrBuf, cp: stone) -> void {
+        forge c = cp;
+        if (c < 0 || c > 1114111 || (c >= 55296 && c <= 57343)) { c = 65533; }
+        if (c < 128) {
+            strbuf.append_char(b, c);
+            return;
+        }
+        if (c < 2048) {
+            strbuf.append_char(b, 192 + (c >> 6));
+            strbuf.append_char(b, 128 + (c & 63));
+            return;
+        }
+        if (c < 65536) {
+            strbuf.append_char(b, 224 + (c >> 12));
+            strbuf.append_char(b, 128 + ((c >> 6) & 63));
+            strbuf.append_char(b, 128 + (c & 63));
+            return;
+        }
+        strbuf.append_char(b, 240 + (c >> 18));
+        strbuf.append_char(b, 128 + ((c >> 12) & 63));
+        strbuf.append_char(b, 128 + ((c >> 6) & 63));
+        strbuf.append_char(b, 128 + (c & 63));
+    }
+
+    // Texto UTF-8 de um code point.
+    vein encode(cp: stone) -> obsidian {
+        forge b: StrBuf = strbuf.create(4);
+        _put(b, cp);
+        forge out = strbuf.to_obsidian(b);
+        strbuf.release(b);
+        return out;
+    }
+
+    // ---- maiusculas e minusculas ----
+
+    // Pares de Latin Extended-A com a maiuscula em posicao par (U+0100-U+012F,
+    // U+0132-U+0137, U+014A-U+0177) e com a maiuscula em posicao impar
+    // (U+0139-U+0148, U+0179-U+017E). Fora desses intervalos nao ha par.
+    vein _even_pair(cp: stone) -> bool {
+        if (cp >= 256 && cp <= 303) { return true; }
+        if (cp >= 306 && cp <= 311) { return true; }
+        if (cp >= 330 && cp <= 375) { return true; }
+        return false;
+    }
+
+    vein _odd_pair(cp: stone) -> bool {
+        if (cp >= 313 && cp <= 328) { return true; }
+        if (cp >= 377 && cp <= 382) { return true; }
+        return false;
+    }
+
+    vein _up(cp: stone) -> stone {
+        if (cp < 128) {
+            if (cp >= 97 && cp <= 122) { return cp - 32; }
+            return cp;
+        }
+        if (cp >= 224 && cp <= 254 && cp != 247) { return cp - 32; }
+        if (cp == 255) { return 376; }
+        if (_even_pair(cp) && cp % 2 == 1) { return cp - 1; }
+        if (_odd_pair(cp) && cp % 2 == 0) { return cp - 1; }
+        return cp;
+    }
+
+    vein _low(cp: stone) -> stone {
+        if (cp < 128) {
+            if (cp >= 65 && cp <= 90) { return cp + 32; }
+            return cp;
+        }
+        if (cp >= 192 && cp <= 222 && cp != 215) { return cp + 32; }
+        if (cp == 376) { return 255; }
+        if (_even_pair(cp) && cp % 2 == 0) { return cp + 1; }
+        if (_odd_pair(cp) && cp % 2 == 1) { return cp + 1; }
+        return cp;
+    }
+
+    // Aplica o mapeamento a cada caractere; bytes invalidos passam sem mudar.
+    vein _map(s: obsidian, up: bool) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge b: StrBuf = strbuf.create(n + 8);
+        forge i = 0;
+        while (i < n) {
+            forge k = seq_len_n(s, i, n);
+            forge c = ofs_str_char_at(s, i);
+            if (k == 1) {
+                if (c < 128) {
+                    if (up) {
+                        strbuf.append_char(b, _up(c));
+                    } else {
+                        strbuf.append_char(b, _low(c));
+                    }
+                } else {
+                    strbuf.append_char(b, c);
+                }
+            } else {
+                forge cp = cp_at_n(s, i, n);
+                forge m = cp;
+                if (up) {
+                    m = _up(cp);
+                } else {
+                    m = _low(cp);
+                }
+                if (m == cp) {
+                    forge j = 0;
+                    while (j < k) {
+                        strbuf.append_char(b, ofs_str_char_at(s, i + j));
+                        j++;
+                    }
+                } else {
+                    _put(b, m);
+                }
+            }
+            i = i + k;
+        }
+        forge out = strbuf.to_obsidian(b);
+        strbuf.release(b);
+        return out;
+    }
+
+    vein upper(s: obsidian) -> obsidian {
+        return _map(s, true);
+    }
+
+    vein lower(s: obsidian) -> obsidian {
+        return _map(s, false);
+    }
+}

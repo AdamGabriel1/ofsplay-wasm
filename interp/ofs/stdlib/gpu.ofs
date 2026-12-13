@@ -1,0 +1,721 @@
+// OFS Standard Library — gpu: desenho acelerado por GPU, API neutra (fase 1 do
+// plano GPU). Um nome so para dois backends:
+//   gles  OpenGL ES 3 + EGL (ofs/stdlib/gpu_gles.ofs), sem dependencia de link
+//   vulkan Vulkan 1.0 (ofs/stdlib/gpu_vulkan.ofs): so com OFS_GPU=vulkan (sem recuo para gles)
+//   cpu   o `canvas` (desenho por CPU): reserva quando a GPU nao abre
+//
+//   attach {gpu}
+//   forge g = gpu.open("Jogo", 800, 600)           // janela (X11 com DISPLAY); senao headless
+//   forge tex = gpu.texture_png("heroi.png");
+//   while (gpu.frame_begin(g)) {
+//       gpu.clear(g, 0x202030);
+//       gpu.triangle(g, 10.0, 10.0, 200.0, 10.0, 10.0, 200.0, 0xFF0000);
+//       gpu.sprite(g, tex, 100.0, 100.0, 1.0, 0.0);   // escala, graus (gira em torno do centro)
+//       gpu.frame_end(g);
+//   }
+//   forge st = gpu.stats(g);                        // st.frames, st.avg_us, st.p99_us, st.max_us, st.draws
+//   gpu.close(g);
+//
+// Escolha do backend: env OFS_GPU=gles|cpu. Padrao: tenta GLES; se EGL/GLES nao
+// abrir, cai para cpu (aviso no stderr so com OFS_GPU=gles, que exige GLES).
+// OFS_GPU_HUD=1 imprime os numeros (stats) no stderr a cada segundo.
+//
+// Cores: 0xRRGGBB nas funcoes de desenho; texturas e pixels de textura: 0xAARRGGBB.
+// Coordenadas em pixels, origem no topo-esquerda. Use valores crystal (10.0).
+// read_pixels devolve um Canvas (linha 0 = topo). Ver docs/STANDARD_LIBRARY.md.
+//
+// Lote: sprites e triangulos acumulam vertices; cada textura gera uma chamada
+// de desenho (flush na troca de textura, no clear e no frame_end).
+//
+// Limites desta fase: um contexto GLES por processo; `gpu.stats` mede o tempo
+// entre frame_begin e frame_end; sem rotacao no backend cpu alem da mesma
+// formula (nearest). Wayland e Android ficam para as fases 2 e 3.
+
+claim rift, abyss
+
+attach {canvas}
+attach {png}
+attach {window}
+attach {gpu_gles}
+attach {gpu_vulkan}
+
+extern vein getenv(name: obsidian) -> obsidian
+extern vein write(fd: i32, buf: *stone, n: stone) -> stone
+extern vein clock_gettime(clk: i32, ts: *stone) -> i32
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_set(a: Array, index: stone, value: stone) -> void
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein ofs_stone_to_obsidian(v: stone) -> obsidian
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+
+// Estado de um desenho. kind: 1 = GLES, 2 = cpu, 0 = falhou (ver gpu.crack).
+monolith Gpu {
+    kind: stone
+    w: stone
+    h: stone
+    janela: bool
+    cv: Canvas
+}
+
+// Estatisticas (gpu.stats)
+monolith GpuStats {
+    frames: stone
+    avg_us: stone
+    p99_us: stone
+    max_us: stone
+    draws: stone
+}
+
+namespace gpu {
+    forge KIND_NONE: stone = 0;
+    forge KIND_GLES: stone = 1;
+    forge KIND_CPU: stone = 2;
+    forge KIND_VULKAN: stone = 3;
+
+    forge _crack: obsidian = "";
+    forge _ts: *stone = null;
+    forge _t0: stone = 0;
+    forge _frames: stone = 0;
+    forge _sum: stone = 0;
+    forge _max: stone = 0;
+    forge _draws: stone = 0;
+    forge _ring: Array<stone> = [];
+    forge _ring_n: stone = 0;
+    forge _ring_pos: stone = 0;
+    forge _hud: bool = false;
+    forge _hud_init: bool = false;
+    forge _hud_t: stone = 0;
+    forge _hud_frames: stone = 0;
+    forge _hud_sum: stone = 0;
+    forge _hud_max: stone = 0;
+
+    // cpu: texturas (buffers u32 0xAARRGGBB canonicos), largura e altura
+    forge _ctex_buf: Array<stone> = [];
+    forge _ctex_w: Array<stone> = [];
+    forge _ctex_h: Array<stone> = [];
+
+    vein _env(name: obsidian) -> obsidian {
+        forge v = getenv(name);
+        if (v == null) { return ""; }
+        return v;
+    }
+
+    vein _has_env(name: obsidian) -> bool {
+        return getenv(name) != null;
+    }
+
+    vein _mode() -> obsidian { return _env("OFS_GPU"); }
+
+    vein crack() -> obsidian {
+        if (_crack != "") { return _crack; }
+        if (_mode() == "vulkan") { return gpu_vulkan.crack(); }
+        return gpu_gles.crack();
+    }
+
+    // Programa proprio (GLSL ES 3.00). Contrato do vertice: location 0 = a_pos (vec2, NDC),
+    // 1 = a_uv (vec2), 2 = a_col (vec4); o fragmento usa `uniform sampler2D u_tex`.
+    // Devolve 0 e preenche crack() se nao compilar (e sempre 0 no cpu).
+    vein shader(g: Gpu, vs: obsidian, fs: obsidian) -> stone {
+        _crack = "";
+        if (g.kind == KIND_VULKAN) {
+            forge pv = gpu_vulkan.shader(vs, fs);
+            if (pv == 0) { _crack = gpu_vulkan.crack(); }
+            return pv;
+        }
+        if (g.kind != KIND_GLES) {
+            _crack = "gpu.shader: so existe no backend gles";
+            return 0;
+        }
+        forge p = gpu_gles.shader(vs, fs);
+        if (p == 0) { _crack = gpu_gles.crack(); }
+        return p;
+    }
+
+    // Troca o programa do lote (0 = o padrao). Descarrega o lote pendente antes.
+    vein use_shader(g: Gpu, sh: stone) -> void {
+        if (g.kind == KIND_GLES) { gpu_gles.use_shader(sh); }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.use_shader(sh); }
+    }
+
+    // Tempo em microssegundos (CLOCK_MONOTONIC)
+    vein _now_us() -> stone {
+        abyss {
+            if (_ts == null) { _ts = ofs_alloc(16); }
+            clock_gettime(1, _ts);
+            forge sec = fault_step(_ts, 0);
+            forge ns = fault_step(_ts, 1);
+            return (*sec) * 1000000 + (*ns) / 1000;
+        }
+    }
+
+    // Sem GLES explicito: cai para cpu. OFS_GPU=gles e erro de verdade.
+    vein _quer_gles() -> bool {
+        return _mode() != "cpu";
+    }
+
+    vein _exige_gles() -> bool {
+        return _mode() == "gles";
+    }
+
+    // true se OFS_GPU=gles (o programa exige GPU; sem ela, nao cai para cpu)
+    vein exige_gles() -> bool { return _exige_gles(); }
+
+    // Monta o handle cpu (canvas) de w x h
+    vein _cpu(w: stone, h: stone, janela: bool) -> Gpu {
+        forge g: Gpu;
+        g.kind = KIND_CPU;
+        g.w = w;
+        g.h = h;
+        g.janela = janela;
+        g.cv = canvas.create(w, h);
+        if (janela) { window.create(_titulo, w, h); }
+        return g;
+    }
+
+    forge _titulo: obsidian = "OFS";
+
+    vein _falhou() -> Gpu {
+        forge g: Gpu;
+        g.kind = KIND_NONE;
+        return g;
+    }
+
+    // Janela sem tela: EGL surfaceless + FBO (testes, CI com Mesa)
+    vein open_headless(w: stone, h: stone) -> Gpu {
+        forge g: Gpu;
+        if (_mode() == "vulkan") {
+            if (gpu_vulkan.open_headless(w, h)) {
+                g.kind = KIND_VULKAN;
+                g.w = w;
+                g.h = h;
+                g.janela = false;
+                return g;
+            }
+            _crack = "gpu: OFS_GPU=vulkan, mas Vulkan nao abriu: " + gpu_vulkan.crack();
+            return _falhou();
+        }
+        if (_quer_gles() && gpu_gles.open_headless(w, h)) {
+            g.kind = KIND_GLES;
+            g.w = w;
+            g.h = h;
+            g.janela = false;
+            return g;
+        }
+        if (_exige_gles()) {
+            _crack = "gpu: OFS_GPU=gles, mas EGL/GLES nao abriu: " + gpu_gles.crack();
+            return _falhou();
+        }
+        return _cpu(w, h, false);
+    }
+
+    // Janela: X11 via DISPLAY (gpu_gles cria a janela). Sem DISPLAY (ou sem janela
+    // possivel) cai para GLES headless; so depois para o cpu.
+    vein open(titulo: obsidian, w: stone, h: stone) -> Gpu {
+        _titulo = titulo;
+        forge g: Gpu;
+        if (_mode() == "vulkan") {
+            if (_has_env("DISPLAY") && gpu_vulkan.open_window(titulo, w, h)) {
+                g.kind = KIND_VULKAN;
+                g.w = w;
+                g.h = h;
+                g.janela = true;
+                return g;
+            }
+            if (gpu_vulkan.open_headless(w, h)) {
+                g.kind = KIND_VULKAN;
+                g.w = w;
+                g.h = h;
+                g.janela = false;
+                return g;
+            }
+            _crack = "gpu: OFS_GPU=vulkan, mas Vulkan nao abriu: " + gpu_vulkan.crack();
+            return _falhou();
+        }
+        if (_quer_gles()) {
+            if (_has_env("DISPLAY") && gpu_gles.open_window(titulo, w, h)) {
+                g.kind = KIND_GLES;
+                g.w = w;
+                g.h = h;
+                g.janela = true;
+                return g;
+            }
+            if (gpu_gles.open_headless(w, h)) {
+                g.kind = KIND_GLES;
+                g.w = w;
+                g.h = h;
+                g.janela = false;
+                return g;
+            }
+        }
+        if (_exige_gles()) {
+            _crack = "gpu: OFS_GPU=gles, mas EGL/GLES nao abriu: " + gpu_gles.crack();
+            return _falhou();
+        }
+        if (_has_env("DISPLAY")) {
+            return _cpu(w, h, true);
+        }
+        return _cpu(w, h, false);
+    }
+
+    // Janela nativa existente (G3: ANativeWindow no Android; ou Display/Window de outro modulo).
+    // native_disp = 0 usa o display padrao. So GLES.
+    vein open_native(native_disp: stone, native_win: stone, w: stone, h: stone) -> Gpu {
+        forge g: Gpu;
+        if (_mode() == "vulkan") {
+            // native_disp = 0: janela Android (ANativeWindow*); senao, X11 (Display*, Window)
+            if (native_disp == 0) {
+                if (gpu_vulkan.open_android(native_win, w, h)) {
+                    g.kind = KIND_VULKAN;
+                    g.w = w;
+                    g.h = h;
+                    g.janela = true;
+                    return g;
+                }
+                _crack = "gpu: open_native (vulkan/android): " + gpu_vulkan.crack();
+                return _falhou();
+            }
+            if (gpu_vulkan.open_native(native_disp, native_win, w, h)) {
+                g.kind = KIND_VULKAN;
+                g.w = w;
+                g.h = h;
+                g.janela = true;
+                return g;
+            }
+            _crack = "gpu: open_native (vulkan): " + gpu_vulkan.crack();
+            return _falhou();
+        }
+        if (gpu_gles.open_native(native_disp, native_win, w, h)) {
+            g.kind = KIND_GLES;
+            g.w = w;
+            g.h = h;
+            g.janela = true;
+            return g;
+        }
+        _crack = "gpu: open_native: " + gpu_gles.crack();
+        return _falhou();
+    }
+
+    vein ok(g: Gpu) -> bool { return g.kind != KIND_NONE; }
+
+    vein backend(g: Gpu) -> obsidian {
+        if (g.kind == KIND_GLES) { return "gles"; }
+        if (g.kind == KIND_VULKAN) { return "vulkan"; }
+        if (g.kind == KIND_CPU) { return "cpu"; }
+        return "nenhum";
+    }
+
+    // true se o quadro vai para uma janela (senao o programa decide quando parar)
+    vein is_window(g: Gpu) -> bool { return g.janela; }
+
+    vein width(g: Gpu) -> stone { return g.w; }
+    vein height(g: Gpu) -> stone { return g.h; }
+
+    // Inicia um quadro. false = janela fechada (ou sem contexto): pare o laco.
+    vein frame_begin(g: Gpu) -> bool {
+        if (g.kind == KIND_NONE) { return false; }
+        if (g.kind == KIND_GLES) {
+            if (!gpu_gles.begin()) { return false; }
+        }
+        if (g.kind == KIND_VULKAN) {
+            if (!gpu_vulkan.begin()) { return false; }
+        }
+        if (g.kind == KIND_CPU && g.janela) {
+            window.poll();
+            if (!window.is_open()) { return false; }
+        }
+        _t0 = _now_us();
+        return true;
+    }
+
+    // Fecha um quadro: descarrega o lote, troca de buffer (janela) e atualiza as estatisticas
+    vein frame_end(g: Gpu) -> void {
+        forge d: stone = 0;
+        if (g.kind == KIND_GLES) { d = gpu_gles.end(); }
+        if (g.kind == KIND_VULKAN) { d = gpu_vulkan.end(); }
+        if (g.kind == KIND_CPU && g.janela) { canvas.present(g.cv); }
+        forge dt = _now_us() - _t0;
+        _frames = _frames + 1;
+        _sum = _sum + dt;
+        if (dt > _max) { _max = dt; }
+        _draws = d;
+        if (_ring_n < 512) {
+            ofs_array_push(_ring, dt);
+            _ring_n = _ring_n + 1;
+        } else {
+            ofs_array_set(_ring, _ring_pos, dt);
+        }
+        _ring_pos = (_ring_pos + 1) % 512;
+        if (_hud_on()) { _hud_tick(dt, d); }
+    }
+
+    // OFS_GPU_HUD=1 liga o HUD (le a variavel uma vez)
+    vein _hud_on() -> bool {
+        if (!_hud_init) {
+            _hud = (_env("OFS_GPU_HUD") == "1");
+            _hud_init = true;
+        }
+        return _hud;
+    }
+
+    vein _hud_tick(dt: stone, d: stone) -> void {
+        if (_hud_t == 0) { _hud_t = _t0; }
+        _hud_frames = _hud_frames + 1;
+        _hud_sum = _hud_sum + dt;
+        if (dt > _hud_max) { _hud_max = dt; }
+        forge agora = _now_us();
+        if (agora - _hud_t >= 1000000) {
+            forge linha = "gpu: quadros=" + ofs_stone_to_obsidian(_frames) + " media_us=" + ofs_stone_to_obsidian(_hud_sum / _hud_frames) + " max_us=" + ofs_stone_to_obsidian(_hud_max) + " chamadas=" + ofs_stone_to_obsidian(d) + "\n";
+            write(2, linha, ofs_str_len(linha));
+            _hud_t = agora;
+            _hud_frames = 0;
+            _hud_sum = 0;
+            _hud_max = 0;
+        }
+    }
+
+    // Limpa a tela com 0xRRGGBB
+    vein clear(g: Gpu, rgb: stone) -> void {
+        if (g.kind == KIND_GLES) { gpu_gles.clear(rgb); }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.clear(rgb); }
+        if (g.kind == KIND_CPU) { canvas.clear(g.cv, rgb); }
+    }
+
+    // Triangulo colorido (coordenadas em pixels, cor 0xRRGGBB)
+    vein triangle(g: Gpu, x0: crystal, y0: crystal, x1: crystal, y1: crystal, x2: crystal, y2: crystal, rgb: stone) -> void {
+        if (g.kind == KIND_GLES) {
+            gpu_gles.triangle(x0, y0, x1, y1, x2, y2, rgb);
+        }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.triangle(x0, y0, x1, y1, x2, y2, rgb); }
+        if (g.kind == KIND_CPU) { _cpu_triangle(g.cv, x0, y0, x1, y1, x2, y2, rgb); }
+    }
+
+    // Sprite: canto superior-esquerdo (x, y) antes da escala; gira `graus` em torno do centro
+    vein sprite(g: Gpu, tex: stone, x: crystal, y: crystal, escala: crystal, graus: crystal) -> void {
+        if (g.kind == KIND_GLES) { gpu_gles.sprite(tex, x, y, escala, graus); }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.sprite(tex, x, y, escala, graus); }
+        if (g.kind == KIND_CPU) { _cpu_sprite(g.cv, tex, x, y, escala, graus); }
+    }
+
+    // Endereco de um ponteiro como stone (para passar a gpu_gles)
+    fracture vein _addr(p: *stone) -> stone {
+        return p as stone;
+    }
+
+    // Textura a partir de pixels 0xAARRGGBB (u32, linha 0 = topo). Devolve o handle (0 = erro).
+    vein texture_rgba(g: Gpu, w: stone, h: stone, pixels: stone) -> stone {
+        if (g.kind == KIND_GLES) { return gpu_gles.texture_pixels(w, h, pixels); }
+        if (g.kind == KIND_VULKAN) { return gpu_vulkan.texture_pixels(w, h, pixels); }
+        if (g.kind == KIND_CPU) {
+            forge copia = ofs_alloc(w * h * 4);
+            fracture { memcpy_u32(copia, pixels as *stone, w * h); }
+            ofs_array_push(_ctex_buf, _addr(copia));
+            ofs_array_push(_ctex_w, w);
+            ofs_array_push(_ctex_h, h);
+            return ofs_array_len(_ctex_buf);
+        }
+        return 0;
+    }
+
+    vein memcpy_u32(dst: *stone, src: *stone, n: stone) -> void {
+        fracture { memcpy(dst, src, n * 4); }
+    }
+
+    // Textura a partir de um arquivo PNG (ofs/stdlib/png.ofs). 0 = erro.
+    vein texture_png(g: Gpu, path: obsidian) -> stone {
+        forge id = png.load(path);
+        if (id < 0) { return 0; }
+        forge w = png.width(id);
+        forge h = png.height(id);
+        forge buf = ofs_alloc(w * h * 4);
+        forge px = ofs_array_get(png.img_px, id);
+        fracture {
+            forge out: *u32 = buf as *u32;
+            forge i = 0;
+            while (i < w * h) {
+                forge v: stone = 0;
+                v = *(fault_step(px as *stone, i));
+                forge q: *u32 = fault_step(out, i);
+                *q = v as u32;
+                i = i + 1;
+            }
+        }
+        forge t = texture_rgba(g, w, h, _addr(buf));
+        ofs_free(buf);
+        return t;
+    }
+
+    // Textura a partir de um canvas. tex = 0 cria uma; tex > 0 atualiza a mesma (glTexSubImage2D).
+    vein canvas_texture(g: Gpu, cv: Canvas, tex: stone) -> stone {
+        forge swap = canvas.rgba_order();
+        if (g.kind == KIND_VULKAN) {
+            if (tex > 0 && gpu_vulkan.tex_width(tex) == cv.width && gpu_vulkan.tex_height(tex) == cv.height) {
+                gpu_vulkan.texture_update(tex, _addr(cv.buffer));
+                return tex;
+            }
+            if (tex > 0 && gpu_vulkan.tex_width(tex) > 0) {
+                gpu_vulkan.texture_respec(tex, cv.width, cv.height, _addr(cv.buffer), swap);
+                return tex;
+            }
+            return gpu_vulkan.texture_canvas(cv.width, cv.height, _addr(cv.buffer), swap);
+        }
+        if (g.kind == KIND_GLES) {
+            if (tex > 0 && gpu_gles.tex_width(tex) == cv.width && gpu_gles.tex_height(tex) == cv.height) {
+                gpu_gles.texture_update(tex, _addr(cv.buffer));
+                return tex;
+            }
+            if (tex > 0 && gpu_gles.tex_width(tex) > 0) {
+                // mudou o tamanho (render_scale, rotacao): mesma textura, sem vazamento
+                gpu_gles.texture_respec(tex, cv.width, cv.height, _addr(cv.buffer), swap);
+                return tex;
+            }
+            return gpu_gles.texture_canvas(cv.width, cv.height, _addr(cv.buffer), swap);
+        }
+        if (g.kind == KIND_CPU) {
+            forge copia = ofs_alloc(cv.width * cv.height * 4);
+            forge i = 0;
+            forge n = cv.width * cv.height;
+            fracture {
+                while (i < n) {
+                    forge v: stone = 0;
+                    forge fonte: *u32 = fault_step(cv.buffer as *u32, i);
+                    v = *fonte as stone;
+                    forge destino: *u32 = fault_step(copia as *u32, i);
+                    *destino = _canon(v, swap) as u32;
+                    i = i + 1;
+                }
+            }
+            ofs_array_push(_ctex_buf, _addr(copia));
+            ofs_array_push(_ctex_w, cv.width);
+            ofs_array_push(_ctex_h, cv.height);
+            return ofs_array_len(_ctex_buf);
+        }
+        return 0;
+    }
+
+    // Superficie EGL sobre uma janela nativa (Android: ANativeWindow), sem perder o contexto
+    // e as texturas. false = falhou (use o caminho cpu da janela). So GLES.
+    vein surface_attach(g: Gpu, native_win: stone, w: stone, h: stone) -> bool {
+        if (g.kind == KIND_VULKAN) { return gpu_vulkan.surface_attach(native_win, w, h); }
+        if (g.kind != KIND_GLES) { return false; }
+        return gpu_gles.surface_attach(native_win, w, h);
+    }
+
+    // Solta a superficie (antes de a janela nativa sair ou antes de um ANativeWindow_lock)
+    vein surface_drop(g: Gpu) -> void {
+        if (g.kind == KIND_GLES) { gpu_gles.surface_drop(); }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.surface_drop(); }
+    }
+
+    // true se ha superficie presa e o ultimo swap deu certo (senao, troque de caminho)
+    vein surface_ok(g: Gpu) -> bool {
+        if (g.kind == KIND_VULKAN) { return gpu_vulkan.has_surface() && gpu_vulkan.swap_ok(); }
+        return g.kind == KIND_GLES && gpu_gles.has_surface() && gpu_gles.swap_ok();
+    }
+
+    // Desenha a textura inteira no retangulo (x, y, w, h) em pixels da janela
+    vein sprite_rect(g: Gpu, tex: stone, x: crystal, y: crystal, w: crystal, h: crystal) -> void {
+        if (g.kind == KIND_GLES) { gpu_gles.sprite_rect(tex, x, y, w, h); }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.sprite_rect(tex, x, y, w, h); }
+    }
+
+    // Filtro da textura na ampliacao: linear (suave) ou nearest (pixels nitidos)
+    vein texture_filter(g: Gpu, tex: stone, linear: bool) -> void {
+        if (g.kind == KIND_GLES) { gpu_gles.texture_filter(tex, linear); }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.texture_filter(tex, linear); }
+    }
+
+    // Um pixel de canvas (ordem da janela) para 0xAARRGGBB canonico
+    vein _canon(v: stone, swap: bool) -> stone {
+        forge c = v & 16777215;
+        if (swap) { c = ((c & 255) << 16) | (c & 65280) | ((c >> 16) & 255); }
+        return (v & 4278190080) | c;
+    }
+
+    // Le o quadro (ou o FBO headless) como Canvas, linha 0 = topo.
+    // No backend cpu devolve o proprio canvas do quadro.
+    vein read_pixels(g: Gpu) -> Canvas {
+        if (g.kind == KIND_CPU) { return g.cv; }
+        forge out = canvas.create(g.w, g.h);
+        if (g.kind != KIND_GLES && g.kind != KIND_VULKAN) { return out; }
+        forge buf = ofs_alloc(g.w * g.h * 4);
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.read_rgba(_addr(buf)); } else { gpu_gles.read_rgba(_addr(buf)); }
+        forge w = g.w;
+        forge h = g.h;
+        fracture {
+            forge src: *u8 = buf as *u8;
+            forge y = 0;
+            while (y < h) {
+                forge x = 0;
+                while (x < w) {
+                    forge p = ((h - 1 - y) * w + x) * 4;
+                    forge pr: *u8 = fault_step(src, p);
+                    forge pg: *u8 = fault_step(src, p + 1);
+                    forge pb: *u8 = fault_step(src, p + 2);
+                    forge r = *pr as stone;
+                    forge gg = *pg as stone;
+                    forge b = *pb as stone;
+                    canvas.set_pixel(out, x, y, (r << 16) | (gg << 8) | b);
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+        }
+        ofs_free(buf);
+        return out;
+    }
+
+    // Estatisticas desde o inicio (ou o ultimo quadro medido)
+    vein stats(g: Gpu) -> GpuStats {
+        forge st: GpuStats;
+        st.frames = _frames;
+        st.draws = _draws;
+        st.max_us = _max;
+        if (_frames > 0) { st.avg_us = _sum / _frames; } else { st.avg_us = 0; }
+        st.p99_us = _p99();
+        return st;
+    }
+
+    vein _p99() -> stone {
+        forge n = ofs_array_len(_ring);
+        if (n == 0) { return 0; }
+        // copia e ordenacao por insercao (chamada rara)
+        forge v: Array<stone> = [];
+        forge i = 0;
+        while (i < n) {
+            ofs_array_push(v, ofs_array_get(_ring, i));
+            i = i + 1;
+        }
+        i = 1;
+        while (i < n) {
+            forge x = ofs_array_get(v, i);
+            forge j = i - 1;
+            while (j >= 0 && ofs_array_get(v, j) > x) {
+                ofs_array_set(v, j + 1, ofs_array_get(v, j));
+                j = j - 1;
+            }
+            ofs_array_set(v, j + 1, x);
+            i = i + 1;
+        }
+        forge k = (n * 99) / 100;
+        if (k >= n) { k = n - 1; }
+        return ofs_array_get(v, k);
+    }
+
+    vein close(g: Gpu) -> void {
+        if (g.kind == KIND_GLES) { gpu_gles.close(); }
+        if (g.kind == KIND_VULKAN) { gpu_vulkan.close(); }
+        if (g.kind == KIND_CPU && g.janela) { window.destroy(); }
+        g.kind = KIND_NONE;
+    }
+
+    // ------------------------------------------------------------------
+    // cpu: desenho do fallback (canvas)
+    // ------------------------------------------------------------------
+
+    vein _cpu_triangle(cv: Canvas, x0: crystal, y0: crystal, x1: crystal, y1: crystal, x2: crystal, y2: crystal, rgb: stone) -> void {
+        forge minx = floor_i(min3(x0, x1, x2));
+        forge maxx = floor_i(max3(x0, x1, x2)) + 1;
+        forge miny = floor_i(min3(y0, y1, y2));
+        forge maxy = floor_i(max3(y0, y1, y2)) + 1;
+        forge y = miny;
+        while (y <= maxy) {
+            forge x = minx;
+            while (x <= maxx) {
+                forge px = x as crystal + 0.5;
+                forge py = y as crystal + 0.5;
+                forge e0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
+                forge e1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+                forge e2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2);
+                if ((e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)) {
+                    canvas.set_pixel(cv, x, y, rgb);
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+
+    vein _abs(v: crystal) -> crystal {
+        if (v < 0.0) { return 0.0 - v; }
+        return v;
+    }
+
+    vein floor_i(v: crystal) -> stone {
+        forge i = v as stone;
+        if (v < 0.0 && (i as crystal) != v) { i = i - 1; }
+        return i;
+    }
+
+    vein min3(a: crystal, b: crystal, c: crystal) -> crystal {
+        forge m = a;
+        if (b < m) { m = b; }
+        if (c < m) { m = c; }
+        return m;
+    }
+
+    vein max3(a: crystal, b: crystal, c: crystal) -> crystal {
+        forge m = a;
+        if (b > m) { m = b; }
+        if (c > m) { m = c; }
+        return m;
+    }
+
+    // Sprite por amostragem do vizinho mais proximo, com alfa (mesma geometria do backend GLES)
+    vein _cpu_sprite(cv: Canvas, tex: stone, x: crystal, y: crystal, escala: crystal, graus: crystal) -> void {
+        if (tex < 1 || tex > ofs_array_len(_ctex_buf)) { return; }
+        forge base = ofs_array_get(_ctex_buf, tex - 1);
+        forge tw = ofs_array_get(_ctex_w, tex - 1);
+        forge th = ofs_array_get(_ctex_h, tex - 1);
+        forge hw = (tw as crystal) * escala / 2.0;
+        forge hh = (th as crystal) * escala / 2.0;
+        forge cx = x + hw;
+        forge cy = y + hh;
+        forge rad = graus * 3.14159265358979 / 180.0;
+        forge s = 0.0;
+        forge c = 1.0;
+        abyss {
+            s = sinf(rad as f32) as crystal;
+            c = cosf(rad as f32) as crystal;
+        }
+        // caixa envolvente dos 4 cantos girados
+        forge ac = _abs(c);
+        forge as_ = _abs(s);
+        forge ext_x = hw * ac + hh * as_;
+        forge ext_y = hw * as_ + hh * ac;
+        forge x0 = floor_i(cx - ext_x);
+        forge x1 = floor_i(cx + ext_x) + 1;
+        forge y0 = floor_i(cy - ext_y);
+        forge y1 = floor_i(cy + ext_y) + 1;
+        forge yy = y0;
+        while (yy <= y1) {
+            forge xx = x0;
+            while (xx <= x1) {
+                forge dx = (xx as crystal + 0.5) - cx;
+                forge dy = (yy as crystal + 0.5) - cy;
+                // inverso da rotacao, depois escala para o texel
+                forge u = (dx * c + dy * s) / escala + (tw as crystal) / 2.0;
+                forge v = (0.0 - dx * s + dy * c) / escala + (th as crystal) / 2.0;
+                if (u >= 0.0 && v >= 0.0 && u < tw as crystal && v < th as crystal) {
+                    forge tx = floor_i(u);
+                    forge ty = floor_i(v);
+                    forge texel = 0;
+                    fracture {
+                        forge tp: *u32 = fault_step(base as *u32, ty * tw + tx);
+                        texel = *tp as stone;
+                    }
+                    forge a = (texel >> 24) & 255;
+                    if (a > 0) {
+                        canvas.blend_pixel(cv, xx, yy, texel, 255);
+                    }
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+    }
+}

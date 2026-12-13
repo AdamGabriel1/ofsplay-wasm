@@ -1,0 +1,20 @@
+// xen_sys_direta_linux_x86_64: a via direta do xen_sys no Linux x86_64 (L1): a syscall vai
+// para o kernel pelo quartz, sem libc. Numeros: ofs/stdlib/xenolith_reserva/sys_linux_x86_64.ofs
+// (gerada por ofs/tools/xenolith_sys.ofs). Erro = -errno (o xen_sys converte em -1).
+claim abyss, quartz
+
+attach {F:../xenolith_reserva/sys_linux_x86_64.ofs}
+attach {F:xen_vdso.ofs}
+attach {F:xen_sys_direta_wrap.ofs}
+
+vein _sd_disponivel() -> bool {
+    return true;
+}
+
+abyss vein _sd_sc6(nr: stone, a1: stone, a2: stone, a3: stone, a4: stone, a5: stone, a6: stone) -> stone {
+    forge r: stone = 0;
+    // syscall: numero em rax; argumentos em rdi, rsi, rdx, r10, r8, r9; rcx e r11 sao destruidos
+    quartz { "syscall" in "{rax}" nr in "{rdi}" a1 in "{rsi}" a2 in "{rdx}" a3 in "{r10}" a4 in "{r8}" a5 in "{r9}" a6 melt "rcx" "r11" "memory" } -> r "={rax}"
+    return r;
+}
+

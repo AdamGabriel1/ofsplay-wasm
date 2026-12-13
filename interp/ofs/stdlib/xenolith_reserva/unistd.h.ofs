@@ -1,0 +1,16 @@
+//! claim rift
+// reserva do xenolith (X4): so o que a stdlib usa de <unistd.h>, para o caso de o leitor nao
+// conseguir ler o cabecalho (nem o proprio nem o clang). Gerada do clang do NDK (android26)
+// e conferida contra o leitor proprio. Nao edite a mao sem refazer a conferencia (docs/LANGUAGE_REFERENCE.md, secao xenolith).
+extern vein _exit(a0: i32) -> void
+extern vein getpid() -> i32
+extern vein pipe(a0: *i32) -> i32
+extern vein close(a0: i32) -> i32
+extern vein read(a0: i32, a1: *stone, a2: stone) -> stone
+extern vein write(a0: i32, a1: *stone, a2: stone) -> stone
+extern vein usleep(a0: u32) -> i32
+extern vein ftruncate(a0: i32, a1: stone) -> i32
+extern vein fork() -> i32
+extern vein dup2(a0: i32, a1: i32) -> i32
+extern vein execvp(a0: obsidian, a1: *obsidian) -> i32
+extern vein getuid() -> u32

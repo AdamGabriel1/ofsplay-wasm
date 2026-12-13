@@ -1,0 +1,64 @@
+claim abyss, quartz
+
+// Variante Windows de nolibc/alloc.ofs (escolhida por `attach {F:alloc.ofs}` no alvo Windows).
+// Alocador do runtime Windows sem C runtime (roadmap secao 6, L6): o heap do processo
+// (GetProcessHeap/HeapAlloc/HeapReAlloc/HeapFree, kernel32). Os nomes C (malloc, calloc, free,
+// realloc) e os xen_* sao os mesmos de nolibc/alloc.ofs. Os locks sao vazios ate o L3 do
+// Windows (CreateThread + SRWLOCK): hoje o programa roda com uma thread.
+
+vein _nl_heads() -> stone {
+    return 0;
+}
+
+// trava do alocador e da saida: um SRWLOCK criado na entrada (_w_start, antes de qualquer thread).
+// Sem ele (0) a trava nao faz nada. O HeapAlloc ja e serializado pelo processo; a trava so vale
+// para quem precisa de uma secao maior que uma chamada de heap.
+forge __nl_hsrw: stone = 0;
+
+vein _nl_hinit() -> void {
+    if (__nl_hsrw == 0) { __nl_hsrw = _w_zalloc(8); }
+}
+
+vein _nl_hlk() -> void {
+    if (__nl_hsrw != 0) { _w_AcquireSRWLockExclusive(__nl_hsrw); }
+}
+
+vein _nl_hul() -> void {
+    if (__nl_hsrw != 0) { _w_ReleaseSRWLockExclusive(__nl_hsrw); }
+}
+
+// bloco ZERADO, como o xen_alloc do Linux (o reservoir conta com isso em ofs_alloc, sem calloc)
+vein xen_alloc(size: stone) -> *stone {
+    if (size <= 0) { size = 1; }
+    return _w_zalloc(size) as *stone;
+}
+
+vein malloc(size: stone) -> *stone {
+    return xen_alloc(size);
+}
+
+vein calloc(num: stone, size: stone) -> *stone {
+    forge total = num * size;
+    if (total <= 0) { total = 1; }
+    return _w_zalloc(total) as *stone;
+}
+
+vein xen_free(ptr: *stone) -> void {
+    if (ptr == null) { return; }
+    _w_HeapFree(_w_heap(), 0, ptr as stone);
+}
+
+vein free(ptr: *stone) -> void {
+    xen_free(ptr);
+}
+
+vein xen_realloc(ptr: *stone, size: stone) -> *stone {
+    if (ptr == null) { return xen_alloc(size); }
+    if (size <= 0) { size = 1; }
+    // HEAP_ZERO_MEMORY: o crescimento zera o resto, como o xen_alloc (o teste xenolith_alloc confere)
+    return _w_HeapReAlloc(_w_heap(), 8, ptr as stone, size) as *stone;
+}
+
+vein realloc(ptr: *stone, size: stone) -> *stone {
+    return xen_realloc(ptr, size);
+}

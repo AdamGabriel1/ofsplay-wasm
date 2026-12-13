@@ -1,0 +1,619 @@
+// OFS Standard Library — gltf: carrega malhas e a textura base de glTF 2.0 (fase G5).
+//
+// Aceita .gltf (JSON, com buffers embutidos em base64 "data:" ou externos) e .glb
+// (container binario: chunk JSON + chunk BIN). Usa json.ofs para o documento,
+// png.ofs para a textura e gpu3d para as malhas e as texturas.
+//
+//   attach {gpu}
+//   attach {gltf}
+//   forge g = gpu.open("modelo", 640, 480);
+//   forge malha = gltf.mesh("modelo.glb");          // id do gpu3d, ou -1
+//   forge tex = gltf.texture(g, "modelo.glb");      // id do gpu3d, 0 = sem textura base
+//   if (malha < 0) { echo(gltf.last_error()); }
+//
+// Suporte:
+//   - primitivas de triangulos (mode 4 ou ausente), de todas as malhas do arquivo,
+//     reunidas numa malha so (os indices de cada primitiva sao deslocados);
+//   - POSITION (VEC3 float), NORMAL (VEC3 float; ausente = (0,0,1)),
+//     TEXCOORD_0 (VEC2 float; ausente = (0,0)); indices u8, u16 ou u32;
+//   - textura base: materials[m].pbrMetallicRoughness.baseColorTexture, PNG
+//     (externo, data: ou bufferView do .glb); sem ela, gltf.texture devolve 0.
+//
+// Fora do escopo (dizem o motivo em last_error ou ignoram): animacao, skins,
+// morph targets, sparse accessors, transformacoes de no (a malha sai nas
+// coordenadas do arquivo), mode diferente de triangulos, texturas que nao sejam PNG,
+// URI com %XX (nao decodificada). Nomes com espaco precisam de caminho sem %20.
+//
+// Malha e textura ficam no gpu3d; os bytes do arquivo sao liberados ao fim de cada
+// chamada. O documento JSON fica no pool do json.ofs (json.reset() libera tudo).
+
+claim rift, abyss
+
+attach {gpu}
+attach {gpu3d}
+attach {json}
+attach {png}
+
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fread(p: *stone, size: stone, n: stone, f: *stone) -> stone
+extern vein fclose(f: *stone) -> i32
+extern vein fseek(f: *stone, offset: stone, whence: i32) -> i32
+extern vein ftell(f: *stone) -> stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at_known(s: obsidian, idx: stone) -> stone
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+extern vein ofs_str_concat(a: obsidian, b: obsidian) -> obsidian
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+
+namespace gltf {
+    forge _erro: obsidian = "";
+    forge _raiz: stone = 0;         // bytes do arquivo aberto (liberados ao fim)
+    forge _lido_n: stone = 0;       // tamanho do ultimo bloco lido
+    forge _doc: stone = -1;         // documento JSON (json.parse)
+    forge _dir: obsidian = "";      // pasta do arquivo, com '/' no fim
+    forge _glb_bin: stone = 0;      // chunk BIN do .glb (endereco)
+    forge _glb_bin_n: stone = 0;
+    forge _bufs: Array<stone> = []; // enderecos dos buffers do documento
+    forge _buf_n: Array<stone> = [];
+    forge _a_addr: stone = 0;       // acessor lido por _acesso
+    forge _a_stride: stone = 0;
+    forge _a_count: stone = 0;
+    forge _a_ctype: stone = 0;
+    forge _a_comps: stone = 0;
+
+    vein last_error() -> obsidian { return _erro; }
+
+    vein _fail(msg: obsidian) -> stone {
+        _erro = msg;
+        return -1;
+    }
+
+    // ------------------------------------------------------------------
+    // Bytes
+    // ------------------------------------------------------------------
+
+    abyss vein _u8(addr: stone, i: stone) -> stone {
+        forge p: *u8 = (addr + i) as *u8;
+        forge v: u8 = *p;
+        return v as stone;
+    }
+
+    // u32 little-endian a partir de bytes (sem depender do alinhamento)
+    vein _u32(addr: stone, i: stone) -> stone {
+        forge v: stone = 0;
+        abyss {
+            v = _u8(addr, i) + _u8(addr, i + 1) * 256 + _u8(addr, i + 2) * 65536 + _u8(addr, i + 3) * 16777216;
+        }
+        return v;
+    }
+
+    vein _u16(addr: stone, i: stone) -> stone {
+        forge v: stone = 0;
+        abyss { v = _u8(addr, i) + _u8(addr, i + 1) * 256; }
+        return v;
+    }
+
+    // Componente inteiro (u8, u16 ou u32) de um elemento de indice
+    vein _ixv(addr: stone, ctype: stone) -> stone {
+        if (ctype == 5121) { return _u8(addr, 0); }
+        if (ctype == 5123) { return _u16(addr, 0); }
+        return _u32(addr, 0);
+    }
+
+    // Componente float (f32, ctype 5126) no endereco
+    abyss vein _f32(addr: stone) -> crystal {
+        forge p: *f32 = addr as *f32;
+        forge v: f32 = *p;
+        return v as crystal;
+    }
+
+    // Le um arquivo inteiro para memoria nova (0 se falhar). Tamanho em _lido_n.
+    vein _ler(path: obsidian) -> stone {
+        forge f: *stone = null;
+        abyss { f = fopen(path, "rb"); }
+        if (f == null) {
+            _lido_n = 0;
+            return 0;
+        }
+        forge n: stone = 0;
+        forge buf: stone = 0;
+        abyss {
+            fseek(f, 0, 2);
+            n = ftell(f);
+            fseek(f, 0, 0);
+            buf = ofs_alloc(n + 8) as stone;
+            fread(buf as *stone, 1, n, f);
+            fclose(f);
+        }
+        _lido_n = n;
+        return buf;
+    }
+
+    // Copia n bytes para uma string OFS (o JSON nao tem NUL, entao a copia e terminada em NUL)
+    vein _texto(addr: stone, n: stone) -> obsidian {
+        forge c: stone = 0;
+        abyss {
+            c = ofs_alloc(n + 2) as stone;
+            memcpy(c as *stone, addr as *stone, n);
+            forge p: *u8 = (c + n) as *u8;
+            *p = 0 as u8;
+        }
+        forge s: obsidian = "";
+        abyss { s = c as obsidian; }
+        return s;
+    }
+
+    // Valor 0..63 de um caractere base64 (-1 se nao for base64)
+    vein _b64v(c: stone) -> stone {
+        if (c >= 65 && c <= 90) { return c - 65; }
+        if (c >= 97 && c <= 122) { return c - 97 + 26; }
+        if (c >= 48 && c <= 57) { return c - 48 + 52; }
+        if (c == 43) { return 62; }
+        if (c == 47) { return 63; }
+        return -1;
+    }
+
+    // Decodifica base64 (ignora espacos e quebras). Tamanho em _lido_n.
+    vein _b64(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        forge out: stone = 0;
+        abyss { out = ofs_alloc(n + 4) as stone; }
+        forge o: stone = 0;
+        forge acc: stone = 0;
+        forge bits: stone = 0;
+        forge i: stone = 0;
+        forge fim = false;
+        while (i < n && !fim) {
+            forge c = ofs_str_char_at_known(s, i);
+            i = i + 1;
+            if (c == 61) {
+                fim = true;
+            } else {
+                forge v = _b64v(c);
+                if (v >= 0) {
+                    acc = ((acc << 6) | v) & 16777215;
+                    bits = bits + 6;
+                    if (bits >= 8) {
+                        bits = bits - 8;
+                        abyss {
+                            forge p: *u8 = (out + o) as *u8;
+                            *p = ((acc >> bits) & 255) as u8;
+                        }
+                        o = o + 1;
+                    }
+                }
+            }
+        }
+        _lido_n = o;
+        return out;
+    }
+
+    // Pasta de um caminho, com '/' no fim ("" se nao houver)
+    vein _pasta(path: obsidian) -> obsidian {
+        forge n = ofs_str_len(path);
+        forge k = n;
+        while (k > 0 && ofs_str_char_at_known(path, k - 1) != 47) { k = k - 1; }
+        if (k == 0) { return ""; }
+        return ofs_str_substr(path, 0, k);
+    }
+
+    // Bytes de uma URI: "data:...;base64,..." ou arquivo relativo a pasta do glTF
+    vein _uri_bytes(uri: obsidian) -> stone {
+        forge n = ofs_str_len(uri);
+        if (n > 5 && ofs_str_eq(ofs_str_substr(uri, 0, 5), "data:")) {
+            forge k = 5;
+            while (k < n && ofs_str_char_at_known(uri, k) != 44) { k = k + 1; }
+            if (k >= n) { _lido_n = 0; return 0; }
+            return _b64(ofs_str_substr(uri, k + 1, n - k - 1));
+        }
+        return _ler(ofs_str_concat(_dir, uri));
+    }
+
+    // ------------------------------------------------------------------
+    // Documento
+    // ------------------------------------------------------------------
+
+    // Enderecos dos buffers do documento (o BIN do .glb ou a URI)
+    vein _carregar_buffers() -> bool {
+        _bufs = [];
+        _buf_n = [];
+        forge lista = json.get(_doc, "buffers");
+        forge nb = 0;
+        if (lista >= 0) { nb = json.len(lista); }
+        forge i = 0;
+        while (i < nb) {
+            forge b = json.at(lista, i);
+            forge uri = json.get(b, "uri");
+            forge addr: stone = 0;
+            forge tam: stone = 0;
+            if (uri < 0) {
+                addr = _glb_bin;
+                tam = _glb_bin_n;
+            } else {
+                addr = _uri_bytes(json.as_str(uri));
+                tam = _lido_n;
+            }
+            if (addr == 0) {
+                _fail("buffer " + json.as_str(uri) + " nao encontrado");
+                return false;
+            }
+            ofs_array_push(_bufs, addr);
+            ofs_array_push(_buf_n, tam);
+            i = i + 1;
+        }
+        return true;
+    }
+
+    // Abre um .gltf ou .glb e prepara _doc e os buffers. false = erro em _erro.
+    vein _abrir(path: obsidian) -> bool {
+        _erro = "";
+        _fechar();
+        forge raiz = _ler(path);
+        if (raiz == 0) {
+            _fail("arquivo nao encontrado: " + path);
+            return false;
+        }
+        _raiz = raiz;
+        forge tam = _lido_n;
+        _dir = _pasta(path);
+        forge json_addr: stone = raiz;
+        forge json_n: stone = tam;
+        if (tam >= 12 && _u32(raiz, 0) == 1179937895) {
+            // "glTF" em little-endian: container .glb (cabecalho de 12 bytes, depois chunks)
+            forge total = _u32(raiz, 8);
+            if (total > tam) { total = tam; }
+            forge off: stone = 12;
+            forge achou = false;
+            while (off + 8 <= total) {
+                forge clen = _u32(raiz, off);
+                forge ctype = _u32(raiz, off + 4);
+                if (ctype == 1313821514) {
+                    // "JSON"
+                    json_addr = raiz + off + 8;
+                    json_n = clen;
+                    achou = true;
+                }
+                if (ctype == 5130562) {
+                    // "BIN\0"
+                    _glb_bin = raiz + off + 8;
+                    _glb_bin_n = clen;
+                }
+                off = off + 8 + clen;
+            }
+            if (!achou) {
+                _fail("glb sem chunk JSON");
+                return false;
+            }
+        } else {
+            _glb_bin = 0;
+            _glb_bin_n = 0;
+        }
+        forge texto = _texto(json_addr, json_n);
+        _doc = json.parse(texto);
+        if (_doc < 0) {
+            _fail("JSON invalido: " + json.last_error());
+            return false;
+        }
+        return _carregar_buffers();
+    }
+
+    // Libera os bytes do arquivo (o documento JSON fica no pool do json.ofs)
+    vein _fechar() -> void {
+        if (_raiz != 0) {
+            abyss { ofs_free(_raiz as *stone); }
+            _raiz = 0;
+        }
+        _lido_n = 0;
+    }
+
+    // Acessor `ai`: endereco do primeiro elemento, passo (stride), contagem e tipo
+    vein _acesso(ai: stone) -> bool {
+        forge accs = json.get(_doc, "accessors");
+        if (accs < 0 || ai < 0 || ai >= json.len(accs)) {
+            _fail("acessor invalido");
+            return false;
+        }
+        forge a = json.at(accs, ai);
+        forge bvn = json.get(a, "bufferView");
+        if (bvn < 0) {
+            _fail("acessor sem bufferView (sparse ou zerado: nao suportado)");
+            return false;
+        }
+        forge bvi = json.as_int(bvn);
+        forge aoff = 0;
+        if (json.get(a, "byteOffset") >= 0) { aoff = json.as_int(json.get(a, "byteOffset")); }
+        forge ctype = json.as_int(json.get(a, "componentType"));
+        forge count = json.as_int(json.get(a, "count"));
+        forge tipo = json.as_str(json.get(a, "type"));
+        forge comps: stone = 1;
+        if (ofs_str_eq(tipo, "VEC2")) { comps = 2; }
+        if (ofs_str_eq(tipo, "VEC3")) { comps = 3; }
+        if (ofs_str_eq(tipo, "VEC4")) { comps = 4; }
+        forge csz: stone = 4;
+        if (ctype == 5121 || ctype == 5120) { csz = 1; }
+        if (ctype == 5122 || ctype == 5123) { csz = 2; }
+        forge views = json.get(_doc, "bufferViews");
+        if (views < 0 || bvi >= json.len(views)) {
+            _fail("bufferView invalido");
+            return false;
+        }
+        forge bv = json.at(views, bvi);
+        forge buf = json.as_int(json.get(bv, "buffer"));
+        forge boff: stone = 0;
+        if (json.get(bv, "byteOffset") >= 0) { boff = json.as_int(json.get(bv, "byteOffset")); }
+        forge passo = comps * csz;
+        if (json.get(bv, "byteStride") >= 0) { passo = json.as_int(json.get(bv, "byteStride")); }
+        if (buf < 0 || buf >= ofs_array_len(_bufs)) {
+            _fail("buffer invalido");
+            return false;
+        }
+        _a_addr = ofs_array_get(_bufs, buf) + boff + aoff;
+        _a_stride = passo;
+        _a_count = count;
+        _a_ctype = ctype;
+        _a_comps = comps;
+        return true;
+    }
+
+    // Componente float k do elemento i do acessor atual (ja lido por _acesso)
+    vein _valor(i: stone, k: stone) -> crystal {
+        if (_a_ctype != 5126) { return 0.0; }
+        forge addr = _a_addr + i * _a_stride + k * 4;
+        forge v: crystal = 0.0;
+        abyss { v = _f32(addr); }
+        return v;
+    }
+
+    // Indice i do acessor atual (u8, u16 ou u32)
+    vein _indice(i: stone) -> stone {
+        forge csz: stone = 4;
+        if (_a_ctype == 5121) { csz = 1; }
+        if (_a_ctype == 5123) { csz = 2; }
+        return _ixv(_a_addr + i * csz, _a_ctype);
+    }
+
+    // ------------------------------------------------------------------
+    // Malha
+    // ------------------------------------------------------------------
+
+    // Carrega a malha do arquivo no gpu3d. Devolve o id, ou -1 (motivo em last_error).
+    vein mesh(path: obsidian) -> stone {
+        if (!_abrir(path)) {
+            _fechar();
+            return -1;
+        }
+        forge r = _malha();
+        _fechar();
+        return r;
+    }
+
+    vein _malha() -> stone {
+        forge meshes = json.get(_doc, "meshes");
+        if (meshes < 0) { return _fail("sem malhas (meshes)"); }
+        forge nm = json.len(meshes);
+        // primeira passada: contagem de vertices e de indices
+        forge nv: stone = 0;
+        forge ni: stone = 0;
+        forge m: stone = 0;
+        while (m < nm) {
+            forge prims = json.get(json.at(meshes, m), "primitives");
+            forge np = 0;
+            if (prims >= 0) { np = json.len(prims); }
+            forge p: stone = 0;
+            while (p < np) {
+                forge prim = json.at(prims, p);
+                forge modo = 4;
+                if (json.get(prim, "mode") >= 0) { modo = json.as_int(json.get(prim, "mode")); }
+                if (modo == 4) {
+                    forge atr = json.get(prim, "attributes");
+                    forge pos = json.get(atr, "POSITION");
+                    if (pos < 0) { return _fail("primitiva sem POSITION"); }
+                    if (!_acesso(json.as_int(pos))) { return -1; }
+                    nv = nv + _a_count;
+                    forge idx = json.get(prim, "indices");
+                    if (idx >= 0) {
+                        if (!_acesso(json.as_int(idx))) { return -1; }
+                        ni = ni + _a_count;
+                    } else {
+                        ni = ni + _a_count;
+                    }
+                }
+                p = p + 1;
+            }
+            m = m + 1;
+        }
+        if (nv <= 0 || ni <= 0) { return _fail("nenhuma primitiva de triangulos"); }
+        forge id = gpu3d.mesh_new(nv, ni);
+        if (id < 0) { return _fail("gpu3d: malha nova falhou"); }
+        // segunda passada: preenche
+        forge vo: stone = 0;
+        forge io: stone = 0;
+        m = 0;
+        while (m < nm) {
+            forge prims = json.get(json.at(meshes, m), "primitives");
+            forge np = 0;
+            if (prims >= 0) { np = json.len(prims); }
+            forge p: stone = 0;
+            while (p < np) {
+                forge prim = json.at(prims, p);
+                forge modo = 4;
+                if (json.get(prim, "mode") >= 0) { modo = json.as_int(json.get(prim, "mode")); }
+                if (modo == 4) {
+                    forge atr = json.get(prim, "attributes");
+                    forge pos = json.get(atr, "POSITION");
+                    forge nrm = json.get(atr, "NORMAL");
+                    forge uv = json.get(atr, "TEXCOORD_0");
+                    forge pa = json.as_int(pos);
+                    if (!_acesso(pa)) { return -1; }
+                    forge nvp = _a_count;
+                    forge pa_addr = _a_addr;
+                    forge pa_stride = _a_stride;
+                    forge pa_ctype = _a_ctype;
+                    forge na_addr: stone = 0;
+                    forge na_stride: stone = 0;
+                    forge na_ctype: stone = 0;
+                    forge ua_addr: stone = 0;
+                    forge ua_stride: stone = 0;
+                    forge ua_ctype: stone = 0;
+                    if (nrm >= 0) {
+                        if (!_acesso(json.as_int(nrm))) { return -1; }
+                        na_addr = _a_addr;
+                        na_stride = _a_stride;
+                        na_ctype = _a_ctype;
+                    }
+                    if (uv >= 0) {
+                        if (!_acesso(json.as_int(uv))) { return -1; }
+                        ua_addr = _a_addr;
+                        ua_stride = _a_stride;
+                        ua_ctype = _a_ctype;
+                    }
+                    forge k: stone = 0;
+                    while (k < nvp) {
+                        forge px: crystal = 0.0;
+                        forge py: crystal = 0.0;
+                        forge pz: crystal = 0.0;
+                        abyss {
+                            px = _f32(pa_addr + k * pa_stride);
+                            py = _f32(pa_addr + k * pa_stride + 4);
+                            pz = _f32(pa_addr + k * pa_stride + 8);
+                        }
+                        forge nx: crystal = 0.0;
+                        forge ny: crystal = 0.0;
+                        forge nz: crystal = 1.0;
+                        if (na_addr != 0 && na_ctype == 5126) {
+                            abyss {
+                                nx = _f32(na_addr + k * na_stride);
+                                ny = _f32(na_addr + k * na_stride + 4);
+                                nz = _f32(na_addr + k * na_stride + 8);
+                            }
+                        }
+                        forge u: crystal = 0.0;
+                        forge v: crystal = 0.0;
+                        if (ua_addr != 0 && ua_ctype == 5126) {
+                            abyss {
+                                u = _f32(ua_addr + k * ua_stride);
+                                v = _f32(ua_addr + k * ua_stride + 4);
+                            }
+                        }
+                        gpu3d.mesh_put_vertex(id, vo + k, px, py, pz, nx, ny, nz, u, v);
+                        k = k + 1;
+                    }
+                    forge idx = json.get(prim, "indices");
+                    if (idx >= 0) {
+                        if (!_acesso(json.as_int(idx))) { return -1; }
+                        forge ni_p = _a_count;
+                        forge j: stone = 0;
+                        while (j < ni_p) {
+                            gpu3d.mesh_put_index(id, io + j, vo + _indice(j));
+                            j = j + 1;
+                        }
+                        io = io + ni_p;
+                    } else {
+                        forge j: stone = 0;
+                        while (j < nvp) {
+                            gpu3d.mesh_put_index(id, io + j, vo + j);
+                            j = j + 1;
+                        }
+                        io = io + nvp;
+                    }
+                    vo = vo + nvp;
+                }
+                p = p + 1;
+            }
+            m = m + 1;
+        }
+        return id;
+    }
+
+    // ------------------------------------------------------------------
+    // Textura base
+    // ------------------------------------------------------------------
+
+    // Textura base da primeira primitiva da primeira malha, no gpu3d.
+    // Devolve o id (>= 1), ou 0 se o modelo nao tem textura base PNG (motivo em last_error).
+    vein texture(g: Gpu, path: obsidian) -> stone {
+        if (!_abrir(path)) {
+            _fechar();
+            return 0;
+        }
+        forge r = _textura(g);
+        _fechar();
+        return r;
+    }
+
+    vein _textura(g: Gpu) -> stone {
+        forge meshes = json.get(_doc, "meshes");
+        if (meshes < 0 || json.len(meshes) == 0) { return 0; }
+        forge prims = json.get(json.at(meshes, 0), "primitives");
+        if (prims < 0 || json.len(prims) == 0) { return 0; }
+        forge prim = json.at(prims, 0);
+        if (json.get(prim, "material") < 0) { return 0; }
+        forge mats = json.get(_doc, "materials");
+        if (mats < 0) { return 0; }
+        forge mat = json.at(mats, json.as_int(json.get(prim, "material")));
+        forge pbr = json.get(mat, "pbrMetallicRoughness");
+        if (pbr < 0) { return 0; }
+        forge bct = json.get(pbr, "baseColorTexture");
+        if (bct < 0) { return 0; }
+        forge texs = json.get(_doc, "textures");
+        if (texs < 0) { return 0; }
+        forge tex = json.at(texs, json.as_int(json.get(bct, "index")));
+        if (json.get(tex, "source") < 0) { return 0; }
+        forge imgs = json.get(_doc, "images");
+        if (imgs < 0) { return 0; }
+        forge img = json.at(imgs, json.as_int(json.get(tex, "source")));
+        forge addr: stone = 0;
+        forge tam: stone = 0;
+        if (json.get(img, "uri") >= 0) {
+            addr = _uri_bytes(json.as_str(json.get(img, "uri")));
+            tam = _lido_n;
+        } else if (json.get(img, "bufferView") >= 0) {
+            forge views = json.get(_doc, "bufferViews");
+            forge bv = json.at(views, json.as_int(json.get(img, "bufferView")));
+            forge buf = json.as_int(json.get(bv, "buffer"));
+            forge boff: stone = 0;
+            if (json.get(bv, "byteOffset") >= 0) { boff = json.as_int(json.get(bv, "byteOffset")); }
+            tam = json.as_int(json.get(bv, "byteLength"));
+            addr = ofs_array_get(_bufs, buf) + boff;
+        }
+        if (addr == 0) {
+            _fail("textura base sem imagem");
+            return 0;
+        }
+        forge png_id = png.decode(addr, tam);
+        if (png_id < 0) {
+            _fail("textura base: " + png.last_error());
+            return 0;
+        }
+        forge w = png.width(png_id);
+        forge h = png.height(png_id);
+        forge px = png.pixels(png_id);
+        forge rgba: stone = 0;
+        abyss { rgba = ofs_alloc(w * h * 4 + 4) as stone; }
+        forge i: stone = 0;
+        forge n = w * h;
+        while (i < n) {
+            forge c = _u32(px, i * 4);
+            abyss {
+                forge p: *u8 = (rgba + i * 4) as *u8;
+                *p = ((c >> 16) & 255) as u8;
+                forge q: *u8 = (rgba + i * 4 + 1) as *u8;
+                *q = ((c >> 8) & 255) as u8;
+                forge r: *u8 = (rgba + i * 4 + 2) as *u8;
+                *r = (c & 255) as u8;
+                forge s: *u8 = (rgba + i * 4 + 3) as *u8;
+                *s = ((c >> 24) & 255) as u8;
+            }
+            i = i + 1;
+        }
+        forge tid = gpu3d.texture_rgba(g, w, h, rgba);
+        abyss { ofs_free(rgba as *stone); }
+        return tid;
+    }
+}

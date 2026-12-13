@@ -1,0 +1,39 @@
+claim rift
+
+attach {F:reservoir.ofs}
+
+// getchar: core.ofs (nolibc, stdin com buffer)
+
+// 1 quando a ultima ofs_read_line nao leu nenhum caractere porque a entrada
+// acabou (EOF). Uma linha vazia (so Enter) deixa 0: ofs_input_eof() separa os
+// dois casos, que ofs_read_line() devolve do mesmo jeito (texto vazio).
+forge __ofs_input_eof: stone = 0;
+
+vein ofs_input_eof() -> stone {
+    return __ofs_input_eof;
+}
+
+vein ofs_read_line() -> obsidian {
+    fracture {
+        forge buffer: obsidian = ofs_alloc(4096) as obsidian;
+        forge length = 0;
+        __ofs_input_eof = 0;
+        while (length < 4095) {
+            forge ch = getchar();
+            // getchar() devolve int: EOF e -1, que chega como 0xFFFFFFFF no stone
+            if (ch < 0 || ch > 255) {
+                if (length == 0) { __ofs_input_eof = 1; }
+                break;
+            }
+            if (ch == 10) { break; }
+            forge dst: *u8 = (buffer as stone + length) as *u8;
+            forge byte = ch as u8;
+            fracture { *dst = byte; }
+            length++;
+        }
+        forge terminator: *u8 = (buffer as stone + length) as *u8;
+        forge zero: u8 = 0 as u8;
+        fracture { *terminator = zero; }
+        return buffer;
+    }
+}

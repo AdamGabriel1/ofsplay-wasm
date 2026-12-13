@@ -1,0 +1,429 @@
+claim rift
+
+// Variante nolibc (roadmap secao 6, L2e): o facet.ofs sem snprintf/strtod/strtoll da libc.
+// Float: _ofs_nl_g15 (fmt.ofs) e o mesmo "%.15g"; texto -> numero: _ofs_nl_strtod/_ofs_nl_strtoll.
+// strlen e strcmp vem de core.ofs (nolibc).
+attach {F:reservoir.ofs}
+attach {F:fmt.ofs}
+
+// strstr: primeira ocorrencia de needle em haystack (ou null); sem libc
+vein strstr(haystack: obsidian, needle: obsidian) -> obsidian {
+    if (haystack == null || needle == null) { return null; }
+    forge hn: stone = strlen(haystack);
+    forge nn: stone = strlen(needle);
+    forge i: stone = 0;
+    while (i + nn <= hn) {
+        if (memcmp((haystack as stone + i) as *stone, needle as *stone, nn) == 0) {
+            return (haystack as stone + i) as obsidian;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+// Cache de 2 slots (ponteiro, comprimento) em reservoir.ofs (sem mudar a ABI
+// de obsidian): laços sobre strings grandes (>= 32 bytes) deixam de chamar
+// strlen a cada passo (O(n^2)). Strings curtas nao expulsam as grandes do cache.
+vein __ofs_str_cache_put(s: obsidian, n: stone) -> void {
+    fracture {
+        if (s == null || n < 32) { return; }
+        forge sp: stone = s as stone;
+        forge g: stone = __ofs_gen_now();
+        if (sp == (__ofs_charat_s as stone)) {
+            __ofs_charat_n = n;
+            __ofs_charat_g = g;
+            return;
+        }
+        if (sp == (__ofs_len2_s as stone)) {
+            __ofs_len2_n = n;
+            __ofs_len2_g = g;
+            return;
+        }
+        __ofs_len2_s = __ofs_charat_s;
+        __ofs_len2_n = __ofs_charat_n;
+        __ofs_len2_g = __ofs_charat_g;
+        __ofs_charat_s = s;
+        __ofs_charat_n = n;
+        __ofs_charat_g = g;
+    }
+}
+
+vein __ofs_str_cache_get(s: obsidian) -> stone {
+    fracture {
+        if (s == null) { return 0; }
+        forge sp: stone = s as stone;
+        forge g: stone = __ofs_gen_now();
+        if (sp == (__ofs_charat_s as stone) && __ofs_charat_n > 0 && __ofs_charat_g == g) {
+            forge p0: *u8 = (sp + __ofs_charat_n) as *u8;
+            forge p1: *u8 = (sp + __ofs_charat_n - 1) as *u8;
+            forge b0: u8 = 1 as u8;
+            forge b1: u8 = 0 as u8;
+            fracture { b0 = *p0; b1 = *p1; }
+            if ((b0 as stone) == 0 && (b1 as stone) != 0) { return __ofs_charat_n; }
+        }
+        if (sp == (__ofs_len2_s as stone) && __ofs_len2_n > 0 && __ofs_len2_g == g) {
+            forge q0: *u8 = (sp + __ofs_len2_n) as *u8;
+            forge q1: *u8 = (sp + __ofs_len2_n - 1) as *u8;
+            forge c0: u8 = 1 as u8;
+            forge c1: u8 = 0 as u8;
+            fracture { c0 = *q0; c1 = *q1; }
+            if ((c0 as stone) == 0 && (c1 as stone) != 0) { return __ofs_len2_n; }
+        }
+        return -1;
+    }
+}
+
+vein ofs_str_len(s: obsidian) -> stone {
+    // Sempre strlen: um buffer reaproveitado pela FFI (strcpy/recv no mesmo
+    // endereco) pode encolher sem passar pelo runtime, e o cache devolveria o
+    // comprimento antigo. O cache de 2 slots fica so no ofs_str_char_at.
+    if (s == null) { return 0; }
+    return strlen(s);
+}
+
+// O indice e de BYTE (nao de caractere UTF-8): O(1) amortizado para varrer a
+// mesma string (cache de 2 slots de __ofs_str_cache_get/put). O cache confere
+// s[n]==0 e s[n-1]!=0; um buffer encolhido no lugar pela FFI ainda engana o
+// char_at (limite antigo, anotado nas pendencias).
+vein ofs_str_char_at(s: obsidian, idx: stone) -> stone {
+    fracture {
+        if (s == null || idx < 0) { return -1; }
+        forge slen = __ofs_str_cache_get(s);
+        if (slen < 0) {
+            slen = strlen(s);
+            __ofs_str_cache_put(s, slen);
+        }
+        if (idx >= slen) { return -1; }
+        forge p: *u8 = (s as stone + idx) as *u8;
+        forge b: u8 = 0 as u8;
+        fracture {
+            b = *p;
+        }
+        return b as stone;
+    }
+}
+
+vein ofs_str_char_at_known(s: obsidian, idx: stone) -> stone {
+    fracture {
+        forge p: *u8 = (s as stone + idx) as *u8;
+        forge b: u8 = 0 as u8;
+        fracture { b = *p; }
+        return b as stone;
+    }
+}
+
+vein ofs_str_eq(a: obsidian, b: obsidian) -> bool {
+    if (a == null && b == null) { return true; }
+    if (a == null || b == null) { return false; }
+    if (strcmp(a, b) == 0) { return true; }
+    return false;
+}
+
+vein ofs_str_concat(a: obsidian, b: obsidian) -> obsidian {
+    fracture {
+        forge la = ofs_str_len(a);
+        forge lb = ofs_str_len(b);
+        forge total = la + lb;
+        forge res: obsidian = ofs_alloc(total + 1) as obsidian;
+        if (la > 0) {
+            memcpy(res as *stone, a as *stone, la);
+        }
+        if (lb > 0) {
+            forge resp = res as stone + la;
+            memcpy(resp as *stone, b as *stone, lb);
+        }
+        __ofs_str_cache_put(res, total);
+        return res;
+    }
+}
+
+// ── Concatenacao sem lixo (A6) ──────────────────────────────────────────
+// Strings nao tem GC nem contagem de referencia: `t = s` faz t e s
+// apontarem para o mesmo buffer. Por isso o runtime NUNCA decide sozinho
+// crescer ou liberar um buffer; quem decide e o compilador (llvmgen), que so
+// passa as flags abaixo quando provou que o buffer e exclusivo:
+//   1 = `a` e exclusivo (temporario de uma concatenacao anterior da mesma
+//       expressao, ou o valor proprio de uma variavel local que nunca foi
+//       copiada para outro lugar): pode crescer no lugar com realloc.
+//   2 = `b` e um temporario exclusivo: e liberado depois da copia.
+// Sem flags, igual a ofs_str_concat (sempre copia).
+
+// O cache de ofs_str_len/char_at guarda (ponteiro, comprimento): um buffer
+// liberado ou realocado pode voltar no mesmo endereco com outro texto.
+vein __ofs_str_forget(p: obsidian) -> void {
+    __ofs_gen_bump();
+    fracture {
+        if ((p as stone) == (__ofs_charat_s as stone)) {
+            __ofs_charat_s = null;
+            __ofs_charat_n = 0;
+        }
+        if ((p as stone) == (__ofs_len2_s as stone)) {
+            __ofs_len2_s = null;
+            __ofs_len2_n = 0;
+        }
+    }
+}
+
+vein ofs_str_concat_ex(a: obsidian, b: obsidian, flags: stone) -> obsidian {
+    fracture {
+        forge la = ofs_str_len(a);
+        forge lb = ofs_str_len(b);
+        forge total = la + lb;
+        forge res: obsidian = null;
+        forge src: stone = b as stone;
+        if ((flags & 1) != 0 && a != null) {
+            forge ab: stone = a as stone;
+            // `s = s + s`: b aponta para dentro do proprio buffer de a
+            forge inside = false;
+            if (src >= ab && src <= ab + la) { inside = true; }
+            __ofs_str_forget(a);
+            res = ofs_realloc(a as *stone, total + 1) as obsidian;
+            if (inside) { src = res as stone + (src - ab); }
+            if (lb > 0) {
+                forge rp = res as stone + la;
+                memmove(rp as *stone, src as *stone, lb);
+            }
+        } else {
+            res = ofs_alloc(total + 1) as obsidian;
+            if (la > 0) {
+                memcpy(res as *stone, a as *stone, la);
+            }
+            if (lb > 0) {
+                forge rp2 = res as stone + la;
+                memcpy(rp2 as *stone, src as *stone, lb);
+            }
+        }
+        forge term: *u8 = (res as stone + total) as *u8;
+        fracture { *term = 0 as u8; }
+        __ofs_str_cache_put(res, total);
+        if ((flags & 2) != 0 && b != null) {
+            __ofs_str_forget(b);
+            ofs_free(b as *stone);
+        }
+        return res;
+    }
+}
+
+// Libera `s` se `own` != 0 (o compilador provou que s e exclusivo).
+vein ofs_str_release(s: obsidian, own: stone) -> void {
+    fracture {
+        if (own != 0 && s != null) {
+            __ofs_str_forget(s);
+            ofs_free(s as *stone);
+        }
+    }
+}
+
+vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian {
+    fracture {
+        if (s == null) { return ""; }
+        if (start < 0) { start = 0; }
+        if (len == 0) { return ""; }
+        // comprimento so ate onde precisa (start+len <= 256: varre no maximo
+        // isso); sem cache, pelo mesmo motivo do ofs_str_len
+        forge slen = 0;
+        if (len > 0 && start + len <= 256) {
+            forge lim = start + len;
+            forge sb: stone = s as stone;
+            while (slen < lim) {
+                forge sp0: *u8 = (sb + slen) as *u8;
+                forge ch0: u8 = 0 as u8;
+                fracture { ch0 = *sp0; }
+                if ((ch0 as stone) == 0) { break; }
+                slen++;
+            }
+        } else {
+            slen = ofs_str_len(s);
+        }
+        if (start >= slen) { return ""; }
+        if (len < 0 || start + len > slen) { len = slen - start; }
+        forge res: obsidian = ofs_alloc(len + 1) as obsidian;
+        if (len > 0) {
+            forge sp = s as stone + start;
+            memcpy(res as *stone, sp as *stone, len);
+        }
+        // ofs_alloc does NOT zero memory; ensure NUL terminator otherwise
+        // strlen/ofs_str_len see trailing garbage (caused attach-boundary bytes).
+        forge term: *u8 = (res as stone + len) as *u8;
+        fracture { *term = 0 as u8; }
+        __ofs_str_cache_put(res, len);
+        return res;
+    }
+}
+
+vein ofs_str_contains(haystack: obsidian, needle: obsidian) -> bool {
+    if (haystack == null || needle == null) { return false; }
+    forge p = strstr(haystack, needle);
+    if (p != null) { return true; }
+    return false;
+}
+
+vein ofs_str_upper(s: obsidian) -> obsidian {
+    fracture {
+        if (s == null) { return ""; }
+        forge slen = ofs_str_len(s);
+        forge res: obsidian = ofs_alloc(slen + 1) as obsidian;
+        forge i = 0;
+        while (i < slen) {
+            forge c = ofs_str_char_at(s, i);
+            if (c >= 97 && c <= 122) { c = c - 32; }
+            forge p: *u8 = (res as stone + i) as *u8;
+            fracture {
+                *p = c as u8;
+            }
+            i++;
+        }
+        return res;
+    }
+}
+
+vein ofs_str_lower(s: obsidian) -> obsidian {
+    fracture {
+        if (s == null) { return ""; }
+        forge slen = ofs_str_len(s);
+        forge res: obsidian = ofs_alloc(slen + 1) as obsidian;
+        forge i = 0;
+        while (i < slen) {
+            forge c = ofs_str_char_at(s, i);
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            forge p: *u8 = (res as stone + i) as *u8;
+            fracture {
+                *p = c as u8;
+            }
+            i++;
+        }
+        return res;
+    }
+}
+
+// Implementação portátil (sem sprintf — ausente no MSVC puro):
+// escreve os dígitos em ordem reversa no fim do buffer e devolve
+// um ponteiro para o primeiro dígito. Suficiente para i64.
+vein ofs_stone_to_obsidian(v: stone) -> obsidian {
+    fracture {
+        forge buf: obsidian = ofs_alloc(32) as obsidian;
+        forge base: stone = buf as stone;
+        forge pos: stone = base + 31;
+        forge pz: *u8 = pos as *u8;
+        fracture { *pz = 0 as u8; }
+        forge n = v;
+        forge neg = false;
+        // n fica com o sinal original e cada digito sai com `% 10` em modulo:
+        // negar MIN_I64 estoura (antes `echo` de MIN_I64 imprimia so "-").
+        if (n < 0) { neg = true; }
+        if (n == 0) {
+            pos = pos - 1;
+            forge p0: *u8 = pos as *u8;
+            fracture { *p0 = 48 as u8; }
+        } else {
+            while (n != 0) {
+                forge d = n % 10;
+                if (d < 0) { d = 0 - d; }
+                pos = pos - 1;
+                forge pd: *u8 = pos as *u8;
+                fracture { *pd = (48 + d) as u8; }
+                n = n / 10;
+            }
+        }
+        if (neg) {
+            pos = pos - 1;
+            forge pm: *u8 = pos as *u8;
+            fracture { *pm = 45 as u8; }
+        }
+        return pos as obsidian;
+    }
+}
+
+vein ofs_crystal_to_obsidian(v: crystal) -> obsidian {
+    if (v != v) { return "nan"; }
+    fracture {
+        forge buf: obsidian = ofs_alloc(64) as obsidian;
+        // snprintf existe em POSIX e em MSVC a partir do VS2015 (via UCRT).
+        _ofs_nl_g15(buf, v);
+        // Paridade intérprete × nativo: inteiro precisa mostrar ".0".
+        // Só anexa se não houver '.', 'e'/'E' (expoente), nem 'n'/'N' (nan/inf).
+        forge slen: stone = ofs_str_len(buf);
+        if (slen < 61) {
+            forge has_special = false;
+            forge i: stone = 0;
+            while (i < slen) {
+                forge c: stone = ofs_str_char_at_known(buf, i);
+                if (c == 46) { has_special = true; }
+                if (c == 101) { has_special = true; }
+                if (c == 69) { has_special = true; }
+                if (c == 110) { has_special = true; }
+                if (c == 78) { has_special = true; }
+                i++;
+            }
+            if (!has_special) {
+                forge pd: *u8 = (buf as stone + slen) as *u8;
+                fracture { *pd = 46 as u8; }
+                forge pz: *u8 = (buf as stone + slen + 1) as *u8;
+                fracture { *pz = 48 as u8; }
+                forge pn: *u8 = (buf as stone + slen + 2) as *u8;
+                fracture { *pn = 0 as u8; }
+            }
+        }
+        return buf;
+    }
+}
+
+vein ofs_obsidian_to_stone(s: obsidian) -> stone {
+    if (s == null) { return 0; }
+    return _ofs_nl_strtoll(s, null, 10);
+}
+
+vein ofs_obsidian_to_crystal(s: obsidian) -> crystal {
+    if (s == null) { return 0.0; }
+    return _ofs_nl_strtod(s, null);
+}
+
+namespace facet {
+    vein len(s: obsidian) -> stone {
+        return ofs_str_len(s);
+    }
+
+    vein char_at(s: obsidian, idx: stone) -> stone {
+        return ofs_str_char_at(s, idx);
+    }
+
+    vein eq(a: obsidian, b: obsidian) -> bool {
+        return ofs_str_eq(a, b);
+    }
+
+    vein concat(a: obsidian, b: obsidian) -> obsidian {
+        return ofs_str_concat(a, b);
+    }
+
+    vein substr(s: obsidian, start: stone, count: stone) -> obsidian {
+        return ofs_str_substr(s, start, count);
+    }
+
+    vein contains(haystack: obsidian, needle: obsidian) -> bool {
+        return ofs_str_contains(haystack, needle);
+    }
+
+    vein to_upper(s: obsidian) -> obsidian {
+        return ofs_str_upper(s);
+    }
+
+    vein to_lower(s: obsidian) -> obsidian {
+        return ofs_str_lower(s);
+    }
+
+    vein from_stone(v: stone) -> obsidian {
+        return ofs_stone_to_obsidian(v);
+    }
+
+    vein to_stone(s: obsidian) -> stone {
+        return ofs_obsidian_to_stone(s);
+    }
+
+    vein from_crystal(v: crystal) -> obsidian {
+        return ofs_crystal_to_obsidian(v);
+    }
+
+    vein to_crystal(s: obsidian) -> crystal {
+        return ofs_obsidian_to_crystal(s);
+    }
+}

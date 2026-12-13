@@ -1,0 +1,122 @@
+// xen_sys_direta_wrap: uma funcao por syscall da via direta (Linux, L1). Cada uma e
+// _sd_sc6 (quartz, na variante da arquitetura) com o numero SYS_* da reserva
+// (ofs/stdlib/xenolith_reserva). Devolve o valor do kernel: -errno em erro.
+// clone nao tem funcao aqui (so o SYS_clone: a criacao de threads e o L3).
+// Incluido pelas variantes xen_sys_direta_linux_<arq>.ofs, depois da reserva.
+claim rift
+
+vein _sd_read(fd: stone, buf: stone, n: stone) -> stone {
+    return _sd_sc6(SYS_read, fd, buf, n, 0, 0, 0);
+}
+
+vein _sd_write(fd: stone, buf: stone, n: stone) -> stone {
+    return _sd_sc6(SYS_write, fd, buf, n, 0, 0, 0);
+}
+
+vein _sd_openat(dirfd: stone, path: stone, flags: stone, mode: stone) -> stone {
+    return _sd_sc6(SYS_openat, dirfd, path, flags, mode, 0, 0);
+}
+
+vein _sd_close(fd: stone) -> stone {
+    return _sd_sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
+vein _sd_lseek(fd: stone, off: stone, whence: stone) -> stone {
+    return _sd_sc6(SYS_lseek, fd, off, whence, 0, 0, 0);
+}
+
+vein _sd_mmap(addr: stone, len: stone, prot: stone, flags: stone, fd: stone, off: stone) -> stone {
+    return _sd_sc6(SYS_mmap, addr, len, prot, flags, fd, off);
+}
+
+vein _sd_munmap(addr: stone, len: stone) -> stone {
+    return _sd_sc6(SYS_munmap, addr, len, 0, 0, 0, 0);
+}
+
+// Relogio: o clock_gettime do vDSO (xen_vdso.ofs) quando existe, que e o que a libc
+// usa (sem a troca de contexto da syscall); sem vDSO, a syscall pelo quartz.
+vein _sd_clock_gettime(clk: stone, ts: stone) -> stone {
+    forge f = xen_vdso_clock();
+    if (f != 0) { return xen_vdso_chama(f, clk, ts); }
+    return _sd_sc6(SYS_clock_gettime, clk, ts, 0, 0, 0, 0);
+}
+
+vein _sd_nanosleep(req: stone, rem: stone) -> stone {
+    return _sd_sc6(SYS_nanosleep, req, rem, 0, 0, 0, 0);
+}
+
+vein _sd_exit_group(code: stone) -> stone {
+    return _sd_sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+}
+
+vein _sd_getrandom(buf: stone, n: stone, flags: stone) -> stone {
+    return _sd_sc6(SYS_getrandom, buf, n, flags, 0, 0, 0);
+}
+
+vein _sd_socket(domain: stone, type: stone, proto: stone) -> stone {
+    return _sd_sc6(SYS_socket, domain, type, proto, 0, 0, 0);
+}
+
+vein _sd_connect(fd: stone, addr: stone, len: stone) -> stone {
+    return _sd_sc6(SYS_connect, fd, addr, len, 0, 0, 0);
+}
+
+vein _sd_bind(fd: stone, addr: stone, len: stone) -> stone {
+    return _sd_sc6(SYS_bind, fd, addr, len, 0, 0, 0);
+}
+
+vein _sd_listen(fd: stone, backlog: stone) -> stone {
+    return _sd_sc6(SYS_listen, fd, backlog, 0, 0, 0, 0);
+}
+
+vein _sd_accept4(fd: stone, addr: stone, len: stone, flags: stone) -> stone {
+    return _sd_sc6(SYS_accept4, fd, addr, len, flags, 0, 0);
+}
+
+vein _sd_sendto(fd: stone, buf: stone, n: stone, flags: stone, addr: stone, alen: stone) -> stone {
+    return _sd_sc6(SYS_sendto, fd, buf, n, flags, addr, alen);
+}
+
+vein _sd_recvfrom(fd: stone, buf: stone, n: stone, flags: stone, addr: stone, alen: stone) -> stone {
+    return _sd_sc6(SYS_recvfrom, fd, buf, n, flags, addr, alen);
+}
+
+vein _sd_setsockopt(fd: stone, level: stone, name: stone, val: stone, len: stone) -> stone {
+    return _sd_sc6(SYS_setsockopt, fd, level, name, val, len, 0);
+}
+
+vein _sd_getsockname(fd: stone, addr: stone, len: stone) -> stone {
+    return _sd_sc6(SYS_getsockname, fd, addr, len, 0, 0, 0);
+}
+
+vein _sd_futex(uaddr: stone, op: stone, val: stone, timeout: stone, uaddr2: stone, val3: stone) -> stone {
+    return _sd_sc6(SYS_futex, uaddr, op, val, timeout, uaddr2, val3);
+}
+
+vein _sd_wait4(pid: stone, status: stone, opts: stone, rusage: stone) -> stone {
+    return _sd_sc6(SYS_wait4, pid, status, opts, rusage, 0, 0);
+}
+
+vein _sd_execve(path: stone, argv: stone, envp: stone) -> stone {
+    return _sd_sc6(SYS_execve, path, argv, envp, 0, 0, 0);
+}
+
+vein _sd_pipe2(fds: stone, flags: stone) -> stone {
+    return _sd_sc6(SYS_pipe2, fds, flags, 0, 0, 0, 0);
+}
+
+vein _sd_dup3(old: stone, new: stone, flags: stone) -> stone {
+    return _sd_sc6(SYS_dup3, old, new, flags, 0, 0, 0);
+}
+
+vein _sd_fcntl(fd: stone, cmd: stone, arg: stone) -> stone {
+    return _sd_sc6(SYS_fcntl, fd, cmd, arg, 0, 0, 0);
+}
+
+vein _sd_ioctl(fd: stone, req: stone, arg: stone) -> stone {
+    return _sd_sc6(SYS_ioctl, fd, req, arg, 0, 0, 0);
+}
+
+vein _sd_getpid() -> stone {
+    return _sd_sc6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+}

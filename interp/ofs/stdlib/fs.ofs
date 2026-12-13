@@ -1,0 +1,339 @@
+claim rift
+
+// fs sobre a camada de sistema do xenolith (xen_open, xen_read, xen_write,
+// xen_seek e xen_size: runtime/xen_sys.ofs, POSIX ou Windows). Medido em 50 MB
+// (mediana de 5, taskset -c 2): neutro contra o fopen/fread/fwrite de antes
+// (leitura 32,8 -> 33,0 ms; gravacao 21,5 -> 21,7 ms). Migrado pela camada comum.
+// append continua em fopen: xen_open nao tem O_APPEND (a constante muda entre
+// as plataformas).
+attach {xenolith}
+attach {fs_sys}
+attach {sort}
+
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fclose(f: *stone) -> i32
+extern vein fwrite(buf: *stone, sz: stone, n: stone, f: *stone) -> stone
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein getenv(name: obsidian) -> obsidian
+
+namespace fs {
+    // ponteiro + deslocamento (o `as` de ponteiro so vale dentro de fracture)
+    vein _off(p: *stone, off: stone) -> *stone {
+        fracture { return ((p as stone) + off) as *stone; }
+        return p;
+    }
+
+    vein exists(path: obsidian) -> bool {
+        forge fd = xen_open(path, 0);
+        if (fd < 0) {
+            // pasta: no Windows o CreateFile nao abre pasta
+            return fs_sys.is_dir(path);
+        }
+        xen_close(fd);
+        return true;
+    }
+
+    vein size(path: obsidian) -> stone {
+        forge n = xen_size(path);
+        if (n < 0) {
+            return 0;
+        }
+        return n;
+    }
+
+    vein read(path: obsidian) -> obsidian {
+        forge fd = xen_open(path, 0);
+        if (fd < 0) {
+            return "";
+        }
+        forge sz = xen_seek(fd, 0, 2);
+        xen_seek(fd, 0, 0);
+        if (sz <= 0) {
+            xen_close(fd);
+            return "";
+        }
+        forge buf: *stone = ofs_alloc(sz + 1);
+        forge got: stone = 0;
+        while (got < sz) {
+            forge r = xen_read(fd, _off(buf, got), sz - got);
+            if (r <= 0) {
+                break;
+            }
+            got = got + r;
+        }
+        xen_close(fd);
+        // terminador do texto (o ofs_alloc nao zera); `as` explicito: sem ele o
+        // `ofs run` devolvia o endereco como texto (o typeck converte inteiro em obsidian)
+        fracture {
+            *(((buf as stone) + got) as *u8) = 0 as u8;
+            return buf as obsidian;
+        }
+    }
+
+    vein write(path: obsidian, content: obsidian) -> bool {
+        forge fd = xen_open(path, 1);
+        if (fd < 0) {
+            return false;
+        }
+        forge len = ofs_str_len(content);
+        forge src: *stone = null;
+        fracture { src = content as *stone; }
+        forge put: stone = 0;
+        while (put < len) {
+            forge w = xen_write(fd, _off(src, put), len - put);
+            if (w <= 0) {
+                break;
+            }
+            put = put + w;
+        }
+        xen_close(fd);
+        return true;
+    }
+
+    vein append(path: obsidian, content: obsidian) -> bool {
+        forge f = fopen(path, "ab");
+        if (f == null) {
+            return false;
+        }
+        forge len = ofs_str_len(content);
+        forge src: *stone = null;
+        fracture { src = content as *stone; }
+        fwrite(src, 1, len, f);
+        fclose(f);
+        return true;
+    }
+
+    // ── pastas (fs_sys: POSIX ou Windows) ────────────────────────────────
+    // Caminhos aceitam "/" em todos os sistemas (no Windows tambem "\\").
+
+    vein is_dir(path: obsidian) -> bool { return fs_sys.is_dir(path); }
+
+    // arquivo (ou outro no que nao e pasta) que existe
+    vein is_file(path: obsidian) -> bool {
+        forge fd = xen_open(path, 0);
+        if (fd < 0) { return false; }
+        xen_close(fd);
+        return !fs_sys.is_dir(path);
+    }
+
+    // junta dois pedacos de caminho com uma barra so
+    vein join(a: obsidian, b: obsidian) -> obsidian {
+        forge n = ofs_str_len(a);
+        if (n == 0) { return b; }
+        forge c = ofs_str_char_at(a, n - 1);
+        if (c == 47 || c == 92) { return a + b; }
+        return a + "/" + b;
+    }
+
+    // Nomes dentro da pasta (sem "." e ".."), em ordem alfabetica. Pasta inexistente: [].
+    vein list(path: obsidian) -> Array<obsidian> {
+        forge e = fs_sys.entries(path);
+        forge out: Array<obsidian> = [];
+        forge i = 0;
+        while (i < ofs_array_len(e)) {
+            forge nome: obsidian = ofs_array_get(e, i);
+            forge n = ofs_str_len(nome);
+            if (n > 0 && ofs_str_char_at(nome, n - 1) == 47) { nome = ofs_str_substr(nome, 0, n - 1); }
+            ofs_array_push(out, nome);
+            i++;
+        }
+        sort.obsidians(out);
+        return out;
+    }
+
+    // Todos os arquivos dentro da pasta e das subpastas (caminhos completos, em ordem).
+    // Nao entra em link simbolico de pasta (nem em junction no Windows).
+    vein walk(path: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        _walk(path, out);
+        sort.obsidians(out);
+        return out;
+    }
+
+    vein _walk(path: obsidian, out: Array<obsidian>) -> void {
+        forge e = fs_sys.entries(path);
+        forge i = 0;
+        while (i < ofs_array_len(e)) {
+            forge nome: obsidian = ofs_array_get(e, i);
+            forge n = ofs_str_len(nome);
+            if (n > 0 && ofs_str_char_at(nome, n - 1) == 47) {
+                _walk(join(path, ofs_str_substr(nome, 0, n - 1)), out);
+            } else {
+                ofs_array_push(out, join(path, nome));
+            }
+            i++;
+        }
+    }
+
+    // Cria uma pasta (o pai precisa existir). true se criou.
+    vein mkdir(path: obsidian) -> bool { return fs_sys.make_dir(path); }
+
+    // Cria a pasta e os pais que faltarem (mkdir -p). true se a pasta existe no fim.
+    vein mkdir_all(path: obsidian) -> bool {
+        if (fs_sys.is_dir(path)) { return true; }
+        forge n = ofs_str_len(path);
+        forge i = 1;
+        while (i < n) {
+            forge c = ofs_str_char_at(path, i);
+            // "C:" sozinho (Windows) nao e pasta para criar
+            if ((c == 47 || c == 92) && !(i == 2 && ofs_str_char_at(path, 1) == 58)) {
+                forge pai = ofs_str_substr(path, 0, i);
+                if (!fs_sys.is_dir(pai)) { fs_sys.make_dir(pai); }
+            }
+            i++;
+        }
+        fs_sys.make_dir(path);
+        return fs_sys.is_dir(path);
+    }
+
+    // Apaga um arquivo ou uma pasta vazia. true se apagou.
+    vein remove(path: obsidian) -> bool {
+        if (fs_sys.remove_file(path)) { return true; }
+        return fs_sys.remove_dir(path);
+    }
+
+    // Apaga o arquivo ou a pasta com tudo dentro (rm -rf). Link simbolico: apaga o link, nao o
+    // destino. true se nada sobrou (caminho inexistente tambem e true).
+    vein remove_all(path: obsidian) -> bool {
+        if (fs_sys.remove_file(path)) { return true; }
+        if (fs_sys.remove_dir(path)) { return true; }
+        forge e = fs_sys.entries(path);
+        forge i = 0;
+        while (i < ofs_array_len(e)) {
+            forge nome: obsidian = ofs_array_get(e, i);
+            forge n = ofs_str_len(nome);
+            if (n > 0 && ofs_str_char_at(nome, n - 1) == 47) {
+                remove_all(join(path, ofs_str_substr(nome, 0, n - 1)));
+            } else {
+                forge f = join(path, nome);
+                if (!fs_sys.remove_file(f)) { fs_sys.remove_dir(f); }
+            }
+            i++;
+        }
+        fs_sys.remove_dir(path);
+        return !exists(path);
+    }
+
+    // Renomeia ou move (substitui o destino se for arquivo). true se deu certo.
+    vein rename(from_path: obsidian, to_path: obsidian) -> bool { return fs_sys.move(from_path, to_path); }
+
+    // Copia um arquivo byte a byte (binario; substitui o destino). true se copiou tudo.
+    vein copy(src: obsidian, dst: obsidian) -> bool {
+        forge fi = xen_open(src, 0);
+        if (fi < 0) { return false; }
+        forge fo = xen_open(dst, 1);
+        if (fo < 0) {
+            xen_close(fi);
+            return false;
+        }
+        forge cap = 65536;
+        forge buf: *stone = ofs_alloc(cap);
+        forge ok = true;
+        while (true) {
+            forge r = xen_read(fi, buf, cap);
+            if (r < 0) {
+                ok = false;
+                break;
+            }
+            if (r == 0) { break; }
+            forge put = 0;
+            while (put < r) {
+                forge w = xen_write(fo, _off(buf, put), r - put);
+                if (w <= 0) {
+                    ok = false;
+                    break;
+                }
+                put = put + w;
+            }
+            if (!ok) { break; }
+        }
+        xen_close(fi);
+        xen_close(fo);
+        ofs_free(buf);
+        return ok;
+    }
+
+    // Copia a pasta inteira para dst (criado se faltar; o que ja existe e substituido).
+    // Arquivo em src: igual ao copy. true se tudo copiou.
+    vein copy_all(src: obsidian, dst: obsidian) -> bool {
+        if (!fs_sys.is_dir(src)) { return copy(src, dst); }
+        if (!mkdir_all(dst)) { return false; }
+        forge ok = true;
+        forge e = fs_sys.entries(src);
+        forge i = 0;
+        while (i < ofs_array_len(e)) {
+            forge nome: obsidian = ofs_array_get(e, i);
+            forge n = ofs_str_len(nome);
+            if (n > 0 && ofs_str_char_at(nome, n - 1) == 47) {
+                forge sub = ofs_str_substr(nome, 0, n - 1);
+                if (!copy_all(join(src, sub), join(dst, sub))) { ok = false; }
+            } else {
+                if (!copy(join(src, nome), join(dst, nome))) { ok = false; }
+            }
+            i++;
+        }
+        return ok;
+    }
+
+    // pasta atual do processo
+    vein cwd() -> obsidian { return fs_sys.cwd(); }
+
+    // caminho absoluto? ("/x"; no Windows tambem "C:\x" e "\\servidor")
+    vein is_abs(path: obsidian) -> bool { return fs_sys.is_abs(path); }
+
+    // Cria uma pasta nova e vazia na pasta temporaria do sistema (TMPDIR, /tmp ou a do
+    // Windows), com o prefixo no nome. Devolve o caminho, ou "" se nao conseguir.
+    vein temp_dir(prefix: obsidian) -> obsidian {
+        forge base = fs_sys.temp_base();
+        forge semente = xen_now_ns();
+        if (semente < 0) { semente = 0 - semente; }
+        forge i = 0;
+        while (i < 100) {
+            forge p = join(base, prefix + "." + ofs_stone_to_obsidian((semente / 1000 + i * 7919) % 100000000));
+            if (fs_sys.make_dir(p)) { return p; }
+            i++;
+        }
+        return "";
+    }
+
+    // pode ser executado? (POSIX: permissao x; Windows: arquivo existe)
+    vein executable(path: obsidian) -> bool { return fs_sys.executable(path); }
+
+    // marca como executavel (chmod 755; no Windows nao faz nada)
+    vein set_executable(path: obsidian) -> bool { return fs_sys.set_executable(path); }
+
+    // Procura um programa no PATH (como `command -v`). Com barra no nome, so confere o
+    // caminho. Devolve o caminho completo, ou "".
+    vein which(name: obsidian) -> obsidian {
+        if (ofs_str_len(name) == 0) { return ""; }
+        if (ofs_str_contains(name, "/") || ofs_str_contains(name, "\\")) {
+            if (is_file(name) && executable(name)) { return name; }
+            return "";
+        }
+        forge pth = getenv("PATH");
+        if (pth == null) { return ""; }
+        forge sep = ofs_str_char_at(fs_sys.path_sep(), 0);
+        forge suf = fs_sys.exe_suffixes();
+        forge n = ofs_str_len(pth);
+        forge ini = 0;
+        forge i = 0;
+        while (i <= n) {
+            if (i == n || ofs_str_char_at(pth, i) == sep) {
+                if (i > ini) {
+                    forge dir = ofs_str_substr(pth, ini, i - ini);
+                    forge k = 0;
+                    while (k < ofs_array_len(suf)) {
+                        forge p = join(dir, name + ofs_array_get(suf, k));
+                        if (is_file(p) && executable(p)) { return p; }
+                        k++;
+                    }
+                }
+                ini = i + 1;
+            }
+            i++;
+        }
+        return "";
+    }
+}

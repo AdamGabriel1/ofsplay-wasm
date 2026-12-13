@@ -1,0 +1,1408 @@
+// OFS Standard Library — gpu_gles: backend OpenGL ES 3 + EGL (fase 1 do plano GPU).
+//
+// Nao tem dependencia de link: libEGL, libGLESv2 (Android: libGLESv3) e libX11
+// sao abertas com dlopen na primeira vez, e cada funcao vem por dlsym (ou por
+// eglGetProcAddress, como manda o EGL). Se nada disso existir, `ok()` fica
+// falso e o modulo `gpu` cai para o `canvas` (ver gpu.ofs).
+//
+// Chamadas de C com float: cada funcao GL e chamada pelo tipo de funcao da
+// vein (`endereco as vein(f32, f32) -> void`, como em ffi_callback_crystal),
+// que passa f32 nos registradores FP. Ponteiros e inteiros vao como `stone`.
+//
+// Uso (normalmente via gpu.ofs, nao direto):
+//   gpu_gles.open_headless(w, h)          // sem tela: EGL surfaceless + FBO
+//   gpu_gles.open_window(titulo, w, h)    // janela X11 criada aqui (XOpenDisplay)
+//   gpu_gles.open_native(disp, win, w, h) // janela ja existente (Android: G3 passa o ANativeWindow)
+//   gpu_gles.begin()  -> bool             // inicia o quadro (false = janela fechada)
+//   gpu_gles.clear(rgb); gpu_gles.triangle(...); gpu_gles.sprite(tex, x, y, escala, graus)
+//   gpu_gles.end()                        // descarrega o lote; eglSwapBuffers (janela) ou glFinish
+//   gpu_gles.close()
+//
+// Limite: um contexto por vez (o estado GL e global ao modulo).
+// Ver docs/STANDARD_LIBRARY.md, secao gpu.ofs.
+
+claim rift, abyss
+
+// F3: dlsym com o identificador (inteiro) como ponteiro: o `as *stone` so vale dentro de fracture
+vein _gpugl_dl(h: stone, name: obsidian) -> *stone {
+    fracture { return dlsym(h as *stone, name); }
+}
+
+extern vein dlopen(path: obsidian, flags: i32) -> *stone
+extern vein dlsym(handle: *stone, name: obsidian) -> *stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein getenv(name: obsidian) -> obsidian
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein sinf(x: f32) -> f32
+extern vein cosf(x: f32) -> f32
+
+namespace gpu_gles {
+    // Constantes (EGL 1.5, GLES 3.0, X11)
+    forge EGL_NONE: stone = 12344;
+    forge EGL_SURFACE_TYPE: stone = 12339;
+    forge EGL_RENDERABLE_TYPE: stone = 12352;
+    forge EGL_RED_SIZE: stone = 12324;
+    forge EGL_GREEN_SIZE: stone = 12323;
+    forge EGL_BLUE_SIZE: stone = 12322;
+    forge EGL_ALPHA_SIZE: stone = 12321;
+    forge EGL_PBUFFER_BIT: stone = 1;
+    forge EGL_WINDOW_BIT: stone = 4;
+    forge EGL_OPENGL_ES3_BIT: stone = 64;
+    forge EGL_CONTEXT_CLIENT_VERSION: stone = 12440;
+    forge EGL_OPENGL_ES_API: stone = 12448;
+    forge EGL_PLATFORM_SURFACELESS_MESA: stone = 12765;
+    forge EGL_PLATFORM_X11_KHR: stone = 12757;
+    forge GL_TRIANGLES: stone = 4;
+    forge GL_COLOR_BUFFER_BIT: stone = 16384;
+    forge GL_ARRAY_BUFFER: stone = 34962;
+    forge GL_STREAM_DRAW: stone = 35040;
+    forge GL_FLOAT: stone = 5126;
+    forge GL_RGBA: stone = 6408;
+    forge GL_RGBA8: stone = 32856;
+    forge GL_UNSIGNED_BYTE: stone = 5121;
+    forge GL_TEXTURE_2D: stone = 3553;
+    forge GL_TEXTURE_MIN_FILTER: stone = 10241;
+    forge GL_TEXTURE_MAG_FILTER: stone = 10240;
+    forge GL_TEXTURE_WRAP_S: stone = 10242;
+    forge GL_TEXTURE_WRAP_T: stone = 10243;
+    forge GL_LINEAR: stone = 9729;
+    forge GL_NEAREST: stone = 9728;
+    forge GL_CLAMP_TO_EDGE: stone = 33071;
+    forge GL_TEXTURE_SWIZZLE_R: stone = 36418;
+    forge GL_TEXTURE_SWIZZLE_B: stone = 36420;
+    forge GL_RED: stone = 6403;
+    forge GL_BLUE: stone = 6405;
+    forge GL_UNPACK_ALIGNMENT: stone = 3317;
+    forge GL_PACK_ALIGNMENT: stone = 3333;
+    forge GL_VERTEX_SHADER: stone = 35633;
+    forge GL_FRAGMENT_SHADER: stone = 35632;
+    forge GL_COMPILE_STATUS: stone = 35713;
+    forge GL_LINK_STATUS: stone = 35714;
+    forge GL_INFO_LOG_LENGTH: stone = 35716;
+    forge GL_BLEND: stone = 3042;
+    forge GL_SRC_ALPHA: stone = 770;
+    forge GL_ONE_MINUS_SRC_ALPHA: stone = 771;
+    forge GL_FRAMEBUFFER: stone = 36160;
+    forge GL_COLOR_ATTACHMENT0: stone = 36064;
+    forge GL_FRAMEBUFFER_COMPLETE: stone = 36053;
+    forge X_CLIENT_MESSAGE: stone = 33;
+    forge MAX_QUADS: stone = 4096;
+    forge VERT_FLOATS: stone = 8;
+
+    // Bibliotecas e funcoes (enderecos, preenchidos pelo _carregar)
+    forge _egl: stone = 0;
+    forge _gles: stone = 0;
+    forge _x11: stone = 0;
+    forge _loaded: bool = false;
+    forge _crack: obsidian = "";
+
+    forge _p_eglGetProcAddress: stone = 0;
+    forge _p_eglGetPlatformDisplay: stone = 0;
+    forge _p_eglGetDisplay: stone = 0;
+    forge _p_eglInitialize: stone = 0;
+    forge _p_eglBindAPI: stone = 0;
+    forge _p_eglChooseConfig: stone = 0;
+    forge _p_eglCreateContext: stone = 0;
+    forge _p_eglMakeCurrent: stone = 0;
+    forge _p_eglCreateWindowSurface: stone = 0;
+    forge _p_eglSwapBuffers: stone = 0;
+    forge _p_eglSwapInterval: stone = 0;
+    forge _p_eglDestroySurface: stone = 0;
+    forge _p_eglDestroyContext: stone = 0;
+    forge _p_eglTerminate: stone = 0;
+    forge _p_eglGetError: stone = 0;
+
+    forge _p_glViewport: stone = 0;
+    forge _p_glClearColor: stone = 0;
+    forge _p_glClear: stone = 0;
+    forge _p_glEnable: stone = 0;
+    forge _p_glBlendFunc: stone = 0;
+    forge _p_glCreateShader: stone = 0;
+    forge _p_glShaderSource: stone = 0;
+    forge _p_glCompileShader: stone = 0;
+    forge _p_glGetShaderiv: stone = 0;
+    forge _p_glGetShaderInfoLog: stone = 0;
+    forge _p_glCreateProgram: stone = 0;
+    forge _p_glAttachShader: stone = 0;
+    forge _p_glLinkProgram: stone = 0;
+    forge _p_glGetProgramiv: stone = 0;
+    forge _p_glGetProgramInfoLog: stone = 0;
+    forge _p_glUseProgram: stone = 0;
+    forge _p_glGenBuffers: stone = 0;
+    forge _p_glBindBuffer: stone = 0;
+    forge _p_glBufferData: stone = 0;
+    forge _p_glEnableVertexAttribArray: stone = 0;
+    forge _p_glVertexAttribPointer: stone = 0;
+    forge _p_glDrawArrays: stone = 0;
+    forge _p_glGenTextures: stone = 0;
+    forge _p_glBindTexture: stone = 0;
+    forge _p_glTexImage2D: stone = 0;
+    forge _p_glTexSubImage2D: stone = 0;
+    forge _p_glTexParameteri: stone = 0;
+    forge _p_glPixelStorei: stone = 0;
+    forge _p_glGenFramebuffers: stone = 0;
+    forge _p_glBindFramebuffer: stone = 0;
+    forge _p_glFramebufferTexture2D: stone = 0;
+    forge _p_glCheckFramebufferStatus: stone = 0;
+    forge _p_glReadPixels: stone = 0;
+    forge _p_glFinish: stone = 0;
+    forge _p_glGetError: stone = 0;
+
+    forge _p_XOpenDisplay: stone = 0;
+    forge _p_XCloseDisplay: stone = 0;
+    forge _p_XDefaultScreen: stone = 0;
+    forge _p_XRootWindow: stone = 0;
+    forge _p_XCreateSimpleWindow: stone = 0;
+    forge _p_XDestroyWindow: stone = 0;
+    forge _p_XStoreName: stone = 0;
+    forge _p_XMapWindow: stone = 0;
+    forge _p_XFlush: stone = 0;
+    forge _p_XPending: stone = 0;
+    forge _p_XNextEvent: stone = 0;
+    forge _p_XInternAtom: stone = 0;
+    forge _p_XSetWMProtocols: stone = 0;
+
+    // Estado do contexto atual
+    forge _ok: bool = false;
+    forge _dpy: stone = 0;
+    forge _cfg: stone = 0;
+    forge _ctx: stone = 0;
+    forge _surf: stone = 0;
+    forge _w: stone = 0;
+    forge _h: stone = 0;
+    forge _fbo: stone = 0;
+    forge _fbo_tex: stone = 0;
+    forge _window: bool = false;
+    forge _xdpy: stone = 0;
+    forge _xwin: stone = 0;
+    forge _wm_delete: stone = 0;
+    forge _closed: bool = false;
+    forge _swap_ok: bool = true;   // resultado do ultimo eglSwapBuffers
+    forge _ev: stone = 0;
+    forge _tmp: stone = 0;       // 64 bytes de trabalho (nomes, listas)
+    forge _vbuf: stone = 0;      // vertices do lote: MAX_QUADS * 6 * 8 f32
+    forge _vcount: stone = 0;
+    forge _cur_tex: stone = 0;
+    forge _cur_prog: stone = 0;
+    forge _draws: stone = 0;
+    forge _prog: stone = 0;      // programa padrao (sprites, triangulos)
+    forge _white: stone = 0;     // handle da textura 1x1 branca
+
+    // Texturas (handle = indice a partir de 1; 0 = nenhuma)
+    forge _tex_name: Array<stone> = [];
+    forge _tex_w: Array<stone> = [];
+    forge _tex_h: Array<stone> = [];
+
+    // ------------------------------------------------------------------
+    // Carregamento das bibliotecas e funcoes
+    // ------------------------------------------------------------------
+
+    vein _sym(h: stone, name: obsidian) -> stone {
+        if (h == 0) { return 0; }
+        abyss {
+            return _gpugl_dl(h, name);
+        }
+    }
+
+    abyss vein _proc(name: obsidian) -> stone {
+        if (_p_eglGetProcAddress == 0) { return 0; }
+        forge f = _p_eglGetProcAddress as vein(obsidian) -> stone;
+        return f(name);
+    }
+
+    // Gancho: endereco de uma funcao GL pelo nome (eglGetProcAddress, senao dlsym). 0 se nao houver.
+    // Para extensoes e para modulos que chamam GL direto (gpu3d_gles usa o mesmo caminho).
+    vein get_proc(name: obsidian) -> stone {
+        return _gl(name);
+    }
+
+    // Funcao GL: eglGetProcAddress primeiro (exigido em alguns drivers), senao dlsym
+    vein _gl(name: obsidian) -> stone {
+        forge a = 0;
+        abyss {
+            a = _proc(name);
+        }
+        if (a == 0) { a = _sym(_gles, name); }
+        return a;
+    }
+
+    vein _egl_fn(name: obsidian) -> stone {
+        return _sym(_egl, name);
+    }
+
+    vein _abrir_primeira(n1: obsidian, n2: obsidian, n3: obsidian) -> stone {
+        forge h = 0;
+        abyss {
+            h = dlopen(n1, 258);
+            if (h == 0) { h = dlopen(n2, 258); }
+            if (h == 0) { h = dlopen(n3, 258); }
+        }
+        return h;
+    }
+
+    // Abre EGL e GLES3 (sem exigir X11). Devolve false se algo falta.
+    vein _carregar_libs() -> bool {
+        if (_tmp == 0) { _tmp = _alloc(64); }
+        if (_egl == 0) {
+            _egl = _abrir_primeira("libEGL.so.1", "libEGL.so", "libEGL.so.1.1.0");
+        }
+        if (_egl == 0) {
+            _crack = "EGL: libEGL nao encontrada";
+            return false;
+        }
+        if (_gles == 0) {
+            _gles = _abrir_primeira("libGLESv2.so.2", "libGLESv3.so", "libGLESv2.so");
+        }
+        if (_gles == 0) {
+            _crack = "GLES: libGLESv2/libGLESv3 nao encontrada";
+            return false;
+        }
+        _p_eglGetProcAddress = _egl_fn("eglGetProcAddress");
+        _p_eglGetPlatformDisplay = _egl_fn("eglGetPlatformDisplay");
+        if (_p_eglGetPlatformDisplay == 0) {
+            _p_eglGetPlatformDisplay = _gl_egl_proc("eglGetPlatformDisplayEXT");
+        }
+        _p_eglGetDisplay = _egl_fn("eglGetDisplay");
+        _p_eglInitialize = _egl_fn("eglInitialize");
+        _p_eglBindAPI = _egl_fn("eglBindAPI");
+        _p_eglChooseConfig = _egl_fn("eglChooseConfig");
+        _p_eglCreateContext = _egl_fn("eglCreateContext");
+        _p_eglMakeCurrent = _egl_fn("eglMakeCurrent");
+        _p_eglCreateWindowSurface = _egl_fn("eglCreateWindowSurface");
+        _p_eglSwapBuffers = _egl_fn("eglSwapBuffers");
+        _p_eglSwapInterval = _egl_fn("eglSwapInterval");
+        _p_eglDestroySurface = _egl_fn("eglDestroySurface");
+        _p_eglDestroyContext = _egl_fn("eglDestroyContext");
+        _p_eglTerminate = _egl_fn("eglTerminate");
+        _p_eglGetError = _egl_fn("eglGetError");
+        if (_p_eglInitialize == 0 || _p_eglChooseConfig == 0 || _p_eglCreateContext == 0 || _p_eglMakeCurrent == 0) {
+            _crack = "EGL: funcoes basicas ausentes";
+            return false;
+        }
+        return _carregar_gl();
+    }
+
+    vein _gl_egl_proc(name: obsidian) -> stone {
+        if (_p_eglGetProcAddress == 0) {
+            _p_eglGetProcAddress = _egl_fn("eglGetProcAddress");
+        }
+        forge a = 0;
+        abyss {
+            a = _proc(name);
+        }
+        return a;
+    }
+
+    vein _carregar_gl() -> bool {
+        _p_glViewport = _gl("glViewport");
+        _p_glClearColor = _gl("glClearColor");
+        _p_glClear = _gl("glClear");
+        _p_glEnable = _gl("glEnable");
+        _p_glBlendFunc = _gl("glBlendFunc");
+        _p_glCreateShader = _gl("glCreateShader");
+        _p_glShaderSource = _gl("glShaderSource");
+        _p_glCompileShader = _gl("glCompileShader");
+        _p_glGetShaderiv = _gl("glGetShaderiv");
+        _p_glGetShaderInfoLog = _gl("glGetShaderInfoLog");
+        _p_glCreateProgram = _gl("glCreateProgram");
+        _p_glAttachShader = _gl("glAttachShader");
+        _p_glLinkProgram = _gl("glLinkProgram");
+        _p_glGetProgramiv = _gl("glGetProgramiv");
+        _p_glGetProgramInfoLog = _gl("glGetProgramInfoLog");
+        _p_glUseProgram = _gl("glUseProgram");
+        _p_glGenBuffers = _gl("glGenBuffers");
+        _p_glBindBuffer = _gl("glBindBuffer");
+        _p_glBufferData = _gl("glBufferData");
+        _p_glEnableVertexAttribArray = _gl("glEnableVertexAttribArray");
+        _p_glVertexAttribPointer = _gl("glVertexAttribPointer");
+        _p_glDrawArrays = _gl("glDrawArrays");
+        _p_glGenTextures = _gl("glGenTextures");
+        _p_glBindTexture = _gl("glBindTexture");
+        _p_glTexImage2D = _gl("glTexImage2D");
+        _p_glTexSubImage2D = _gl("glTexSubImage2D");
+        _p_glTexParameteri = _gl("glTexParameteri");
+        _p_glPixelStorei = _gl("glPixelStorei");
+        _p_glGenFramebuffers = _gl("glGenFramebuffers");
+        _p_glBindFramebuffer = _gl("glBindFramebuffer");
+        _p_glFramebufferTexture2D = _gl("glFramebufferTexture2D");
+        _p_glCheckFramebufferStatus = _gl("glCheckFramebufferStatus");
+        _p_glReadPixels = _gl("glReadPixels");
+        _p_glFinish = _gl("glFinish");
+        _p_glGetError = _gl("glGetError");
+        if (_p_glViewport == 0 || _p_glClearColor == 0 || _p_glDrawArrays == 0 || _p_glTexImage2D == 0
+            || _p_glCreateShader == 0 || _p_glLinkProgram == 0 || _p_glReadPixels == 0 || _p_glBufferData == 0) {
+            _crack = "GLES: funcoes GL ausentes";
+            return false;
+        }
+        return true;
+    }
+
+    vein _carregar_x11() -> bool {
+        if (_x11 == 0) {
+            _x11 = _abrir_primeira("libX11.so.6", "libX11.so", "libX11.so.6.4.0");
+        }
+        if (_x11 == 0) {
+            _crack = "X11: libX11 nao encontrada";
+            return false;
+        }
+        _p_XOpenDisplay = _sym(_x11, "XOpenDisplay");
+        _p_XCloseDisplay = _sym(_x11, "XCloseDisplay");
+        _p_XDefaultScreen = _sym(_x11, "XDefaultScreen");
+        _p_XRootWindow = _sym(_x11, "XRootWindow");
+        _p_XCreateSimpleWindow = _sym(_x11, "XCreateSimpleWindow");
+        _p_XDestroyWindow = _sym(_x11, "XDestroyWindow");
+        _p_XStoreName = _sym(_x11, "XStoreName");
+        _p_XMapWindow = _sym(_x11, "XMapWindow");
+        _p_XFlush = _sym(_x11, "XFlush");
+        _p_XPending = _sym(_x11, "XPending");
+        _p_XNextEvent = _sym(_x11, "XNextEvent");
+        _p_XInternAtom = _sym(_x11, "XInternAtom");
+        _p_XSetWMProtocols = _sym(_x11, "XSetWMProtocols");
+        if (_p_XOpenDisplay == 0 || _p_XCreateSimpleWindow == 0 || _p_XNextEvent == 0) {
+            _crack = "X11: simbolos ausentes";
+            return false;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Memoria crua: escreve/le inteiros e floats em enderecos (stone)
+    // ------------------------------------------------------------------
+
+    // Aloca memoria crua (bytes) e devolve o endereco como stone
+    abyss vein _alloc(n: stone) -> stone {
+        return ofs_alloc(n) as stone;
+    }
+
+    abyss vein _w32(addr: stone, i: stone, v: stone) -> void {
+        forge p: *i32 = (addr + i * 4) as *i32;
+        *p = v as i32;
+    }
+
+    abyss vein _r32(addr: stone, i: stone) -> stone {
+        forge p: *i32 = (addr + i * 4) as *i32;
+        forge v: i32 = *p;
+        return v as stone;
+    }
+
+    abyss vein _w64(addr: stone, i: stone, v: stone) -> void {
+        forge p: *stone = (addr + i * 8) as *stone;
+        *p = v;
+    }
+
+    abyss vein _r64(addr: stone, i: stone) -> stone {
+        forge p: *stone = (addr + i * 8) as *stone;
+        forge v: stone = *p;
+        return v;
+    }
+
+    abyss vein _wf(addr: stone, i: stone, v: f32) -> void {
+        forge p: *f32 = (addr + i * 4) as *f32;
+        *p = v;
+    }
+
+    // ------------------------------------------------------------------
+    // Funcoes GL e EGL tipadas (cada uma chama o endereco com a assinatura)
+    // ------------------------------------------------------------------
+
+    abyss vein _egl_get_platform_display(plat: stone, native: stone, attr: stone) -> stone {
+        forge f = _p_eglGetPlatformDisplay as vein(stone, stone, stone) -> stone;
+        return f(plat, native, attr);
+    }
+
+    abyss vein _egl_get_display(native: stone) -> stone {
+        forge f = _p_eglGetDisplay as vein(stone) -> stone;
+        return f(native);
+    }
+
+    abyss vein _egl_initialize(dpy: stone, maj: stone, mnr: stone) -> stone {
+        forge f = _p_eglInitialize as vein(stone, stone, stone) -> stone;
+        return f(dpy, maj, mnr);
+    }
+
+    abyss vein _egl_bind_api(api: stone) -> stone {
+        forge f = _p_eglBindAPI as vein(stone) -> stone;
+        return f(api);
+    }
+
+    abyss vein _egl_choose_config(dpy: stone, attr: stone, out: stone, n: stone, num: stone) -> stone {
+        forge f = _p_eglChooseConfig as vein(stone, stone, stone, stone, stone) -> stone;
+        return f(dpy, attr, out, n, num);
+    }
+
+    abyss vein _egl_create_context(dpy: stone, cfg: stone, share: stone, attr: stone) -> stone {
+        forge f = _p_eglCreateContext as vein(stone, stone, stone, stone) -> stone;
+        return f(dpy, cfg, share, attr);
+    }
+
+    abyss vein _egl_make_current(dpy: stone, d: stone, r: stone, ctx: stone) -> stone {
+        forge f = _p_eglMakeCurrent as vein(stone, stone, stone, stone) -> stone;
+        return f(dpy, d, r, ctx);
+    }
+
+    abyss vein _egl_create_window_surface(dpy: stone, cfg: stone, win: stone, attr: stone) -> stone {
+        forge f = _p_eglCreateWindowSurface as vein(stone, stone, stone, stone) -> stone;
+        return f(dpy, cfg, win, attr);
+    }
+
+    abyss vein _egl_swap(dpy: stone, s: stone) -> stone {
+        forge f = _p_eglSwapBuffers as vein(stone, stone) -> stone;
+        return f(dpy, s);
+    }
+
+    abyss vein _egl_swap_interval(dpy: stone, n: stone) -> stone {
+        forge f = _p_eglSwapInterval as vein(stone, stone) -> stone;
+        return f(dpy, n);
+    }
+
+    abyss vein _gl_viewport(x: stone, y: stone, w: stone, h: stone) -> void {
+        forge f = _p_glViewport as vein(stone, stone, stone, stone) -> void;
+        f(x, y, w, h);
+    }
+
+    abyss vein _gl_clear_color(r: f32, g: f32, b: f32, a: f32) -> void {
+        forge f = _p_glClearColor as vein(f32, f32, f32, f32) -> void;
+        f(r, g, b, a);
+    }
+
+    abyss vein _gl_clear(mask: stone) -> void {
+        forge f = _p_glClear as vein(stone) -> void;
+        f(mask);
+    }
+
+    abyss vein _gl_enable(cap: stone) -> void {
+        forge f = _p_glEnable as vein(stone) -> void;
+        f(cap);
+    }
+
+    abyss vein _gl_blend_func(s: stone, d: stone) -> void {
+        forge f = _p_glBlendFunc as vein(stone, stone) -> void;
+        f(s, d);
+    }
+
+    abyss vein _gl_create_shader(kind: stone) -> stone {
+        forge f = _p_glCreateShader as vein(stone) -> stone;
+        return f(kind);
+    }
+
+    abyss vein _gl_shader_source(sh: stone, count: stone, src: stone, len: stone) -> void {
+        forge f = _p_glShaderSource as vein(stone, stone, stone, stone) -> void;
+        f(sh, count, src, len);
+    }
+
+    abyss vein _gl_compile_shader(sh: stone) -> void {
+        forge f = _p_glCompileShader as vein(stone) -> void;
+        f(sh);
+    }
+
+    abyss vein _gl_get_shader_iv(sh: stone, pname: stone, out: stone) -> void {
+        forge f = _p_glGetShaderiv as vein(stone, stone, stone) -> void;
+        f(sh, pname, out);
+    }
+
+    abyss vein _gl_get_shader_log(sh: stone, size: stone, len: stone, buf: stone) -> void {
+        forge f = _p_glGetShaderInfoLog as vein(stone, stone, stone, stone) -> void;
+        f(sh, size, len, buf);
+    }
+
+    abyss vein _gl_create_program() -> stone {
+        forge f = _p_glCreateProgram as vein() -> stone;
+        return f();
+    }
+
+    abyss vein _gl_attach_shader(p: stone, sh: stone) -> void {
+        forge f = _p_glAttachShader as vein(stone, stone) -> void;
+        f(p, sh);
+    }
+
+    abyss vein _gl_link_program(p: stone) -> void {
+        forge f = _p_glLinkProgram as vein(stone) -> void;
+        f(p);
+    }
+
+    abyss vein _gl_get_program_iv(p: stone, pname: stone, out: stone) -> void {
+        forge f = _p_glGetProgramiv as vein(stone, stone, stone) -> void;
+        f(p, pname, out);
+    }
+
+    abyss vein _gl_get_program_log(p: stone, size: stone, len: stone, buf: stone) -> void {
+        forge f = _p_glGetProgramInfoLog as vein(stone, stone, stone, stone) -> void;
+        f(p, size, len, buf);
+    }
+
+    abyss vein _gl_use_program(p: stone) -> void {
+        forge f = _p_glUseProgram as vein(stone) -> void;
+        f(p);
+    }
+
+    abyss vein _gl_gen_buffers(n: stone, out: stone) -> void {
+        forge f = _p_glGenBuffers as vein(stone, stone) -> void;
+        f(n, out);
+    }
+
+    abyss vein _gl_bind_buffer(target: stone, b: stone) -> void {
+        forge f = _p_glBindBuffer as vein(stone, stone) -> void;
+        f(target, b);
+    }
+
+    abyss vein _gl_buffer_data(target: stone, size: stone, data: stone, usage: stone) -> void {
+        forge f = _p_glBufferData as vein(stone, stone, stone, stone) -> void;
+        f(target, size, data, usage);
+    }
+
+    abyss vein _gl_enable_attrib(i: stone) -> void {
+        forge f = _p_glEnableVertexAttribArray as vein(stone) -> void;
+        f(i);
+    }
+
+    abyss vein _gl_attrib_pointer(i: stone, n: stone, kind: stone, norm: stone, stride: stone, off: stone) -> void {
+        forge f = _p_glVertexAttribPointer as vein(stone, stone, stone, stone, stone, stone) -> void;
+        f(i, n, kind, norm, stride, off);
+    }
+
+    abyss vein _gl_draw_arrays(mode: stone, first: stone, count: stone) -> void {
+        forge f = _p_glDrawArrays as vein(stone, stone, stone) -> void;
+        f(mode, first, count);
+    }
+
+    abyss vein _gl_gen_textures(n: stone, out: stone) -> void {
+        forge f = _p_glGenTextures as vein(stone, stone) -> void;
+        f(n, out);
+    }
+
+    abyss vein _gl_bind_texture(target: stone, t: stone) -> void {
+        forge f = _p_glBindTexture as vein(stone, stone) -> void;
+        f(target, t);
+    }
+
+    abyss vein _gl_tex_image(target: stone, level: stone, internal: stone, w: stone, h: stone, border: stone, fmt: stone, kind: stone, data: stone) -> void {
+        forge f = _p_glTexImage2D as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone) -> void;
+        f(target, level, internal, w, h, border, fmt, kind, data);
+    }
+
+    abyss vein _gl_tex_sub_image(target: stone, level: stone, xo: stone, yo: stone, w: stone, h: stone, fmt: stone, kind: stone, data: stone) -> void {
+        forge f = _p_glTexSubImage2D as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone) -> void;
+        f(target, level, xo, yo, w, h, fmt, kind, data);
+    }
+
+    abyss vein _gl_tex_param(target: stone, pname: stone, v: stone) -> void {
+        forge f = _p_glTexParameteri as vein(stone, stone, stone) -> void;
+        f(target, pname, v);
+    }
+
+    abyss vein _gl_pixel_store(pname: stone, v: stone) -> void {
+        forge f = _p_glPixelStorei as vein(stone, stone) -> void;
+        f(pname, v);
+    }
+
+    abyss vein _gl_gen_framebuffers(n: stone, out: stone) -> void {
+        forge f = _p_glGenFramebuffers as vein(stone, stone) -> void;
+        f(n, out);
+    }
+
+    abyss vein _gl_bind_framebuffer(target: stone, fb: stone) -> void {
+        forge f = _p_glBindFramebuffer as vein(stone, stone) -> void;
+        f(target, fb);
+    }
+
+    abyss vein _gl_fb_texture(target: stone, att: stone, textarget: stone, tex: stone, level: stone) -> void {
+        forge f = _p_glFramebufferTexture2D as vein(stone, stone, stone, stone, stone) -> void;
+        f(target, att, textarget, tex, level);
+    }
+
+    abyss vein _gl_check_framebuffer(target: stone) -> stone {
+        forge f = _p_glCheckFramebufferStatus as vein(stone) -> stone;
+        return f(target);
+    }
+
+    abyss vein _gl_read_pixels(x: stone, y: stone, w: stone, h: stone, fmt: stone, kind: stone, data: stone) -> void {
+        forge f = _p_glReadPixels as vein(stone, stone, stone, stone, stone, stone, stone) -> void;
+        f(x, y, w, h, fmt, kind, data);
+    }
+
+    abyss vein _gl_finish() -> void {
+        forge f = _p_glFinish as vein() -> void;
+        f();
+    }
+
+    abyss vein _x_open(name: stone) -> stone {
+        forge f = _p_XOpenDisplay as vein(stone) -> stone;
+        return f(name);
+    }
+
+    abyss vein _x_default_screen(d: stone) -> stone {
+        forge f = _p_XDefaultScreen as vein(stone) -> stone;
+        return f(d);
+    }
+
+    abyss vein _x_root(d: stone, s: stone) -> stone {
+        forge f = _p_XRootWindow as vein(stone, stone) -> stone;
+        return f(d, s);
+    }
+
+    abyss vein _x_create_window(d: stone, parent: stone, x: stone, y: stone, w: stone, h: stone, bw: stone, border: stone, bg: stone) -> stone {
+        forge f = _p_XCreateSimpleWindow as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone) -> stone;
+        return f(d, parent, x, y, w, h, bw, border, bg);
+    }
+
+    abyss vein _x_store_name(d: stone, win: stone, title: obsidian) -> stone {
+        forge f = _p_XStoreName as vein(stone, stone, obsidian) -> stone;
+        return f(d, win, title);
+    }
+
+    abyss vein _x_map(d: stone, win: stone) -> stone {
+        forge f = _p_XMapWindow as vein(stone, stone) -> stone;
+        return f(d, win);
+    }
+
+    abyss vein _x_flush(d: stone) -> stone {
+        forge f = _p_XFlush as vein(stone) -> stone;
+        return f(d);
+    }
+
+    abyss vein _x_pending(d: stone) -> stone {
+        forge f = _p_XPending as vein(stone) -> stone;
+        return f(d);
+    }
+
+    abyss vein _x_next_event(d: stone, ev: stone) -> stone {
+        forge f = _p_XNextEvent as vein(stone, stone) -> stone;
+        return f(d, ev);
+    }
+
+    abyss vein _x_intern_atom(d: stone, name: obsidian, only: stone) -> stone {
+        forge f = _p_XInternAtom as vein(stone, obsidian, stone) -> stone;
+        return f(d, name, only);
+    }
+
+    abyss vein _x_set_wm_protocols(d: stone, win: stone, protos: stone, n: stone) -> stone {
+        forge f = _p_XSetWMProtocols as vein(stone, stone, stone, stone) -> stone;
+        return f(d, win, protos, n);
+    }
+
+    abyss vein _x_destroy_window(d: stone, win: stone) -> stone {
+        forge f = _p_XDestroyWindow as vein(stone, stone) -> stone;
+        return f(d, win);
+    }
+
+    abyss vein _x_close(d: stone) -> stone {
+        forge f = _p_XCloseDisplay as vein(stone) -> stone;
+        return f(d);
+    }
+
+    abyss vein _egl_destroy_surface(dpy: stone, s: stone) -> stone {
+        forge f = _p_eglDestroySurface as vein(stone, stone) -> stone;
+        return f(dpy, s);
+    }
+
+    abyss vein _egl_destroy_context(dpy: stone, c: stone) -> stone {
+        forge f = _p_eglDestroyContext as vein(stone, stone) -> stone;
+        return f(dpy, c);
+    }
+
+    abyss vein _egl_terminate(dpy: stone) -> stone {
+        forge f = _p_eglTerminate as vein(stone) -> stone;
+        return f(dpy);
+    }
+
+    // ------------------------------------------------------------------
+    // Shaders e programa padrao
+    // ------------------------------------------------------------------
+
+    // Vertice: a_pos (vec2, NDC), a_uv (vec2), a_col (vec4). 32 bytes.
+    forge _VS: obsidian = "#version 300 es\nlayout(location = 0) in vec2 a_pos;\nlayout(location = 1) in vec2 a_uv;\nlayout(location = 2) in vec4 a_col;\nout vec2 v_uv;\nout vec4 v_col;\nvoid main() {\n    gl_Position = vec4(a_pos, 0.0, 1.0);\n    v_uv = a_uv;\n    v_col = a_col;\n}\n";
+    forge _FS: obsidian = "#version 300 es\nprecision mediump float;\nin vec2 v_uv;\nin vec4 v_col;\nuniform sampler2D u_tex;\nout vec4 o_cor;\nvoid main() {\n    o_cor = texture(u_tex, v_uv) * v_col;\n}\n";
+
+    // Compila um shader; 0 = erro (texto em crack())
+    vein _compile(kind: stone, src: obsidian) -> stone {
+        forge sh = 0;
+        forge ok = 0;
+        abyss {
+            sh = _gl_create_shader(kind);
+            forge cell = ofs_alloc(16);
+            _w64(cell as stone, 0, src as stone);
+            _gl_shader_source(sh, 1, cell as stone, 0);
+            _gl_compile_shader(sh);
+            _gl_get_shader_iv(sh, GL_COMPILE_STATUS, _tmp);
+            ok = _r32(_tmp, 0);
+            if (ok == 0) {
+                _gl_get_shader_iv(sh, GL_INFO_LOG_LENGTH, _tmp);
+                forge n = _r32(_tmp, 0);
+                forge buf = ofs_alloc(n + 16);
+                _gl_get_shader_log(sh, n + 16, _tmp + 8, buf as stone);
+                _crack = buf as obsidian;
+            }
+            ofs_free(cell);
+        }
+        if (ok == 0) { return 0; }
+        return sh;
+    }
+
+    // Programa a partir de fonte de vertice e fragmento; 0 = erro (crack())
+    vein shader(vs: obsidian, fs: obsidian) -> stone {
+        if (!_ok) {
+            _crack = "gpu: sem contexto GLES";
+            return 0;
+        }
+        forge a = _compile(GL_VERTEX_SHADER, vs);
+        if (a == 0) { return 0; }
+        forge b = _compile(GL_FRAGMENT_SHADER, fs);
+        if (b == 0) { return 0; }
+        forge p = 0;
+        forge ok = 0;
+        abyss {
+            p = _gl_create_program();
+            _gl_attach_shader(p, a);
+            _gl_attach_shader(p, b);
+            _gl_link_program(p);
+            _gl_get_program_iv(p, GL_LINK_STATUS, _tmp);
+            ok = _r32(_tmp, 0);
+            if (ok == 0) {
+                _gl_get_program_iv(p, GL_INFO_LOG_LENGTH, _tmp);
+                forge n = _r32(_tmp, 0);
+                forge buf = ofs_alloc(n + 16);
+                _gl_get_program_log(p, n + 16, _tmp + 8, buf as stone);
+                _crack = buf as obsidian;
+            }
+        }
+        if (ok == 0) { return 0; }
+        return p;
+    }
+
+    vein crack() -> obsidian { return _crack; }
+
+    vein use_shader(p0: stone) -> void {
+        forge p = p0;
+        if (p == 0) { p = _prog; }
+        flush();
+        if (p == _cur_prog) { return; }
+        _cur_prog = p;
+        abyss { _gl_use_program(p); }
+    }
+
+    // ------------------------------------------------------------------
+    // Texturas
+    // ------------------------------------------------------------------
+
+    vein _new_tex(w: stone, h: stone, data: stone, swz: bool) -> stone {
+        forge name = 0;
+        abyss {
+            _gl_gen_textures(1, _tmp);
+            name = _r32(_tmp, 0);
+            _gl_bind_texture(GL_TEXTURE_2D, name);
+            _gl_pixel_store(GL_UNPACK_ALIGNMENT, 1);
+            _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            if (swz) {
+                // memoria BGRA (0xAARRGGBB little-endian): R <- canal B, B <- canal R
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+            }
+            _gl_tex_image(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        }
+        ofs_array_push(_tex_name, name);
+        ofs_array_push(_tex_w, w);
+        ofs_array_push(_tex_h, h);
+        return ofs_array_len(_tex_name);
+    }
+
+    // Textura nova a partir de pixels 0xAARRGGBB (u32, linha 0 = topo)
+    vein texture_pixels(w: stone, h: stone, pixels: stone) -> stone {
+        if (!_ok) { return 0; }
+        flush();
+        return _new_tex(w, h, pixels, true);
+    }
+
+    // Textura nova a partir de um canvas (buffer, largura, altura, ordem RGBA do canvas)
+    vein texture_canvas(w: stone, h: stone, pixels: stone, rgba_order: bool) -> stone {
+        if (!_ok) { return 0; }
+        flush();
+        return _new_tex(w, h, pixels, !rgba_order);
+    }
+
+    // Atualiza uma textura existente com o mesmo tamanho (glTexSubImage2D)
+    vein texture_update(tex: stone, pixels: stone) -> void {
+        if (!_ok || tex < 1) { return; }
+        flush();
+        forge name = ofs_array_get(_tex_name, tex - 1);
+        abyss {
+            _gl_bind_texture(GL_TEXTURE_2D, name);
+            _gl_pixel_store(GL_UNPACK_ALIGNMENT, 1);
+            _gl_tex_sub_image(GL_TEXTURE_2D, 0, 0, 0, ofs_array_get(_tex_w, tex - 1), ofs_array_get(_tex_h, tex - 1), GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        }
+    }
+
+    vein tex_width(tex: stone) -> stone {
+        if (tex < 1 || tex > ofs_array_len(_tex_w)) { return 0; }
+        return ofs_array_get(_tex_w, tex - 1);
+    }
+
+    vein tex_height(tex: stone) -> stone {
+        if (tex < 1 || tex > ofs_array_len(_tex_h)) { return 0; }
+        return ofs_array_get(_tex_h, tex - 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Lote de vertices (sprites e triangulos): uma chamada por textura
+    // ------------------------------------------------------------------
+
+    // Envia o lote acumulado (uma glDrawArrays)
+    vein flush() -> void {
+        if (!_ok || _vcount == 0) { return; }
+        forge name = 0;
+        if (_cur_tex >= 1) { name = ofs_array_get(_tex_name, _cur_tex - 1); }
+        abyss {
+            _gl_bind_texture(GL_TEXTURE_2D, name);
+            _gl_buffer_data(GL_ARRAY_BUFFER, _vcount * VERT_FLOATS * 4, _vbuf, GL_STREAM_DRAW);
+            _gl_draw_arrays(GL_TRIANGLES, 0, _vcount);
+        }
+        _draws = _draws + 1;
+        _vcount = 0;
+    }
+
+    // Um vertice: posicao em pixels da janela (origem no topo), uv e cor (0..1)
+    vein _vert(x: crystal, y: crystal, u: crystal, v: crystal, r: crystal, g: crystal, b: crystal, a: crystal) -> void {
+        forge nx = (x * 2.0 / (_w as crystal)) - 1.0;
+        forge ny = 1.0 - (y * 2.0 / (_h as crystal));
+        abyss {
+            _wf(_vbuf, _vcount * VERT_FLOATS + 0, nx as f32);
+            _wf(_vbuf, _vcount * VERT_FLOATS + 1, ny as f32);
+            _wf(_vbuf, _vcount * VERT_FLOATS + 2, u as f32);
+            _wf(_vbuf, _vcount * VERT_FLOATS + 3, v as f32);
+            _wf(_vbuf, _vcount * VERT_FLOATS + 4, r as f32);
+            _wf(_vbuf, _vcount * VERT_FLOATS + 5, g as f32);
+            _wf(_vbuf, _vcount * VERT_FLOATS + 6, b as f32);
+            _wf(_vbuf, _vcount * VERT_FLOATS + 7, a as f32);
+        }
+        _vcount = _vcount + 1;
+    }
+
+    // Reserva espaco para n vertices na textura tex (descarrega se nao couber ou se trocou a textura)
+    vein _reserve(tex: stone, n: stone) -> void {
+        if (tex != _cur_tex || _vcount + n > MAX_QUADS * 6) {
+            flush();
+            _cur_tex = tex;
+        }
+    }
+
+    vein _quad(tex: stone, x0: crystal, y0: crystal, x1: crystal, y1: crystal, x2: crystal, y2: crystal, x3: crystal, y3: crystal, u0: crystal, v0: crystal, u1: crystal, v1: crystal, col: stone) -> void {
+        _reserve(tex, 6);
+        forge r = ((col >> 16) & 255) as crystal / 255.0;
+        forge g = ((col >> 8) & 255) as crystal / 255.0;
+        forge b = (col & 255) as crystal / 255.0;
+        forge a = 1.0;
+        // canto 0 = topo-esquerda, 1 = topo-direita, 2 = base-direita, 3 = base-esquerda
+        _vert(x0, y0, u0, v0, r, g, b, a);
+        _vert(x1, y1, u1, v0, r, g, b, a);
+        _vert(x2, y2, u1, v1, r, g, b, a);
+        _vert(x0, y0, u0, v0, r, g, b, a);
+        _vert(x2, y2, u1, v1, r, g, b, a);
+        _vert(x3, y3, u0, v1, r, g, b, a);
+    }
+
+    // Triangulo colorido em pixels, cor 0xRRGGBB
+    vein triangle(x0: crystal, y0: crystal, x1: crystal, y1: crystal, x2: crystal, y2: crystal, rgb: stone) -> void {
+        if (!_ok) { return; }
+        _reserve(_white, 3);
+        forge r = ((rgb >> 16) & 255) as crystal / 255.0;
+        forge g = ((rgb >> 8) & 255) as crystal / 255.0;
+        forge b = (rgb & 255) as crystal / 255.0;
+        _vert(x0, y0, 0.0, 0.0, r, g, b, 1.0);
+        _vert(x1, y1, 0.0, 0.0, r, g, b, 1.0);
+        _vert(x2, y2, 0.0, 0.0, r, g, b, 1.0);
+    }
+
+    // Retangulo (x, y, w, h em pixels) com a textura inteira esticada (uv 0..1): w e h
+    // independentes, para a escala de render (oal.render_scale) nos dois eixos.
+    vein sprite_rect(tex: stone, x: crystal, y: crystal, w: crystal, h: crystal) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        _quad(tex, x, y, x + w, y, x + w, y + h, x, y + h, 0.0, 0.0, 1.0, 1.0, 16777215);
+    }
+
+    // Filtro de ampliacao da textura: linear = suaviza (como o compositor do Android);
+    // nearest = pixels nitidos (padrao de _new_tex).
+    vein texture_filter(tex: stone, linear: bool) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        flush();
+        forge name = ofs_array_get(_tex_name, tex - 1);
+        abyss {
+            _gl_bind_texture(GL_TEXTURE_2D, name);
+            if (linear) {
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            } else {
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            }
+        }
+    }
+
+    // Muda tamanho e pixels da mesma textura (glTexImage2D no mesmo nome): sem textura nova
+    vein texture_respec(tex: stone, w: stone, h: stone, pixels: stone, rgba_order: bool) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        flush();
+        forge idx = tex - 1;
+        forge name = ofs_array_get(_tex_name, idx);
+        abyss {
+            _gl_bind_texture(GL_TEXTURE_2D, name);
+            _gl_pixel_store(GL_UNPACK_ALIGNMENT, 1);
+            if (rgba_order) {
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
+            } else {
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+                _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+            }
+            _gl_tex_image(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        }
+        ofs_array_set(_tex_w, idx, w);
+        ofs_array_set(_tex_h, idx, h);
+    }
+
+    // Sprite: canto superior-esquerdo em (x, y) antes da escala; gira em torno do centro (graus)
+    vein sprite(tex: stone, x: crystal, y: crystal, escala: crystal, graus: crystal) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        forge tw = (ofs_array_get(_tex_w, tex - 1) as crystal) * escala;
+        forge th = (ofs_array_get(_tex_h, tex - 1) as crystal) * escala;
+        forge hw = tw / 2.0;
+        forge hh = th / 2.0;
+        forge cx = x + hw;
+        forge cy = y + hh;
+        forge rad = graus * 3.14159265358979 / 180.0;
+        forge s = 0.0;
+        forge c = 1.0;
+        abyss {
+            s = sinf(rad as f32) as crystal;
+            c = cosf(rad as f32) as crystal;
+        }
+        // cantos relativos ao centro, girados
+        forge ax = (0.0 - hw) * c - (0.0 - hh) * s;
+        forge ay = (0.0 - hw) * s + (0.0 - hh) * c;
+        forge bx = hw * c - (0.0 - hh) * s;
+        forge by = hw * s + (0.0 - hh) * c;
+        forge dx = hw * c - hh * s;
+        forge dy = hw * s + hh * c;
+        forge ex = (0.0 - hw) * c - hh * s;
+        forge ey = (0.0 - hw) * s + hh * c;
+        _quad(tex, cx + ax, cy + ay, cx + bx, cy + by, cx + dx, cy + dy, cx + ex, cy + ey, 0.0, 0.0, 1.0, 1.0, 16777215);
+    }
+
+    // ------------------------------------------------------------------
+    // Janela e contexto
+    // ------------------------------------------------------------------
+
+    vein _config(surf_type: stone) -> stone {
+        forge attr = _tmp;
+        abyss {
+            _w32(attr, 0, EGL_SURFACE_TYPE);
+            _w32(attr, 1, surf_type);
+            _w32(attr, 2, EGL_RENDERABLE_TYPE);
+            _w32(attr, 3, EGL_OPENGL_ES3_BIT);
+            _w32(attr, 4, EGL_RED_SIZE);
+            _w32(attr, 5, 8);
+            _w32(attr, 6, EGL_GREEN_SIZE);
+            _w32(attr, 7, 8);
+            _w32(attr, 8, EGL_BLUE_SIZE);
+            _w32(attr, 9, 8);
+            _w32(attr, 10, EGL_ALPHA_SIZE);
+            _w32(attr, 11, 8);
+            _w32(attr, 12, EGL_NONE);
+        }
+        return attr;
+    }
+
+    // Cria o contexto GLES3 no display dado e escolhe a configuracao (surf_type: pbuffer ou window)
+    vein _contexto(dpy: stone, surf_type: stone) -> bool {
+        if (dpy == 0) { return false; }
+        forge ok = false;
+        abyss {
+            forge maj = ofs_alloc(16);
+            forge mnr = ofs_alloc(16);
+            if (_egl_initialize(dpy, maj as stone, mnr as stone) == 0) {
+                ofs_free(maj);
+                ofs_free(mnr);
+                _crack = "EGL: eglInitialize falhou";
+                return false;
+            }
+            ofs_free(maj);
+            ofs_free(mnr);
+            _egl_bind_api(EGL_OPENGL_ES_API);
+            forge cfgs = ofs_alloc(32);
+            forge num = ofs_alloc(16);
+            _config(surf_type);
+            _egl_choose_config(dpy, _tmp, cfgs as stone, 1, num as stone);
+            forge n = _r32(num as stone, 0);
+            if (n < 1) {
+                ofs_free(cfgs);
+                ofs_free(num);
+                _crack = "EGL: nenhuma configuracao GLES3";
+                return false;
+            }
+            _cfg = _r64(cfgs as stone, 0);
+            ofs_free(cfgs);
+            ofs_free(num);
+            forge cattr = ofs_alloc(32);
+            _w32(cattr as stone, 0, EGL_CONTEXT_CLIENT_VERSION);
+            _w32(cattr as stone, 1, 3);
+            _w32(cattr as stone, 2, EGL_NONE);
+            _ctx = _egl_create_context(dpy, _cfg, 0, cattr as stone);
+            ofs_free(cattr);
+            if (_ctx == 0) {
+                _crack = "EGL: eglCreateContext falhou";
+                return false;
+            }
+            _dpy = dpy;
+            ok = true;
+        }
+        return ok;
+    }
+
+    // Abre EGL sem janela (surfaceless ou pbuffer), com FBO de 32 bits para desenhar e ler
+    vein _abrir_headless() -> bool {
+        forge dpy = 0;
+        abyss {
+            dpy = _egl_get_platform_display(EGL_PLATFORM_SURFACELESS_MESA, 0, 0);
+        }
+        forge ok = false;
+        abyss {
+            if (dpy != 0 && _contexto(dpy, EGL_PBUFFER_BIT)) { ok = true; }
+            if (!ok) {
+                dpy = _egl_get_display(0);
+                if (dpy != 0 && _contexto(dpy, EGL_PBUFFER_BIT)) { ok = true; }
+            }
+            if (ok) {
+                _egl_make_current(_dpy, 0, 0, _ctx);
+            }
+        }
+        return ok;
+    }
+
+    // Janela ja existente: display e janela nativos (Android: ANativeWindow; X11: Display e Window)
+    vein _abrir_superficie(native_disp: stone, native_win: stone, w: stone, h: stone) -> bool {
+        forge dpy = 0;
+        abyss {
+            if (_p_eglGetPlatformDisplay != 0 && native_disp != 0) {
+                dpy = _egl_get_platform_display(EGL_PLATFORM_X11_KHR, native_disp, 0);
+            }
+            if (dpy == 0) { dpy = _egl_get_display(native_disp); }
+        }
+        if (dpy == 0) {
+            _crack = "EGL: sem display";
+            return false;
+        }
+        forge ok = false;
+        abyss {
+            if (_contexto(dpy, EGL_WINDOW_BIT)) {
+                _surf = _egl_create_window_surface(dpy, _cfg, native_win, 0);
+                if (_surf == 0) {
+                    _crack = "EGL: eglCreateWindowSurface falhou";
+                } else {
+                    if (_egl_make_current(dpy, _surf, _surf, _ctx) != 0) {
+                        ok = true;
+                    } else {
+                        _egl_destroy_surface(dpy, _surf);     // janela nao pode ficar presa
+                        _surf = 0;
+                    }
+                    _egl_swap_interval(dpy, 1);
+                }
+            }
+        }
+        return ok;
+    }
+
+    // Monta o estado comum (shaders, lote, texturas): chamado depois de abrir o contexto
+    vein _iniciar(w: stone, h: stone) -> bool {
+        _w = w;
+        _h = h;
+        _vbuf = _alloc(MAX_QUADS * 6 * VERT_FLOATS * 4);
+        _vcount = 0;
+        _cur_tex = 0;
+        _cur_prog = 0;
+        _draws = 0;
+        forge p = shader(_VS, _FS);
+        if (p == 0) { return false; }
+        _prog = p;
+        abyss {
+            _gl_use_program(p);
+            _gl_viewport(0, 0, w, h);
+            _gl_enable(GL_BLEND);
+            _gl_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            forge vbo = 0;
+            _gl_gen_buffers(1, _tmp);
+            vbo = _r32(_tmp, 0);
+            _gl_bind_buffer(GL_ARRAY_BUFFER, vbo);
+            _gl_enable_attrib(0);
+            _gl_attrib_pointer(0, 2, GL_FLOAT, 0, 32, 0);
+            _gl_enable_attrib(1);
+            _gl_attrib_pointer(1, 2, GL_FLOAT, 0, 32, 8);
+            _gl_enable_attrib(2);
+            _gl_attrib_pointer(2, 4, GL_FLOAT, 0, 32, 16);
+        }
+        // textura 1x1 branca (a cor do triangulo multiplica por ela)
+        forge branco = _alloc(8);
+        abyss { _w32(branco, 0, 4294967295); }
+        _white = _new_tex(1, 1, branco, false);
+        _cur_prog = p;
+        return true;
+    }
+
+    // Abre um contexto sem tela. true = ok (gpu_gles.ok() tambem)
+    vein open_headless(w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        if (!_carregar_libs()) { return false; }
+        if (!_abrir_headless()) { return false; }
+        // FBO (render target) de w x h
+        forge fbo = 0;
+        forge tex = 0;
+        abyss {
+            _gl_gen_textures(1, _tmp);
+            tex = _r32(_tmp, 0);
+            _gl_bind_texture(GL_TEXTURE_2D, tex);
+            _gl_tex_image(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+            _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            _gl_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            _gl_gen_framebuffers(1, _tmp);
+            fbo = _r32(_tmp, 0);
+            _gl_bind_framebuffer(GL_FRAMEBUFFER, fbo);
+            _gl_fb_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        }
+        abyss {
+            if (_gl_check_framebuffer(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                _crack = "GLES: framebuffer incompleto";
+                return false;
+            }
+        }
+        _fbo = fbo;
+        _fbo_tex = tex;
+        _window = false;
+        _ok = true;
+        if (!_iniciar(w, h)) {
+            _ok = false;
+            return false;
+        }
+        return true;
+    }
+
+    // Abre uma janela X11 criada aqui (sem libX11 no link). titulo: texto
+    vein open_window(titulo: obsidian, w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        if (!_carregar_libs()) { return false; }
+        if (!_carregar_x11()) { return false; }
+        abyss {
+            _xdpy = _x_open(0);
+        }
+        if (_xdpy == 0) {
+            _crack = "X11: sem DISPLAY";
+            return false;
+        }
+        forge win = 0;
+        abyss {
+            forge scr = _x_default_screen(_xdpy);
+            win = _x_create_window(_xdpy, _x_root(_xdpy, scr), 0, 0, w, h, 0, 0, 0);
+            _x_store_name(_xdpy, win, titulo);
+            _x_map(_xdpy, win);
+            _x_flush(_xdpy);
+            forge atom = _x_intern_atom(_xdpy, "WM_DELETE_WINDOW", 0);
+            _wm_delete = atom;
+            forge cell = ofs_alloc(16);
+            _w64(cell as stone, 0, atom);
+            _x_set_wm_protocols(_xdpy, win, cell as stone, 1);
+            ofs_free(cell);
+        }
+        _xwin = win;
+        _window = true;
+        _closed = false;
+        abyss {
+            _ev = _alloc(256);
+        }
+        if (!_abrir_superficie(_xdpy, win, w, h)) { return false; }
+        _ok = true;
+        if (!_iniciar(w, h)) {
+            _ok = false;
+            return false;
+        }
+        return true;
+    }
+
+    // Abre um contexto sobre uma janela nativa ja existente (G3: ANativeWindow no Android,
+    // ou Display/Window de outra biblioteca). native_disp = 0 usa o display padrao.
+    vein open_native(native_disp: stone, native_win: stone, w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        if (!_carregar_libs()) { return false; }
+        if (!_abrir_superficie(native_disp, native_win, w, h)) {
+            surface_drop();
+            return false;
+        }
+        _window = true;
+        _closed = false;
+        _ok = true;
+        if (!_iniciar(w, h)) {
+            _ok = false;
+            surface_drop();
+            return false;
+        }
+        return true;
+    }
+
+    // Superficie EGL da janela (Android: ANativeWindow). O contexto e as texturas
+    // ficam vivos; so a superficie sai e volta (pausa, janela destruida, rotacao).
+    // Chamar surface_drop antes de a ANativeWindow sair ou antes de ANativeWindow_lock.
+    vein surface_drop() -> void {
+        if (_surf == 0 || _dpy == 0) { return; }
+        flush();
+        abyss {
+            _egl_make_current(_dpy, 0, 0, 0);
+            _egl_destroy_surface(_dpy, _surf);
+        }
+        _surf = 0;
+    }
+
+    // Cria uma superficie nova sobre native_win (tamanho w x h) e a torna atual com o contexto existente.
+    // false = falhou (a superficie fica desligada; o chamador usa outro caminho).
+    vein surface_attach(native_win: stone, w: stone, h: stone) -> bool {
+        if (!_ok || _dpy == 0 || _ctx == 0 || native_win == 0) { return false; }
+        surface_drop();
+        forge surf: stone = 0;
+        forge good = false;
+        abyss {
+            surf = _egl_create_window_surface(_dpy, _cfg, native_win, 0);
+            if (surf != 0) {
+                if (_egl_make_current(_dpy, surf, surf, _ctx) != 0) {
+                    good = true;
+                } else {
+                    _egl_destroy_surface(_dpy, surf);
+                }
+            }
+        }
+        if (!good) {
+            _crack = "EGL: surface_attach falhou";
+            return false;
+        }
+        _surf = surf;
+        _window = true;
+        _w = w;
+        _h = h;
+        _swap_ok = true;
+        abyss {
+            _egl_swap_interval(_dpy, 1);
+            _gl_viewport(0, 0, w, h);
+        }
+        return true;
+    }
+
+    // true se a superficie esta presa ao contexto (sem superficie, nao ha quadro)
+    vein has_surface() -> bool { return _surf != 0; }
+
+    // false se o ultimo eglSwapBuffers falhou (ex.: contexto perdido): o chamador cai para outro caminho
+    vein swap_ok() -> bool { return _swap_ok; }
+
+    // Le os eventos da janela X11 (fechar). Sem janela, nada.
+    vein _poll() -> void {
+        if (!_window || _xdpy == 0) { return; }
+        forge n = 0;
+        abyss {
+            n = _x_pending(_xdpy);
+        }
+        while (n > 0) {
+            abyss {
+                _x_next_event(_xdpy, _ev);
+                if (_r32(_ev, 0) == X_CLIENT_MESSAGE) {
+                    if (_r64(_ev, 7) == _wm_delete) { _closed = true; }
+                }
+                n = _x_pending(_xdpy);
+            }
+        }
+    }
+
+    // Inicia o quadro. Devolve false quando a janela foi fechada (ou sem contexto).
+    vein begin() -> bool {
+        if (!_ok) { return false; }
+        if (_window) {
+            _poll();
+            if (_closed) { return false; }
+            if (_surf == 0) { return false; }     // janela sem superficie (pausa/rotacao)
+        }
+        _draws = 0;
+        _vcount = 0;
+        abyss {
+            if (_fbo != 0) { _gl_bind_framebuffer(GL_FRAMEBUFFER, _fbo); } else { _gl_bind_framebuffer(GL_FRAMEBUFFER, 0); }
+            _gl_viewport(0, 0, _w, _h);
+        }
+        return true;
+    }
+
+    // Limpa a tela com cor 0xRRGGBB (descarrega antes o lote pendente)
+    vein clear(rgb: stone) -> void {
+        if (!_ok) { return; }
+        flush();
+        forge r = ((rgb >> 16) & 255) as crystal / 255.0;
+        forge g = ((rgb >> 8) & 255) as crystal / 255.0;
+        forge b = (rgb & 255) as crystal / 255.0;
+        abyss {
+            _gl_clear_color(r as f32, g as f32, b as f32, 1.0 as f32);
+            _gl_clear(GL_COLOR_BUFFER_BIT);
+        }
+    }
+
+    // Fecha o quadro: descarrega o lote; janela: eglSwapBuffers; sem janela: glFinish.
+    // Devolve o numero de chamadas de desenho do quadro.
+    vein end() -> stone {
+        if (!_ok) { return 0; }
+        flush();
+        abyss {
+            if (_window) {
+                _swap_ok = (_egl_swap(_dpy, _surf) != 0);
+            } else {
+                _gl_finish();
+            }
+        }
+        return _draws;
+    }
+
+    vein draws() -> stone { return _draws; }
+
+    // RGBA (bytes, linha 0 = base, como o GL devolve) do FBO headless ou do quadro atual.
+    // Escreve w*h*4 bytes em `buf`.
+    vein read_rgba(buf: stone) -> void {
+        if (!_ok) { return; }
+        flush();
+        abyss {
+            if (_fbo != 0) { _gl_bind_framebuffer(GL_FRAMEBUFFER, _fbo); }
+            _gl_pixel_store(GL_PACK_ALIGNMENT, 1);
+            _gl_read_pixels(0, 0, _w, _h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+            if (_fbo != 0) { _gl_bind_framebuffer(GL_FRAMEBUFFER, 0); }
+        }
+    }
+
+    vein width() -> stone { return _w; }
+    vein height() -> stone { return _h; }
+    vein is_window() -> bool { return _window; }
+    vein ok() -> bool { return _ok; }
+
+    // Encerra o contexto e a janela (nao libera as bibliotecas)
+    vein close() -> void {
+        if (!_ok) { return; }
+        flush();
+        abyss {
+            if (_surf != 0) {
+                _egl_make_current(_dpy, 0, 0, 0);
+                _egl_destroy_surface(_dpy, _surf);
+            }
+            if (_ctx != 0) { _egl_destroy_context(_dpy, _ctx); }
+            if (_xdpy != 0) {
+                _x_destroy_window(_xdpy, _xwin);
+                _x_close(_xdpy);
+            }
+        }
+        _ok = false;
+        _surf = 0;
+        _ctx = 0;
+        _xdpy = 0;
+        _xwin = 0;
+        _window = false;
+        _fbo = 0;
+    }
+}

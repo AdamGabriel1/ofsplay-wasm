@@ -1,0 +1,698 @@
+claim rift
+
+// OFS sem libc (roadmap secao 6, L5): rede. Os nomes C que net.ofs e o xenolith chamam
+// (socket, bind, connect, listen, accept, send, recv, setsockopt, getsockname...) vao direto
+// para a syscall (_sd_*). getaddrinfo e freeaddrinfo sao OFS proprio:
+//  - literais IPv4 e IPv6 (com :: e com a forma a.b.c.d no fim);
+//  - localhost (se /etc/hosts nao trouxer);
+//  - /etc/hosts (ou OFS_HOSTS, so para teste);
+//  - DNS por UDP: servidores e opcoes (timeout:N, attempts:N) de /etc/resolv.conf (ou
+//    OFS_RESOLV_CONF, so para teste); consulta A e AAAA; porta 53 (ou OFS_DNS_PORT, so para
+//    teste com servidor falso em 127.0.0.1). Sem busca por sufixo (search/domain) e sem
+//    getnameinfo.
+// Layout do struct addrinfo e do sockaddr: os do glibc (LP64), que sao os que net.ofs le por
+// deslocamento (ai_family +4, ai_socktype +8, ai_protocol +12, ai_addrlen +16, ai_addr +24,
+// ai_next +40). Cada no da lista e um bloco so: o sockaddr vive depois do struct (+48).
+
+// codigos de erro do getaddrinfo (valores do glibc)
+const NL_EAI_NONAME: stone = -2;
+const NL_EAI_AGAIN: stone = -3;
+const NL_EAI_FAMILY: stone = -6;
+const NL_EAI_SERVICE: stone = -8;
+const NL_EAI_ADDRFAMILY: stone = -9;
+const NL_EAI_MEMORY: stone = -10;
+
+forge __sk_seq: stone = 0;
+
+// ---------------------------------------------------------------- syscalls de rede
+vein _sk_ret32(r: stone) -> i32 { return _nl_ret(r) as i32; }
+
+vein socket(domain: i32, type: i32, proto: i32) -> i32 {
+    return _sk_ret32(_sd_socket(domain as stone, type as stone, proto as stone));
+}
+
+vein bind(fd: i32, addr: *stone, len: u32) -> i32 {
+    return _sk_ret32(_sd_bind(fd as stone, _nl_ptr_s(addr), len as stone));
+}
+
+vein connect(fd: i32, addr: *stone, len: u32) -> i32 {
+    return _sk_ret32(_sd_connect(fd as stone, _nl_ptr_s(addr), len as stone));
+}
+
+vein listen(fd: i32, backlog: i32) -> i32 {
+    return _sk_ret32(_sd_listen(fd as stone, backlog as stone));
+}
+
+vein accept(fd: i32, addr: *stone, len: *u32) -> i32 {
+    return _sk_ret32(_sd_accept4(fd as stone, _nl_ptr_s(addr), _nl_pu(len), 0));
+}
+
+vein shutdown(fd: i32, how: i32) -> i32 {
+    return _sk_ret32(_sd_sc6(SYS_shutdown, fd as stone, how as stone, 0, 0, 0, 0));
+}
+
+vein send(fd: i32, buf: *stone, n: stone, flags: i32) -> stone {
+    return _nl_ret(_sd_sendto(fd as stone, _nl_ptr_s(buf), n, flags as stone, 0, 0));
+}
+
+vein recv(fd: i32, buf: *stone, n: stone, flags: i32) -> stone {
+    return _nl_ret(_sd_recvfrom(fd as stone, _nl_ptr_s(buf), n, flags as stone, 0, 0));
+}
+
+vein sendto(fd: i32, buf: *stone, n: stone, flags: i32, addr: *stone, alen: u32) -> stone {
+    return _nl_ret(_sd_sendto(fd as stone, _nl_ptr_s(buf), n, flags as stone, _nl_ptr_s(addr), alen as stone));
+}
+
+vein recvfrom(fd: i32, buf: *stone, n: stone, flags: i32, addr: *stone, alen: *u32) -> stone {
+    return _nl_ret(_sd_recvfrom(fd as stone, _nl_ptr_s(buf), n, flags as stone, _nl_ptr_s(addr), _nl_pu(alen)));
+}
+
+vein setsockopt(fd: i32, level: i32, name: i32, val: *stone, len: u32) -> i32 {
+    return _sk_ret32(_sd_setsockopt(fd as stone, level as stone, name as stone, _nl_ptr_s(val), len as stone));
+}
+
+vein getsockopt(fd: i32, level: i32, name: i32, val: *stone, len: *u32) -> i32 {
+    return _sk_ret32(_sd_sc6(SYS_getsockopt, fd as stone, level as stone, name as stone, _nl_ptr_s(val), _nl_pu(len), 0));
+}
+
+vein getsockname(fd: i32, addr: *stone, len: *u32) -> i32 {
+    return _sk_ret32(_sd_getsockname(fd as stone, _nl_ptr_s(addr), _nl_pu(len)));
+}
+
+vein getpeername(fd: i32, addr: *stone, len: *u32) -> i32 {
+    return _sk_ret32(_sd_sc6(SYS_getpeername, fd as stone, _nl_ptr_s(addr), _nl_pu(len), 0, 0, 0));
+}
+
+// endereco de um *u32 (socklen_t*): o `as` de ponteiro so vale dentro de fracture
+vein _nl_pu(p: *u32) -> stone {
+    forge x: stone = 0;
+    fracture { x = p as stone; }
+    return x;
+}
+
+// ponteiro (ou 0) de um argumento C ja recebido como *stone: o `as` so vale dentro de fracture,
+// e aqui o endereco ja e ponteiro; devolve o mesmo valor como stone
+vein _nl_ptr_s(p: *stone) -> stone {
+    forge x: stone = 0;
+    fracture { x = p as stone; }
+    return x;
+}
+
+// ---------------------------------------------------------------- texto de enderecos
+// IPv4 de (p, n) em out (4 bytes, ordem de rede). 1 se certo, 0 se nao.
+vein _sk_parse_v4(p: stone, n: stone, out: stone) -> stone {
+    forge i: stone = 0;
+    forge k: stone = 0;
+    while (k < 4) {
+        forge v: stone = 0;
+        forge digs: stone = 0;
+        while (i < n && _nl_u8(p + i) >= 48 && _nl_u8(p + i) <= 57) {
+            v = v * 10 + (_nl_u8(p + i) - 48);
+            if (v > 255) { return 0; }
+            digs = digs + 1;
+            i = i + 1;
+        }
+        if (digs == 0) { return 0; }
+        _nl_put_u8(out + k, v);
+        k = k + 1;
+        if (k < 4) {
+            if (i >= n || _nl_u8(p + i) != 46) { return 0; }
+            i = i + 1;
+        }
+    }
+    if (i != n) { return 0; }
+    return 1;
+}
+
+// valor hexadecimal de 1 a 4 digitos, ou -1
+vein _sk_hex(p: stone, n: stone) -> stone {
+    if (n <= 0 || n > 4) { return -1; }
+    forge v: stone = 0;
+    forge i: stone = 0;
+    while (i < n) {
+        forge c = _nl_u8(p + i);
+        forge d: stone = -1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        if (c >= 97 && c <= 102) { d = c - 87; }
+        if (c >= 65 && c <= 70) { d = c - 55; }
+        if (d < 0) { return -1; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+// grupos de 16 bits de um trecho de IPv6 (separado por :) em out, a partir do grupo g0.
+// Um ultimo trecho pode ser IPv4 (2 grupos). Devolve os grupos escritos, ou -1.
+vein _sk_v6_seg(p: stone, n: stone, out: stone, g0: stone, gmax: stone) -> stone {
+    if (n == 0) { return 0; }
+    forge cnt: stone = 0;
+    forge st: stone = 0;
+    forge i: stone = 0;
+    while (i <= n) {
+        if (i == n || _nl_u8(p + i) == 58) {
+            forge len = i - st;
+            if (len <= 0) { return -1; }
+            forge dot = false;
+            forge j: stone = st;
+            while (j < i) {
+                if (_nl_u8(p + j) == 46) { dot = true; }
+                j = j + 1;
+            }
+            if (dot) {
+                if (i != n) { return -1; }
+                if (cnt + 2 > gmax) { return -1; }
+                if (_sk_parse_v4(p + st, len, out + (g0 + cnt) * 2) == 0) { return -1; }
+                cnt = cnt + 2;
+            } else {
+                forge h = _sk_hex(p + st, len);
+                if (h < 0) { return -1; }
+                if (cnt + 1 > gmax) { return -1; }
+                _nl_put_be16(out + (g0 + cnt) * 2, h);
+                cnt = cnt + 1;
+            }
+            st = i + 1;
+        }
+        i = i + 1;
+    }
+    return cnt;
+}
+
+// IPv6 de (p, n) em out (16 bytes). 1 se certo, 0 se nao. Aceita "::" uma vez.
+vein _sk_parse_v6(p: stone, n: stone, out: stone) -> stone {
+    _nl_zero_bytes(out, 16);
+    forge d: stone = -1;
+    forge i: stone = 0;
+    while (i + 1 < n) {
+        if (_nl_u8(p + i) == 58 && _nl_u8(p + i + 1) == 58) {
+            if (d >= 0) { return 0; }
+            d = i;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (d < 0) {
+        if (_sk_v6_seg(p, n, out, 0, 8) == 8) { return 1; }
+    return 0;
+    }
+    forge tmp: stone = calloc(1, 16) as stone;
+    forge l = _sk_v6_seg(p, d, out, 0, 7);
+    forge r = _sk_v6_seg(p + d + 2, n - d - 2, tmp, 0, 7);
+    if (l < 0 || r < 0 || l + r > 7) {
+        free(_nl_ptr(tmp));
+        return 0;
+    }
+    _nl_copy_bytes(out + (8 - r) * 2, tmp, r * 2);
+    free(_nl_ptr(tmp));
+    return 1;
+}
+
+// ---------------------------------------------------------------- lista de enderecos
+// registro de 32 bytes: +0 familia (2 ou 10), +8 o endereco (4 ou 16 bytes)
+const NL_SK_REC: stone = 32;
+const NL_SK_MAX: stone = 128;
+
+vein _sk_add(list: stone, cnt: stone, fam: stone, addr: stone) -> stone {
+    if (cnt >= NL_SK_MAX) { return cnt; }
+    forge r = list + cnt * NL_SK_REC;
+    _nl_put_u64(r, fam);
+    if (fam == 2) { _nl_copy_bytes(r + 8, addr, 4); } else { _nl_copy_bytes(r + 8, addr, 16); }
+    return cnt + 1;
+}
+
+// endereco literal (p, n) -> registro. Devolve a familia (2 ou 10), ou 0 se nao for literal.
+vein _sk_literal(p: stone, n: stone, list: stone, cnt: stone) -> stone {
+    forge tmp: stone = calloc(1, 16) as stone;
+    forge fam: stone = 0;
+    if (_sk_parse_v4(p, n, tmp) == 1) { fam = 2; }
+    else if (_sk_parse_v6(p, n, tmp) == 1) { fam = 10; }
+    forge out = cnt;
+    if (fam != 0) { out = _sk_add(list, cnt, fam, tmp); }
+    free(_nl_ptr(tmp));
+    if (fam == 0) { return -1; }
+    return out;
+}
+
+// ---------------------------------------------------------------- /etc/hosts
+// acrescenta os enderecos de name (n bytes) do arquivo de hosts; devolve a nova contagem
+vein _sk_hosts(name: stone, nn: stone, list: stone, cnt: stone) -> stone {
+    forge lenp: stone = calloc(1, 8) as stone;
+    forge path: obsidian = _nl_env_or_null("OFS_HOSTS");
+    if (path == null) { path = "/etc/hosts"; }
+    forge buf = _nl_read_file(path, _nl_ptr(lenp));
+    forge len = _nl_u64(lenp);
+    forge out = cnt;
+    if (buf != 0) {
+        forge pos: stone = 0;
+        while (pos < len) {
+            forge eol = pos;
+            while (eol < len && _nl_u8(buf + eol) != 10) { eol = eol + 1; }
+            // comentario: # ate o fim da linha
+            forge endt = pos;
+            while (endt < eol && _nl_u8(buf + endt) != 35) { endt = endt + 1; }
+            // primeiro campo: o endereco; depois, os nomes
+            forge t = pos;
+            while (t < endt && (_nl_u8(buf + t) == 32 || _nl_u8(buf + t) == 9)) { t = t + 1; }
+            forge ip0 = t;
+            while (t < endt && _nl_u8(buf + t) != 32 && _nl_u8(buf + t) != 9) { t = t + 1; }
+            forge ipn = t - ip0;
+            if (ipn > 0) {
+                forge tmp: stone = calloc(1, 16) as stone;
+                forge fam: stone = 0;
+                if (_sk_parse_v4(buf + ip0, ipn, tmp) == 1) { fam = 2; }
+                else if (_sk_parse_v6(buf + ip0, ipn, tmp) == 1) { fam = 10; }
+                if (fam != 0) {
+                    forge hit = false;
+                    while (t < endt) {
+                        while (t < endt && (_nl_u8(buf + t) == 32 || _nl_u8(buf + t) == 9)) { t = t + 1; }
+                        forge s0 = t;
+                        while (t < endt && _nl_u8(buf + t) != 32 && _nl_u8(buf + t) != 9) { t = t + 1; }
+                        if (t > s0 && _nl_ieq(buf + s0, t - s0, name, nn)) { hit = true; }
+                    }
+                    if (hit) { out = _sk_add(list, out, fam, tmp); }
+                }
+                free(_nl_ptr(tmp));
+            }
+            pos = eol + 1;
+        }
+        free(_nl_ptr(buf));
+    }
+    free(_nl_ptr(lenp));
+    return out;
+}
+
+// ---------------------------------------------------------------- DNS (UDP)
+// servidores: registro de 64 bytes: +0 familia, +8 tamanho do sockaddr, +16 o sockaddr
+const NL_SK_SRV: stone = 64;
+const NL_SK_NSRV: stone = 3;
+
+// le /etc/resolv.conf (ou OFS_RESOLV_CONF) para srv; devolve os servidores, e em *opt_t/*opt_a
+// timeout e tentativas (padrao glibc: 5 s e 2)
+vein _sk_resolv(srv: stone, opt: stone) -> stone {
+    forge lenp: stone = calloc(1, 8) as stone;
+    forge path: obsidian = _nl_env_or_null("OFS_RESOLV_CONF");
+    if (path == null) { path = "/etc/resolv.conf"; }
+    forge buf = _nl_read_file(path, _nl_ptr(lenp));
+    forge len = _nl_u64(lenp);
+    forge n: stone = 0;
+    _nl_put_u64(opt, 5);
+    _nl_put_u64(opt + 8, 2);
+    forge dport: stone = 53;
+    forge pe: obsidian = _nl_env_or_null("OFS_DNS_PORT");
+    if (pe != null) {
+        forge pl = strlen(pe);
+        forge pv = _nl_dec(pe as stone, pl);
+        if (pv > 0 && pv < 65536) { dport = pv; }
+    }
+    if (buf != 0) {
+        forge pos: stone = 0;
+        while (pos < len) {
+            forge eol = pos;
+            while (eol < len && _nl_u8(buf + eol) != 10) { eol = eol + 1; }
+            forge t = pos;
+            // primeiro token da linha
+            while (t < eol && (_nl_u8(buf + t) == 32 || _nl_u8(buf + t) == 9)) { t = t + 1; }
+            forge k0 = t;
+            while (t < eol && _nl_u8(buf + t) != 32 && _nl_u8(buf + t) != 9) { t = t + 1; }
+            forge kn = t - k0;
+            if (_nl_ieq(buf + k0, kn, "nameserver" as stone, 10) && n < NL_SK_NSRV) {
+                while (t < eol && (_nl_u8(buf + t) == 32 || _nl_u8(buf + t) == 9)) { t = t + 1; }
+                forge a0 = t;
+                while (t < eol && _nl_u8(buf + t) != 32 && _nl_u8(buf + t) != 9 && _nl_u8(buf + t) != 35) { t = t + 1; }
+                forge r = srv + n * NL_SK_SRV;
+                forge tmp: stone = calloc(1, 16) as stone;
+                if (_sk_parse_v4(buf + a0, t - a0, tmp) == 1) {
+                    _nl_put_u64(r, 2);
+                    _nl_put_u64(r + 8, 16);
+                    _nl_zero_bytes(r + 16, 16);
+                    _nl_put_u16(r + 16, 2);
+                    _nl_put_be16(r + 18, dport);
+                    _nl_copy_bytes(r + 20, tmp, 4);
+                    n = n + 1;
+                } else if (_sk_parse_v6(buf + a0, t - a0, tmp) == 1) {
+                    _nl_put_u64(r, 10);
+                    _nl_put_u64(r + 8, 28);
+                    _nl_zero_bytes(r + 16, 28);
+                    _nl_put_u16(r + 16, 10);
+                    _nl_put_be16(r + 18, dport);
+                    _nl_copy_bytes(r + 24, tmp, 16);
+                    n = n + 1;
+                }
+                free(_nl_ptr(tmp));
+            }
+            if (_nl_ieq(buf + k0, kn, "options" as stone, 7)) {
+                while (t < eol) {
+                    while (t < eol && (_nl_u8(buf + t) == 32 || _nl_u8(buf + t) == 9)) { t = t + 1; }
+                    forge o0 = t;
+                    while (t < eol && _nl_u8(buf + t) != 32 && _nl_u8(buf + t) != 9) { t = t + 1; }
+                    forge ol = t - o0;
+                    if (ol > 8 && _nl_ieq(buf + o0, 8, "timeout:" as stone, 8)) {
+                        forge v = _nl_dec(buf + o0 + 8, ol - 8);
+                        if (v >= 1 && v <= 30) { _nl_put_u64(opt, v); }
+                    }
+                    if (ol > 9 && _nl_ieq(buf + o0, 9, "attempts:" as stone, 9)) {
+                        forge v2 = _nl_dec(buf + o0 + 9, ol - 9);
+                        if (v2 >= 1 && v2 <= 5) { _nl_put_u64(opt + 8, v2); }
+                    }
+                }
+            }
+            pos = eol + 1;
+        }
+        free(_nl_ptr(buf));
+    }
+    free(_nl_ptr(lenp));
+    if (n == 0) {
+        // sem nameserver: padrao do glibc, 127.0.0.1
+        forge r0 = srv;
+        _nl_put_u64(r0, 2);
+        _nl_put_u64(r0 + 8, 16);
+        _nl_zero_bytes(r0 + 16, 16);
+        _nl_put_u16(r0 + 16, 2);
+        _nl_put_be16(r0 + 18, dport);
+        _nl_put_u8(r0 + 20, 127);
+        _nl_put_u8(r0 + 23, 1);
+        n = 1;
+    }
+    return n;
+}
+
+// monta a consulta (id, nome em C, tipo) em pkt; devolve o tamanho, ou -1 se o nome for ruim
+vein _sk_build(pkt: stone, id: stone, nm: obsidian, qtype: stone) -> stone {
+    _nl_put_be16(pkt, id);
+    _nl_put_be16(pkt + 2, 256);
+    _nl_put_be16(pkt + 4, 1);
+    _nl_put_be16(pkt + 6, 0);
+    _nl_put_be16(pkt + 8, 0);
+    _nl_put_be16(pkt + 10, 0);
+    forge n = strlen(nm);
+    if (n > 0 && _nl_u8((nm as stone) + n - 1) == 46) { n = n - 1; }
+    forge p: stone = 12;
+    forge st: stone = 0;
+    forge i: stone = 0;
+    while (i <= n) {
+        if (i == n || _nl_u8((nm as stone) + i) == 46) {
+            forge len = i - st;
+            if (len <= 0 || len > 63) { return -1; }
+            _nl_put_u8(pkt + p, len);
+            p = p + 1;
+            _nl_copy_bytes(pkt + p, (nm as stone) + st, len);
+            p = p + len;
+            st = i + 1;
+        }
+        i = i + 1;
+    }
+    _nl_put_u8(pkt + p, 0);
+    p = p + 1;
+    _nl_put_be16(pkt + p, qtype);
+    _nl_put_be16(pkt + p + 2, 1);
+    return p + 4;
+}
+
+// pula um nome (com compressao) em resp a partir de pos; devolve a posicao depois, ou -1
+vein _sk_skip_name(resp: stone, got: stone, pos: stone) -> stone {
+    while (true) {
+        if (pos >= got) { return -1; }
+        forge l = _nl_u8(resp + pos);
+        if (l == 0) { return pos + 1; }
+        if ((l & 192) == 192) { return pos + 2; }
+        pos = pos + 1 + l;
+    }
+    return -1;
+}
+
+// uma consulta a um servidor: envia e espera a resposta com o mesmo id (timeout do socket).
+// Devolve o tamanho da resposta, ou -1 (sem resposta).
+vein _sk_query1(srv: stone, nm: obsidian, qtype: stone, tout: stone, resp: stone, cap: stone) -> stone {
+    forge fam = _nl_u64(srv);
+    forge alen = _nl_u64(srv + 8);
+    forge sa = srv + 16;
+    forge fd = _sd_socket(fam, 2, 0);
+    if (fd < 0) { return -1; }
+    forge tv: stone = calloc(1, 16) as stone;
+    _nl_put_u64(tv, tout);
+    _sd_setsockopt(fd, 1, 20, tv, 16);
+    free(_nl_ptr(tv));
+    __sk_seq = __sk_seq + 1;
+    forge id = (_sd_getpid() * 7919 + __sk_seq * 31 + 1) & 65535;
+    forge pkt: stone = calloc(1, 512) as stone;
+    forge plen = _sk_build(pkt, id, nm, qtype);
+    forge got: stone = -1;
+    if (plen > 0) {
+        _sd_sendto(fd, pkt, plen, 0, sa, alen);
+        while (true) {
+            forge n = _sd_recvfrom(fd, resp, cap, 0, 0, 0);
+            if (n < 0) { break; }
+            if (n >= 12 && _nl_be16(resp) == id) {
+                got = n;
+                break;
+            }
+        }
+    }
+    free(_nl_ptr(pkt));
+    _sd_close(fd);
+    return got;
+}
+
+// consulta A (1) ou AAAA (28) ao primeiro servidor que responde, com as tentativas de opt.
+// Acrescenta os enderecos na lista. Devolve a contagem nova, -1 se nenhum servidor respondeu,
+// ou -2 se respondeu com erro (NXDOMAIN e outros: sem enderecos).
+vein _sk_dns(nm: obsidian, qtype: stone, srv: stone, nsrv: stone, opt: stone, list: stone, cnt: stone) -> stone {
+    forge tout = _nl_u64(opt);
+    forge tries = _nl_u64(opt + 8);
+    forge resp: stone = calloc(1, 4096) as stone;
+    forge res: stone = -1;
+    forge a: stone = 0;
+    while (a < tries && res == -1) {
+        forge s: stone = 0;
+        while (s < nsrv && res == -1) {
+            forge got = _sk_query1(srv + s * NL_SK_SRV, nm, qtype, tout, resp, 4096);
+            if (got >= 0) {
+                if ((_nl_u8(resp + 3) & 15) != 0) {
+                    res = -2;
+                } else {
+                    forge qd = _nl_be16(resp + 4);
+                    forge an = _nl_be16(resp + 6);
+                    forge pos = 12;
+                    forge q: stone = 0;
+                    while (q < qd) {
+                        pos = _sk_skip_name(resp, got, pos);
+                        pos = pos + 4;
+                        q = q + 1;
+                    }
+                    forge k: stone = 0;
+                    forge added: stone = 0;
+                    while (k < an && pos >= 0) {
+                        pos = _sk_skip_name(resp, got, pos);
+                        if (pos < 0 || pos + 10 > got) { break; }
+                        forge typ = _nl_be16(resp + pos);
+                        forge rdl = _nl_be16(resp + pos + 8);
+                        pos = pos + 10;
+                        if (pos + rdl > got) { break; }
+                        if (typ == qtype && qtype == 1 && rdl == 4) {
+                            cnt = _sk_add(list, cnt, 2, resp + pos);
+                            added = added + 1;
+                        }
+                        if (typ == qtype && qtype == 28 && rdl == 16) {
+                            cnt = _sk_add(list, cnt, 10, resp + pos);
+                            added = added + 1;
+                        }
+                        pos = pos + rdl;
+                        k = k + 1;
+                    }
+                    res = -2;
+                    if (added > 0) { res = added; }
+                }
+            }
+            s = s + 1;
+        }
+        a = a + 1;
+    }
+    free(_nl_ptr(resp));
+    if (res == -1) { return -1; }
+    if (res == -2) { return -2; }
+    return cnt;
+}
+
+// ---------------------------------------------------------------- getaddrinfo
+// nomes de servico pequenos (sem /etc/services)
+vein _sk_port(service: obsidian) -> stone {
+    if (service == null) { return 0; }
+    forge n = strlen(service);
+    forge v = _nl_dec(service as stone, n);
+    if (v >= 0) {
+        if (v > 65535) { return -1; }
+        return v;
+    }
+    if (strcmp(service, "http") == 0) { return 80; }
+    if (strcmp(service, "https") == 0) { return 443; }
+    if (strcmp(service, "ftp") == 0) { return 21; }
+    if (strcmp(service, "ssh") == 0) { return 22; }
+    if (strcmp(service, "smtp") == 0) { return 25; }
+    return -1;
+}
+
+vein getaddrinfo(node: obsidian, service: obsidian, hints: *stone, res: *stone) -> i32 {
+    forge flags: stone = 0;
+    forge fam: stone = 0;
+    forge stype: stone = 0;
+    forge proto: stone = 0;
+    if (hints != null) {
+        forge hp = _nl_ptr_s(hints);
+        flags = _nl_u32(hp);
+        fam = _nl_u32(hp + 4);
+        stype = _nl_u32(hp + 8);
+        proto = _nl_u32(hp + 12);
+    }
+    forge port = _sk_port(service);
+    if (port < 0) { return NL_EAI_SERVICE as i32; }
+    if (fam != 0 && fam != 2 && fam != 10) { return NL_EAI_FAMILY as i32; }
+    forge list: stone = calloc(NL_SK_MAX, NL_SK_REC) as stone;
+    forge cnt: stone = 0;
+    forge err: stone = NL_EAI_NONAME;
+    if (node == null) {
+        if ((flags & 1) != 0) {
+            // AI_PASSIVE: 0.0.0.0 e ::
+            forge z: stone = calloc(1, 16) as stone;
+            cnt = _sk_add(list, cnt, 2, z);
+            cnt = _sk_add(list, cnt, 10, z);
+            free(_nl_ptr(z));
+        } else {
+            forge lo: stone = calloc(1, 16) as stone;
+            _nl_put_u8(lo, 127);
+            _nl_put_u8(lo + 3, 1);
+            cnt = _sk_add(list, cnt, 2, lo);
+            _nl_zero_bytes(lo, 16);
+            _nl_put_u8(lo + 15, 1);
+            cnt = _sk_add(list, cnt, 10, lo);
+            free(_nl_ptr(lo));
+        }
+        err = 0;
+    } else {
+        forge nn = strlen(node);
+        forge lit = _sk_literal(node as stone, nn, list, cnt);
+        if (lit >= 0) {
+            cnt = lit;
+            err = 0;
+        } else if ((flags & 4) != 0) {
+            // AI_NUMERICHOST: so literal
+            err = NL_EAI_NONAME;
+        } else {
+            forge hn = nn;
+            if (hn > 0 && _nl_u8((node as stone) + hn - 1) == 46) { hn = hn - 1; }
+            cnt = _sk_hosts(node as stone, hn, list, cnt);
+            if (cnt == 0 && hn == 9 && _nl_ieq(node as stone, 9, "localhost" as stone, 9)) {
+                forge lo2: stone = calloc(1, 16) as stone;
+                _nl_put_u8(lo2, 127);
+                _nl_put_u8(lo2 + 3, 1);
+                cnt = _sk_add(list, cnt, 2, lo2);
+                _nl_zero_bytes(lo2, 16);
+                _nl_put_u8(lo2 + 15, 1);
+                cnt = _sk_add(list, cnt, 10, lo2);
+                free(_nl_ptr(lo2));
+            }
+            if (cnt == 0) {
+                forge nsrv_buf: stone = calloc(NL_SK_NSRV, NL_SK_SRV) as stone;
+                forge opt: stone = calloc(1, 16) as stone;
+                forge nsrv = _sk_resolv(nsrv_buf, opt);
+                forge qn: obsidian = node;
+                forge timeouts: stone = 0;
+                if (fam != 2) {
+                    forge r6 = _sk_dns(qn, 28, nsrv_buf, nsrv, opt, list, cnt);
+                    if (r6 >= 0) { cnt = r6; }
+                    if (r6 == -1) { timeouts = timeouts + 1; }
+                }
+                if (fam != 10) {
+                    forge r4 = _sk_dns(qn, 1, nsrv_buf, nsrv, opt, list, cnt);
+                    if (r4 >= 0) { cnt = r4; }
+                    if (r4 == -1) { timeouts = timeouts + 1; }
+                }
+                if (cnt == 0 && timeouts > 0) { err = NL_EAI_AGAIN; }
+                free(_nl_ptr(nsrv_buf));
+                free(_nl_ptr(opt));
+            }
+            if (cnt > 0) { err = 0; }
+        }
+    }
+    if (cnt == 0) {
+        free(_nl_ptr(list));
+        return err as i32;
+    }
+    // IPv6 antes de IPv4 (ordem de RFC 6724 simplificada); a familia do hints filtra
+    forge head: stone = 0;
+    forge tail: stone = 0;
+    forge pass: stone = 0;
+    while (pass < 2) {
+        forge want: stone = 10;
+        if (pass == 1) { want = 2; }
+        forge i: stone = 0;
+        while (i < cnt) {
+            forge r = list + i * NL_SK_REC;
+            if (_nl_u64(r) == want && (fam == 0 || fam == want)) {
+                        forge tcount: stone = 1;
+                if (stype == 0) { tcount = 2; }
+                forge k: stone = 0;
+                while (k < tcount) {
+                    forge st: stone = stype;
+                    if (stype == 0) {
+                        st = 1;
+                        if (k == 1) { st = 2; }
+                    }
+                    forge pr: stone = proto;
+                    if (pr == 0) {
+                        pr = 0;
+                        if (st == 1) { pr = 6; }
+                        if (st == 2) { pr = 17; }
+                    }
+                    // no unico: struct addrinfo (48) + sockaddr_in6 (28) em bloco de 80
+                    forge nd: stone = calloc(1, 80) as stone;
+                    forge sa = nd + 48;
+                    _nl_put_u32(nd + 4, want);
+                    _nl_put_u32(nd + 8, st);
+                    _nl_put_u32(nd + 12, pr);
+                    if (want == 2) {
+                        _nl_put_u32(nd + 16, 16);
+                        _nl_put_u16(sa, 2);
+                        _nl_put_be16(sa + 2, port);
+                        _nl_copy_bytes(sa + 4, r + 8, 4);
+                    } else {
+                        _nl_put_u32(nd + 16, 28);
+                        _nl_put_u16(sa, 10);
+                        _nl_put_be16(sa + 2, port);
+                        _nl_copy_bytes(sa + 8, r + 8, 16);
+                    }
+                    _nl_put_u64(nd + 24, sa);
+                    if (head == 0) { head = nd; } else { _nl_put_u64(tail + 40, nd); }
+                    tail = nd;
+                    k = k + 1;
+                }
+            }
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+    free(_nl_ptr(list));
+    if (head == 0) { return NL_EAI_ADDRFAMILY as i32; }
+    _nl_put_u64(_nl_ptr_s(res), head);
+    return 0;
+}
+
+vein freeaddrinfo(res: *stone) -> void {
+    forge p: stone = _nl_ptr_s(res);
+    while (p != 0) {
+        forge nx = _nl_u64(p + 40);
+        free(_nl_ptr(p));
+        p = nx;
+    }
+}
+
+vein gai_strerror(code: i32) -> obsidian {
+    forge c: stone = code as stone;
+    if (c == -2) { return "Name or service not known"; }
+    if (c == -3) { return "Temporary failure in name resolution"; }
+    if (c == -8) { return "Servname not supported for ai_socktype"; }
+    if (c == -9) { return "Address family for hostname not supported"; }
+    if (c == -6) { return "ai_family not supported"; }
+    if (c == 0) { return "Success"; }
+    return "Unknown error";
+}

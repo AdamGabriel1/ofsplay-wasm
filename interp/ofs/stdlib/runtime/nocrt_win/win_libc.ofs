@@ -1,0 +1,55 @@
+claim rift
+
+// Funcoes C do runtime que nao sao do sistema direto (roadmap secao 6, L6). As threads (pthread) estao em
+// win_thread.ofs; as travas do printf e do alocador ficam la (SRWLOCK). Processos (system) e
+// bibliotecas (dlopen/dlsym) sobre kernel32: LoadLibraryA, GetProcAddress, CreateProcessW.
+
+rift vein _wl_LoadLibraryA(name: obsidian) -> stone bind "LoadLibraryA" abi c
+rift vein _wl_GetModuleHandleA(name: obsidian) -> stone bind "GetModuleHandleA" abi c
+rift vein _wl_GetProcAddress(h: stone, name: obsidian) -> stone bind "GetProcAddress" abi c
+rift vein _wl_CreateProcessW(app: stone, cmd: stone, pa: stone, ta: stone, inherit: i32, flags: i32, env: stone, cwd: stone, si: stone, pi: stone) -> i32 bind "CreateProcessW" abi c
+rift vein _wl_GetExitCodeProcess(h: stone, code: stone) -> i32 bind "GetExitCodeProcess" abi c
+
+// dlopen(NULL) e o proprio .exe; dlopen(nome) carrega a DLL (LoadLibraryA). dlerror nao guarda o motivo.
+vein dlopen(path: obsidian, flags: stone) -> stone {
+    if (path == null) { return _wl_GetModuleHandleA(0); }
+    return _wl_LoadLibraryA(path);
+}
+
+// dlsym(NULL, nome) procura no .exe e depois no kernel32 (o que ja esta carregado sempre);
+// com handle, na biblioteca (GetProcAddress)
+vein dlsym(handle: stone, name: obsidian) -> stone {
+    if (handle != 0) { return _wl_GetProcAddress(handle, name); }
+    forge a = _wl_GetProcAddress(_wl_GetModuleHandleA(0), name);
+    if (a != 0) { return a; }
+    return _wl_GetProcAddress(_wl_GetModuleHandleA("kernel32.dll"), name);
+}
+
+vein dlerror() -> obsidian {
+    return null;
+}
+
+// system(cmd): roda `cmd /d /s /c "<cmd>"` e espera; devolve o codigo de saida (-1 se nao rodar)
+vein system(cmd: obsidian) -> i32 {
+    forge linha = "cmd.exe /d /s /c \"" + cmd + "\"";
+    forge w = _wf_w(linha);
+    if (w == 0) { return -1; }
+    forge si = _w_zalloc(104);
+    forge pi = _w_zalloc(24);
+    _wf_wr32(si, 104);
+    if (_wl_CreateProcessW(0, w, 0, 0, 0 as i32, 0 as i32, 0, 0, si, pi) == 0) {
+        _wf_free(w); _wf_free(si); _wf_free(pi);
+        return -1;
+    }
+    forge hproc = _wf_rd64(pi);
+    forge hthr = _wf_rd64(pi + 8);
+    _w_CloseHandle(hthr);
+    _w_WaitForSingleObject(hproc, -1 as i32);
+    forge codigo = _w_zalloc(8);
+    _wl_GetExitCodeProcess(hproc, codigo);
+    forge rc = _wf_rd32(codigo);
+    _w_CloseHandle(hproc);
+    _wf_free(w); _wf_free(si); _wf_free(pi); _wf_free(codigo);
+    if (rc >= 2147483648) { return -1; }
+    return rc as i32;
+}

@@ -1,0 +1,394 @@
+// OFS Standard Library — TLS Module (Windows SChannel / secur32.dll)
+// Mesma API do tls.ofs (available, connect, send, send_bytes, recv_all, close,
+// last_error, last_len). Escolhido automaticamente em alvo Windows via attach {tls}.
+
+claim rift, abyss
+
+extern vein LoadLibraryA(name: obsidian) -> stone
+extern vein GetProcAddress(mod: stone, name: obsidian) -> stone
+// o send do Winsock tem outro nome em OFS: `send` e o da API do TLS (vein abaixo)
+rift vein ws_send(fd: stone, buf: obsidian, len: stone, flags: stone) -> stone bind "send" abi c
+extern vein recv(fd: stone, buf: obsidian, len: stone, flags: stone) -> stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein memset(dst: *stone, ch: i32, size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+
+namespace tls {
+    forge last_error: obsidian = "";
+    forge last_len: stone = 0;
+
+    forge _sec_mod: stone = 0;
+    forge _sec_tried: bool = false;
+    forge _p_acq: stone = 0;
+    forge _p_isc: stone = 0;
+    forge _p_qca: stone = 0;
+    forge _p_enc: stone = 0;
+    forge _p_dec: stone = 0;
+    forge _p_del: stone = 0;
+    forge _p_free_cred: stone = 0;
+    forge _p_free_buf: stone = 0;
+
+    abyss vein _load() -> bool {
+        if (_sec_tried) { return _sec_mod != 0 && _p_acq != 0; }
+        _sec_tried = true;
+        _sec_mod = LoadLibraryA("secur32.dll");
+        if (_sec_mod == 0) {
+            last_error = "secur32.dll indisponivel";
+            return false;
+        }
+        _p_acq = GetProcAddress(_sec_mod, "AcquireCredentialsHandleA");
+        _p_isc = GetProcAddress(_sec_mod, "InitializeSecurityContextA");
+        _p_qca = GetProcAddress(_sec_mod, "QueryContextAttributesA");
+        _p_enc = GetProcAddress(_sec_mod, "EncryptMessage");
+        _p_dec = GetProcAddress(_sec_mod, "DecryptMessage");
+        _p_del = GetProcAddress(_sec_mod, "DeleteSecurityContext");
+        _p_free_cred = GetProcAddress(_sec_mod, "FreeCredentialsHandle");
+        _p_free_buf = GetProcAddress(_sec_mod, "FreeContextBuffer");
+        if (_p_acq == 0 || _p_isc == 0 || _p_enc == 0 || _p_dec == 0) {
+            last_error = "simbolos SChannel ausentes em secur32.dll";
+            return false;
+        }
+        return true;
+    }
+
+    vein available() -> bool {
+        return _load();
+    }
+
+    vein _win_i32(v: stone) -> stone {
+        if (v >= 2147483648) { return v - 4294967296; }
+        return v;
+    }
+
+    vein _send_raw(fd: stone, ptr: *stone, n: stone) -> bool {
+        forge off = 0;
+        while (off < n) {
+            fracture {
+                forge w = _win_i32(ws_send(fd, ((ptr as stone) + off) as obsidian, n - off, 0));
+                if (w <= 0) { return false; }
+                off = off + w;
+            }
+        }
+        return true;
+    }
+
+    // SecHandle = 16 bytes; sessao guarda [fd, cred(16), ctx(16), hdr, msg, trl, extra_buf, extra_len, extra_cap]
+    // Offsets em stones (8 bytes):
+    //   0: fd
+    //   1..2: cred (SecHandle, 16 bytes)
+    //   3..4: ctx (CtxtHandle, 16 bytes)
+    //   5: cbHeader
+    //   6: cbMaximumMessage
+    //   7: cbTrailer
+    //   8: extra_ptr
+    //   9: extra_len
+    vein _set_secbuf(sb: *stone, idx: stone, cb: stone, btype: stone, pv: stone) -> void {
+        // SecBuffer (16 bytes Win64): cbBuffer(u32 +0), BufferType(u32 +4), pvBuffer(ptr +8)
+        fracture {
+            forge base = (sb as stone) + idx * 16;
+            *(base as *u32) = cb as u32;
+            *((base + 4) as *u32) = btype as u32;
+            *((base + 8) as *stone) = pv;
+        }
+    }
+
+    vein connect(fd: stone, host: obsidian) -> *stone {
+        last_error = "";
+        if (!_load()) { return null; }
+        abyss {
+            forge sess: *stone = ofs_alloc(80);
+            memset(sess, 0, 80);
+            *sess = fd;
+            forge cred: *stone = fault_step(sess, 1);
+            forge ctx: *stone = fault_step(sess, 3);
+
+            // SCHANNEL_CRED (72 bytes Win64, zerado com dwVersion=4, dwFlags=0)
+            forge sc: *stone = ofs_alloc(72);
+            memset(sc, 0, 72);
+            *(sc as *u32) = 4 as u32;
+
+            forge ts: *stone = ofs_alloc(8);
+            forge f_acq = _p_acq as vein(obsidian, obsidian, stone, *stone, *stone, *stone, *stone, *stone, *stone) -> i32;
+            forge arc = f_acq(null, "Microsoft Unified Security Protocol Provider", 2, null, sc, null, null, cred, ts) as stone;
+            ofs_free(sc);
+            ofs_free(ts);
+            if (arc != 0) {
+                ofs_free(sess);
+                last_error = "AcquireCredentialsHandleA falhou";
+                return null;
+            }
+
+            forge f_isc = _p_isc as vein(*stone, *stone, obsidian, stone, stone, stone, *stone, stone, *stone, *stone, *stone, *stone) -> i32;
+            forge f_fb = _p_free_buf as vein(*stone) -> i32;
+
+            // ISC_REQ_SEQUENCE_DETECT | REPLAY_DETECT | CONFIDENTIALLY | ALLOCATE_MEMORY | STREAM = 0x8101C
+            forge req_flags = 528412;
+            forge out_desc: *stone = ofs_alloc(16);
+            forge out_buf: *stone = ofs_alloc(16);
+            forge in_desc: *stone = ofs_alloc(16);
+            forge in_bufs: *stone = ofs_alloc(32);
+            forge attr_out: *stone = ofs_alloc(8);
+
+            // SecBufferDesc { ulVersion=0, cBuffers, pBuffers }
+            *(out_desc as *u32) = 0 as u32;
+            *((out_desc as stone + 4) as *u32) = 1 as u32;
+            *((out_desc as stone + 8) as *stone) = out_buf as stone;
+            _set_secbuf(out_buf, 0, 0, 2, 0); // SECBUFFER_TOKEN = 2
+
+            forge status = f_isc(cred, null, host, req_flags, 0, 0, null, 0, ctx, out_desc, attr_out, null) as stone;
+
+            forge in_cap = 32768;
+            forge in_raw: *stone = ofs_alloc(in_cap);
+            forge in_len = 0;
+
+            // 0 = SEC_E_OK, 590610 = SEC_I_CONTINUE_NEEDED, -2146893032 = SEC_E_INCOMPLETE_MESSAGE
+            while (status == 590610 || status == (0 - 2146893032) || status == 590612) {
+                forge tok_len = (*((out_buf as stone) as *u32)) as stone;
+                forge tok_ptr = *((out_buf as stone + 8) as *stone);
+                if (tok_len > 0 && tok_ptr != 0) {
+                    forge ok_s = _send_raw(fd, tok_ptr as *stone, tok_len);
+                    f_fb(tok_ptr as *stone);
+                    _set_secbuf(out_buf, 0, 0, 2, 0);
+                    if (!ok_s) {
+                        status = -1;
+                        break;
+                    }
+                }
+                if (status == 0) { break; }
+                if (in_len == 0 || status == (0 - 2146893032)) {
+                    if (in_cap - in_len < 8192) {
+                        forge ncap = in_cap * 2;
+                        forge nb: *stone = ofs_alloc(ncap);
+                        memcpy(nb, in_raw, in_len);
+                        ofs_free(in_raw);
+                        in_raw = nb;
+                        in_cap = ncap;
+                    }
+                    forge got = _win_i32(recv(fd, ((in_raw as stone) + in_len) as obsidian, in_cap - in_len, 0));
+                    if (got <= 0) { status = -1; break; }
+                    in_len = in_len + got;
+                }
+                *(in_desc as *u32) = 0 as u32;
+                *((in_desc as stone + 4) as *u32) = 2 as u32;
+                *((in_desc as stone + 8) as *stone) = in_bufs as stone;
+                _set_secbuf(in_bufs, 0, in_len, 2, in_raw as stone);
+                _set_secbuf(in_bufs, 1, 0, 0, 0);
+
+                _set_secbuf(out_buf, 0, 0, 2, 0);
+                status = f_isc(cred, ctx, host, req_flags, 0, 0, in_desc, 0, ctx, out_desc, attr_out, null) as stone;
+
+                forge ex_type = (*((in_bufs as stone + 20) as *u32)) as stone;
+                forge ex_cb = (*((in_bufs as stone + 16) as *u32)) as stone;
+                if (ex_type == 5 && ex_cb > 0 && ex_cb <= in_len) { // SECBUFFER_EXTRA = 5
+                    forge rem_off = in_len - ex_cb;
+                    memcpy(in_raw, (in_raw as stone + rem_off) as *stone, ex_cb);
+                    in_len = ex_cb;
+                } else if (status != (0 - 2146893032)) {
+                    in_len = 0;
+                }
+            }
+
+            forge rem_tok = (*((out_buf as stone) as *u32)) as stone;
+            forge rem_ptr = *((out_buf as stone + 8) as *stone);
+            if (rem_tok > 0 && rem_ptr != 0) {
+                if (status == 0) { _send_raw(fd, rem_ptr as *stone, rem_tok); }
+                f_fb(rem_ptr as *stone);
+            }
+
+            ofs_free(out_desc);
+            ofs_free(out_buf);
+            ofs_free(in_desc);
+            ofs_free(in_bufs);
+            ofs_free(attr_out);
+
+            if (status != 0) {
+                ofs_free(in_raw);
+                close(sess);
+                last_error = "falha no handshake SChannel";
+                return null;
+            }
+
+            *(fault_step(sess, 8)) = in_raw as stone;
+            *(fault_step(sess, 9)) = in_len;
+
+            // SECPKG_ATTR_STREAM_SIZES = 4 (hdr, trl, maxMsg, cBuf, blockSize u32)
+            forge sizes: *stone = ofs_alloc(24);
+            memset(sizes, 0, 24);
+            if (_p_qca != 0) {
+                forge f_qca = _p_qca as vein(*stone, stone, *stone) -> i32;
+                f_qca(ctx, 4, sizes);
+            }
+            forge cb_hdr = (*((sizes as stone) as *u32)) as stone;
+            forge cb_trl = (*((sizes as stone + 4) as *u32)) as stone;
+            forge cb_max = (*((sizes as stone + 8) as *u32)) as stone;
+            if (cb_max <= 0) { cb_max = 16384; }
+            ofs_free(sizes);
+
+            *(fault_step(sess, 5)) = cb_hdr;
+            *(fault_step(sess, 6)) = cb_max;
+            *(fault_step(sess, 7)) = cb_trl;
+            return sess;
+        }
+    }
+
+    vein send_bytes(ssl: *stone, buf: *stone, len: stone) -> stone {
+        if (ssl == null || buf == null || len <= 0 || _p_enc == 0) { return 0; }
+        abyss {
+            forge fd = *ssl;
+            forge ctx = fault_step(ssl, 3);
+            forge hdr = *(fault_step(ssl, 5));
+            forge maxm = *(fault_step(ssl, 6));
+            forge trl = *(fault_step(ssl, 7));
+            forge f_enc = _p_enc as vein(*stone, stone, *stone, stone) -> i32;
+
+            forge pkt: *stone = ofs_alloc(hdr + maxm + trl);
+            forge sdesc: *stone = ofs_alloc(16);
+            forge sbufs: *stone = ofs_alloc(64);
+            forge off = 0;
+            while (off < len) {
+                forge chunk = len - off;
+                if (chunk > maxm) { chunk = maxm; }
+                memcpy((pkt as stone + hdr) as *stone, (buf as stone + off) as *stone, chunk);
+                *(sdesc as *u32) = 0 as u32;
+                *((sdesc as stone + 4) as *u32) = 4 as u32;
+                *((sdesc as stone + 8) as *stone) = sbufs as stone;
+                _set_secbuf(sbufs, 0, hdr, 7, pkt as stone); // STREAM_HEADER = 7
+                _set_secbuf(sbufs, 1, chunk, 1, (pkt as stone) + hdr); // DATA = 1
+                _set_secbuf(sbufs, 2, trl, 6, (pkt as stone) + hdr + chunk); // STREAM_TRAILER = 6
+                _set_secbuf(sbufs, 3, 0, 0, 0);
+                if (f_enc(ctx, 0, sdesc, 0) != (0 as i32)) {
+                    off = -1;
+                    break;
+                }
+                forge total = ((*(sbufs as *u32)) as stone) + ((*((sbufs as stone + 16) as *u32)) as stone) + ((*((sbufs as stone + 32) as *u32)) as stone);
+                if (!_send_raw(fd, pkt, total)) { off = -1; break; }
+                off = off + chunk;
+            }
+            ofs_free(pkt);
+            ofs_free(sdesc);
+            ofs_free(sbufs);
+            return off;
+        }
+    }
+
+    vein send(ssl: *stone, data: obsidian) -> stone {
+        if (ssl == null) { return 0; }
+        fracture {
+            return send_bytes(ssl, (data as stone) as *stone, ofs_str_len(data));
+        }
+    }
+
+    vein recv_all(ssl: *stone) -> *stone {
+        if (ssl == null || _p_dec == 0) { last_len = 0; return null; }
+        abyss {
+            forge fd = *ssl;
+            forge ctx = fault_step(ssl, 3);
+            forge f_dec = _p_dec as vein(*stone, *stone, stone, *stone) -> i32;
+
+            forge cap = 65536;
+            forge out: *stone = ofs_alloc(cap + 1);
+            forge out_len = 0;
+
+            forge rcap = 65536;
+            forge raw: *stone = *(fault_step(ssl, 8)) as *stone;
+            forge rlen = *(fault_step(ssl, 9));
+            if (raw == null) { raw = ofs_alloc(rcap); rlen = 0; }
+
+            forge sdesc: *stone = ofs_alloc(16);
+            forge sbufs: *stone = ofs_alloc(64);
+            forge seq: *stone = ofs_alloc(8);
+
+            while (true) {
+                if (rlen > 0) {
+                    *(sdesc as *u32) = 0 as u32;
+                    *((sdesc as stone + 4) as *u32) = 4 as u32;
+                    *((sdesc as stone + 8) as *stone) = sbufs as stone;
+                    _set_secbuf(sbufs, 0, rlen, 1, raw as stone);
+                    _set_secbuf(sbufs, 1, 0, 0, 0);
+                    _set_secbuf(sbufs, 2, 0, 0, 0);
+                    _set_secbuf(sbufs, 3, 0, 0, 0);
+                    *(seq as *u32) = 0 as u32;
+                    forge st = f_dec(ctx, sdesc, 0, seq) as stone;
+                    if (st == 0) {
+                        forge bi = 0;
+                        while (bi < 4) {
+                            forge bt = (*((sbufs as stone + bi * 16 + 4) as *u32)) as stone;
+                            forge bc = (*((sbufs as stone + bi * 16) as *u32)) as stone;
+                            forge bp = *((sbufs as stone + bi * 16 + 8) as *stone);
+                            if (bt == 1 && bc > 0 && bp != 0) {
+                                while (cap - out_len < bc + 1) {
+                                    forge ncap = cap * 2;
+                                    forge nb: *stone = ofs_alloc(ncap + 1);
+                                    memcpy(nb, out, out_len);
+                                    ofs_free(out);
+                                    out = nb;
+                                    cap = ncap;
+                                }
+                                memcpy((out as stone + out_len) as *stone, bp as *stone, bc);
+                                out_len = out_len + bc;
+                            }
+                            bi++;
+                        }
+                        forge rem_len = 0;
+                        forge bi2 = 0;
+                        while (bi2 < 4) {
+                            forge bt2 = (*((sbufs as stone + bi2 * 16 + 4) as *u32)) as stone;
+                            forge bc2 = (*((sbufs as stone + bi2 * 16) as *u32)) as stone;
+                            forge bp2 = *((sbufs as stone + bi2 * 16 + 8) as *stone);
+                            if (bt2 == 5 && bc2 > 0 && bp2 != 0) {
+                                memcpy(raw, bp2 as *stone, bc2);
+                                rem_len = bc2;
+                                break;
+                            }
+                            bi2++;
+                        }
+                        rlen = rem_len;
+                        continue;
+                    }
+                    if (st != (0 - 2146893032)) { break; }
+                }
+                if (rcap - rlen < 8192) {
+                    forge nrc = rcap * 2;
+                    forge nrb: *stone = ofs_alloc(nrc);
+                    memcpy(nrb, raw, rlen);
+                    ofs_free(raw);
+                    raw = nrb;
+                    rcap = nrc;
+                }
+                forge got = _win_i32(recv(fd, ((raw as stone) + rlen) as obsidian, rcap - rlen, 0));
+                if (got <= 0) { break; }
+                rlen = rlen + got;
+            }
+            *(fault_step(ssl, 8)) = raw as stone;
+            *(fault_step(ssl, 9)) = rlen;
+            ofs_free(sdesc);
+            ofs_free(sbufs);
+            ofs_free(seq);
+            forge term: *u8 = ((out as stone) + out_len) as *u8;
+            *term = 0 as u8;
+            last_len = out_len;
+            return out;
+        }
+    }
+
+    vein close(ssl: *stone) -> void {
+        if (ssl == null) { return; }
+        abyss {
+            forge cred = fault_step(ssl, 1);
+            forge ctx = fault_step(ssl, 3);
+            forge raw = *(fault_step(ssl, 8));
+            if (_p_del != 0) {
+                forge f_del = _p_del as vein(*stone) -> i32;
+                f_del(ctx);
+            }
+            if (_p_free_cred != 0) {
+                forge f_fc = _p_free_cred as vein(*stone) -> i32;
+                f_fc(cred);
+            }
+            if (raw != 0) { ofs_free(raw as *stone); }
+            ofs_free(ssl);
+        }
+    }
+}

@@ -1,0 +1,823 @@
+// OFS Standard Library — cocoa_macos: janela nativa do macOS (AppKit), sem -framework
+// Mesma interface publica do x11win/wlwin (ofswin escolhe: OFS_WINDOW=cocoa ou macOS):
+//
+//   cocoa_macos.open("Meu App", 1280, 800)
+//   while (cocoa_macos.is_open()) {
+//       forge ev = cocoa_macos.poll()
+//       while (ev != 0) { ... ev = cocoa_macos.poll() }
+//       cocoa_macos.present(cv)          // cv: Canvas 0xFFRRGGBB (como o XImage)
+//       cocoa_macos.sleep_ms(8)
+//   }
+//
+// Como funciona:
+//   - AppKit, libobjc e CoreGraphics/CoreFoundation sao abertos com dlopen e os
+//     simbolos saem por dlsym (sem -framework e sem -lobjc no link). Num Linux
+//     isso so falha se alguem chamar a janela; o modulo compila e carrega.
+//   - Cada mensagem Objective-C e uma chamada tipada de objc_msgSend (cast de
+//     endereco para `vein(...)`, dentro de abyss), como o desktop_windows faz com
+//     GetProcAddress. So ha argumentos inteiros, ponteiros, `obsidian` e `crystal`.
+//   - Structs (NSRect, NSPoint) nao cruzam a fronteira por valor: a janela e criada
+//     por NSInvocation, e posicao/tamanho saem de NSValue (valueForKey:/getValue:).
+//     Motivo: a ABI de struct por valor do Rift vale para `extern`/`rift vein`
+//     declarados pelo nome (llvmgen, cabi_has_c). objc_msgSend e chamado pelo
+//     endereco de dlsym (cast para `vein(...)`), que nao passa por essa ABI.
+//   - Teclas: ev_key e ev_text saem de um buffer fixo (_txt), sem strdup: nada a
+//     liberar. ev_text vale ate o proximo evento de tecla.
+//   - O Canvas vai para o CALayer da view como CGImage (CFData copia os pixels).
+//
+// Limitacoes desta versao: o titulo e a barra vem do macOS; set_icon e no-op;
+// scale() e sempre 1 (sem HiDPI). O mouse vem em coordenadas da janela, com y
+// medido do topo da area de conteudo (AppKit mede do canto inferior).
+// Nao testado num Mac no momento da escrita: validado pelo job macOS do CI
+// (ver .github/workflows/release.yml, selftest + cocoa_macos_smoke.ofs).
+
+claim rift, abyss
+
+attach {F:canvas.ofs}
+
+extern vein dlopen(path: obsidian, flags: i32) -> *stone
+extern vein dlsym(handle: *stone, name: obsidian) -> *stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein getenv(name: obsidian) -> obsidian
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_len(a: Array) -> stone
+extern vein usleep(us: u32) -> i32
+extern vein clock_gettime(clk: i32, ts: *stone) -> i32
+
+namespace cocoa_macos {
+    // Tipos de evento (iguais aos de x11win e wlwin)
+    forge EV_NONE: stone = 0;
+    forge EV_KEY: stone = 1;
+    forge EV_MOUSE_DOWN: stone = 2;
+    forge EV_MOUSE_UP: stone = 3;
+    forge EV_MOUSE_MOVE: stone = 4;
+    forge EV_WHEEL: stone = 5;
+    forge EV_RESIZE: stone = 6;
+    forge EV_CLOSE: stone = 7;
+    forge EV_EXPOSE: stone = 8;
+    forge EV_LEAVE: stone = 9;
+    // arquivo solto na janela: caminho em ev_text (UTF-8), posicao em ev_x/ev_y; um evento por arquivo
+    forge EV_DROP: stone = 10;
+
+    forge CURSOR_ARROW: stone = 0;
+    forge CURSOR_HAND: stone = 1;
+    forge CURSOR_TEXT: stone = 2;
+
+    // Dados do ultimo evento (mesmos nomes do x11win)
+    forge ev_x: stone = 0;
+    forge ev_y: stone = 0;
+    forge ev_button: stone = 0;
+    forge ev_key: stone = 0;
+    forge ev_text: obsidian = "";
+    forge ev_mods: stone = 0;
+
+    // Simbolos resolvidos por dlsym (0 = ainda nao carregados)
+    forge _ready: bool = false;
+    forge _p_send: stone = 0;
+    forge _p_getcls: stone = 0;
+    forge _p_selreg: stone = 0;
+    forge _p_cgcs: stone = 0;
+    forge _p_cgimg: stone = 0;
+    forge _p_cgprov: stone = 0;
+    forge _p_cfdata: stone = 0;
+    forge _p_cfrel: stone = 0;
+    // runtime do Objective-C para a subclasse que recebe arquivos arrastados (0 = sem drop)
+    forge _p_allocpair: stone = 0;
+    forge _p_regpair: stone = 0;
+    forge _p_addmeth: stone = 0;
+    forge _p_setcls: stone = 0;
+    forge _p_clsof: stone = 0;
+    forge _drops: Array<obsidian> = [];
+    forge _drop_ok: bool = false;
+
+    // Estado da janela
+    forge _open: bool = false;
+    forge _app: stone = 0;
+    forge _win: stone = 0;
+    forge _view: stone = 0;
+    forge _layer: stone = 0;
+    forge _layer_scale: stone = 1;
+    forge _w: stone = 0;         // tamanho entregue ao programa (width/height)
+    forge _h: stone = 0;
+    forge _fw: stone = 0;        // ultimo tamanho medido do conteudo (poll ocioso)
+    forge _fh: stone = 0;
+    forge _mx: stone = 0;
+    forge _my: stone = 0;
+    forge _mode: stone = 0;      // NSString "kCFRunLoopDefaultMode"
+    forge _s_loc: stone = 0;     // NSString "locationInWindow"
+    forge _s_frame: stone = 0;   // NSString "frame"
+    // buffers de memoria crua (alocados uma vez)
+    forge _vb: *stone = null;    // 16 bytes: NSPoint/NSRect lidos por getValue:
+    forge _ts: *stone = null;    // timespec (2 x i64)
+    forge _txt: stone = 0;       // 64 bytes: texto da ultima tecla (ev_text), sem malloc por tecla
+
+    // ── Ponte com o Objective-C (tudo tipado, sem struct por valor) ─────
+    abyss vein _load() -> bool {
+        if (_ready) { return true; }
+        // RTLD_NOW | RTLD_GLOBAL = 10
+        forge appk = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 10);
+        forge objc = dlopen("/usr/lib/libobjc.A.dylib", 10);
+        forge cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 10);
+        forge cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 10);
+        if (appk == null || objc == null || cg == null || cf == null) { return false; }
+        _p_send = dlsym(objc, "objc_msgSend");
+        _p_getcls = dlsym(objc, "objc_getClass");
+        _p_selreg = dlsym(objc, "sel_registerName");
+        _p_cgcs = dlsym(cg, "CGColorSpaceCreateDeviceRGB");
+        _p_cgimg = dlsym(cg, "CGImageCreate");
+        _p_cgprov = dlsym(cg, "CGDataProviderCreateWithCFData");
+        _p_cfdata = dlsym(cf, "CFDataCreate");
+        _p_cfrel = dlsym(cf, "CFRelease");
+        _p_allocpair = dlsym(objc, "objc_allocateClassPair");
+        _p_regpair = dlsym(objc, "objc_registerClassPair");
+        _p_addmeth = dlsym(objc, "class_addMethod");
+        _p_setcls = dlsym(objc, "object_setClass");
+        _p_clsof = dlsym(objc, "object_getClass");
+        if (_p_send == 0 || _p_getcls == 0 || _p_selreg == 0 || _p_cgcs == 0) { return false; }
+        if (_p_cgimg == 0 || _p_cgprov == 0 || _p_cfdata == 0 || _p_cfrel == 0) { return false; }
+        if (_vb == null) { _vb = ofs_alloc(16); }
+        if (_ts == null) { _ts = ofs_alloc(16); }
+        _ready = true;
+        return true;
+    }
+
+    // objc_msgSend(self, sel) -> id/inteiro
+    abyss vein _send0(self: stone, sel: stone) -> stone {
+        forge f = _p_send as vein(stone, stone) -> stone;
+        return f(self, sel);
+    }
+    // objc_msgSend(self, sel, a)
+    abyss vein _send1(self: stone, sel: stone, a: stone) -> stone {
+        forge f = _p_send as vein(stone, stone, stone) -> stone;
+        return f(self, sel, a);
+    }
+    // objc_msgSend(self, sel, a, b)
+    abyss vein _send2(self: stone, sel: stone, a: stone, b: stone) -> stone {
+        forge f = _p_send as vein(stone, stone, stone, stone) -> stone;
+        return f(self, sel, a, b);
+    }
+    // objc_msgSend(self, sel, a, b, c, d): nextEventMatchingMask:untilDate:inMode:dequeue:
+    abyss vein _send4(self: stone, sel: stone, a: stone, b: stone, c: stone, d: stone) -> stone {
+        forge f = _p_send as vein(stone, stone, stone, stone, stone, stone) -> stone;
+        return f(self, sel, a, b, c, d);
+    }
+    // objc_msgSend(self, sel, C-string): stringWithUTF8String:, valueForKey: etc.
+    abyss vein _send1s(self: stone, sel: stone, s: obsidian) -> stone {
+        forge f = _p_send as vein(stone, stone, obsidian) -> stone;
+        return f(self, sel, s);
+    }
+    // objc_msgSend(self, sel) -> double (deltaY, backingScaleFactor, doubleValue)
+    abyss vein _sendf0(self: stone, sel: stone) -> crystal {
+        forge f = _p_send as vein(stone, stone) -> crystal;
+        return f(self, sel);
+    }
+    // objc_msgSend(self, sel, double): numberWithDouble:
+    abyss vein _sendf1(self: stone, sel: stone, x: crystal) -> stone {
+        forge f = _p_send as vein(stone, stone, crystal) -> stone;
+        return f(self, sel, x);
+    }
+    abyss vein _sel(name: obsidian) -> stone {
+        forge f = _p_selreg as vein(obsidian) -> stone;
+        return f(name);
+    }
+    abyss vein _cls(name: obsidian) -> stone {
+        forge f = _p_getcls as vein(obsidian) -> stone;
+        return f(name);
+    }
+    // NSString a partir de texto UTF-8 (autoreleased)
+    abyss vein _nsstr(s: obsidian) -> stone {
+        return _send1s(_cls("NSString"), _sel("stringWithUTF8String:"), s);
+    }
+
+    // Leitura/escrita de memoria crua (buffers de NSRect/NSPoint)
+    abyss vein _put_f64(p: *stone, i: stone, v: crystal) -> void {
+        forge pd: *crystal = p as *crystal;
+        forge q: *crystal = fault_step(pd, i);
+        *q = v;
+    }
+    abyss vein _get_f64(p: *stone, i: stone) -> crystal {
+        forge pd: *crystal = p as *crystal;
+        forge q: *crystal = fault_step(pd, i);
+        return *q;
+    }
+    abyss vein _put_word(p: *stone, i: stone, v: stone) -> void {
+        forge q: *stone = fault_step(p, i);
+        *q = v;
+    }
+    abyss vein _get_word(p: *stone, i: stone) -> stone {
+        forge q: *stone = fault_step(p, i);
+        return *q;
+    }
+
+    // Modificadores do NSEvent -> bits do ofswin (Shift 1, Control 4, Alt 8, Super 64)
+    abyss vein _mods_of(flags: stone) -> stone {
+        forge m = 0;
+        if ((flags & 131072) != 0) { m = m + 1; }     // NSEventModifierFlagShift
+        if ((flags & 262144) != 0) { m = m + 4; }     // NSEventModifierFlagControl
+        if ((flags & 524288) != 0) { m = m + 8; }     // NSEventModifierFlagOption
+        if ((flags & 1048576) != 0) { m = m + 64; }   // NSEventModifierFlagCommand
+        return m;
+    }
+
+    // Le origem e tamanho (NSRect) ou so a origem (NSPoint) de um objeto via NSValue
+    abyss vein _read_frame(obj: stone) -> void {
+        forge v = _send1(obj, _sel("valueForKey:"), _s_frame);
+        _send1(v, _sel("getValue:"), _vb as stone);
+        _fw = _get_f64(_vb, 2) as stone;
+        _fh = _get_f64(_vb, 3) as stone;
+    }
+    // locationInWindow: x e y da janela (origem no canto inferior da area de
+    // conteudo). O y vira do topo usando a altura atual da view, nao _h: durante
+    // um redimensionamento _h so muda no poll ocioso (EV_RESIZE).
+    abyss vein _read_loc(e: stone) -> void {
+        forge v = _send1(e, _sel("valueForKey:"), _s_loc);
+        _send1(v, _sel("getValue:"), _vb as stone);
+        forge x = _get_f64(_vb, 0);
+        forge y = _get_f64(_vb, 1);
+        _read_frame(_view);
+        _mx = x as stone;
+        _my = _fh - (y as stone);
+    }
+
+    // Byte i de um C string (UTF-8 do NSString), sem copiar nada
+    vein _byte_at(p: stone, i: stone) -> stone {
+        forge v: stone = 0;
+        fracture {
+            forge q: *u8 = (p + i) as *u8;
+            v = *q as stone;
+        }
+        return v;
+    }
+    vein _put_byte(buf: stone, off: stone, b: stone) -> void {
+        fracture {
+            forge p: *u8 = (buf + off) as *u8;
+            *p = b as u8;
+        }
+    }
+    // Copia o UTF-8 (ate 63 bytes) para o buffer _txt e devolve o texto
+    vein _utf8_copy(cs: stone) -> obsidian {
+        if (_txt == 0) {
+            fracture { _txt = ofs_alloc(64) as stone; }
+        }
+        forge n: stone = 0;
+        while (n < 63) {
+            forge b = _byte_at(cs, n);
+            if (b == 0) { break; }
+            _put_byte(_txt, n, b);
+            n++;
+        }
+        _put_byte(_txt, n, 0);
+        return _txt as obsidian;
+    }
+
+    // Tecla do macOS (kVK_*) -> keysym X11, que e o que o ofswin entrega em ev_key
+    vein _keysym_of(kc: stone) -> stone {
+        if (kc == 36 || kc == 76) { return 65293; }   // Return / Enter do teclado numerico
+        if (kc == 48) { return 65289; }               // Tab
+        if (kc == 51) { return 65288; }               // Backspace (apagar)
+        if (kc == 53) { return 65307; }               // Esc
+        if (kc == 117) { return 65535; }              // Delete (frente)
+        if (kc == 115) { return 65360; }              // Home
+        if (kc == 119) { return 65367; }              // End
+        if (kc == 116) { return 65365; }              // Page Up
+        if (kc == 121) { return 65366; }              // Page Down
+        if (kc == 123) { return 65361; }              // seta esquerda
+        if (kc == 126) { return 65362; }              // seta cima
+        if (kc == 124) { return 65363; }              // seta direita
+        if (kc == 125) { return 65364; }              // seta baixo
+        if (kc == 122) { return 65470; }              // F1
+        if (kc == 120) { return 65471; }              // F2
+        if (kc == 99) { return 65472; }               // F3
+        if (kc == 118) { return 65473; }              // F4
+        if (kc == 96) { return 65474; }               // F5
+        if (kc == 97) { return 65475; }               // F6
+        if (kc == 98) { return 65476; }               // F7
+        if (kc == 100) { return 65477; }              // F8
+        if (kc == 101) { return 65478; }              // F9
+        if (kc == 109) { return 65479; }              // F10
+        if (kc == 103) { return 65480; }              // F11
+        if (kc == 111) { return 65481; }              // F12
+        return 0;
+    }
+
+    // ── Janela ──────────────────────────────────────────────────────────
+    // NSWindow -initWithContentRect:styleMask:backing:defer: por NSInvocation: o
+    // NSRect vai como 4 doubles no buffer, e o NSInvocation monta a chamada certa
+    // para o processador (registradores no arm64, pilha no x86_64).
+    abyss vein _new_window(w: stone, h: stone) -> stone {
+        forge win_cls = _cls("NSWindow");
+        forge alloc = _send0(win_cls, _sel("alloc"));
+        forge init_sel = _sel("initWithContentRect:styleMask:backing:defer:");
+        forge sig = _send1(win_cls, _sel("instanceMethodSignatureForSelector:"), init_sel);
+        if (sig == 0) { return 0; }
+        forge inv = _send1(_cls("NSInvocation"), _sel("invocationWithMethodSignature:"), sig);
+        _send1(inv, _sel("setTarget:"), alloc);
+        _send1(inv, _sel("setSelector:"), init_sel);
+        forge rect = ofs_alloc(32);
+        _put_f64(rect, 0, 60.0);
+        _put_f64(rect, 1, 40.0);
+        _put_f64(rect, 2, w as crystal);
+        _put_f64(rect, 3, h as crystal);
+        // styleMask: Titled 1 | Closable 2 | Miniaturizable 4 | Resizable 8
+        forge style = ofs_alloc(8);
+        // sem borda: + FullSizeContentView (1 << 15); a barra fica transparente e sem botoes
+        if (_frameless) { _put_word(style, 0, 32783); } else { _put_word(style, 0, 15); }
+        // backing: NSBackingStoreBuffered = 2
+        forge backing = ofs_alloc(8);
+        _put_word(backing, 0, 2);
+        // defer: NO (BOOL, le 1 byte)
+        forge defer_flag = ofs_alloc(8);
+        _put_word(defer_flag, 0, 0);
+        _send2(inv, _sel("setArgument:atIndex:"), rect as stone, 2);
+        _send2(inv, _sel("setArgument:atIndex:"), style as stone, 3);
+        _send2(inv, _sel("setArgument:atIndex:"), backing as stone, 4);
+        _send2(inv, _sel("setArgument:atIndex:"), defer_flag as stone, 5);
+        _send0(inv, _sel("invoke"));
+        forge ret = ofs_alloc(8);
+        _put_word(ret, 0, 0);
+        _send1(inv, _sel("getReturnValue:"), ret as stone);
+        return _get_word(ret, 0);
+    }
+
+    abyss vein _open_impl(title: obsidian, w: stone, h: stone) -> bool {
+        if (!_load()) {
+            echo("[cocoa_macos] AppKit/objc indisponivel (esta maquina nao e macOS?)");
+            return false;
+        }
+        _s_loc = _nsstr("locationInWindow");
+        _s_frame = _nsstr("frame");
+        _mode = _nsstr("kCFRunLoopDefaultMode");
+        _app = _send0(_cls("NSApplication"), _sel("sharedApplication"));
+        // NSApplicationActivationPolicyRegular = 0
+        _send1(_app, _sel("setActivationPolicy:"), 0);
+        _send0(_app, _sel("finishLaunching"));
+        _win = _new_window(w, h);
+        if (_win == 0) {
+            echo("[cocoa_macos] nao criou o NSWindow");
+            return false;
+        }
+        // a janela nao libera a si mesma ao fechar: poll() le isVisible depois
+        _send1(_win, _sel("setReleasedWhenClosed:"), 0);
+        _send1(_win, _sel("setTitle:"), _nsstr(title));
+        if (_frameless) {
+            _send1(_win, _sel("setTitlebarAppearsTransparent:"), 1);
+            _send1(_win, _sel("setTitleVisibility:"), 1);      // NSWindowTitleHidden
+            forge b = 0;
+            while (b < 3) {
+                // fechar, minimizar e zoom: o app desenha os dele
+                forge btn = _send1(_win, _sel("standardWindowButton:"), b);
+                if (btn != 0) { _send1(btn, _sel("setHidden:"), 1); }
+                b++;
+            }
+        }
+        _view = _send0(_win, _sel("contentView"));
+        _drop_setup();
+        _send1(_view, _sel("setWantsLayer:"), 1);
+        _layer = _send0(_view, _sel("layer"));
+        _send1(_win, _sel("makeKeyAndOrderFront:"), 0);
+        _send1(_app, _sel("activateIgnoringOtherApps:"), 1);
+        _w = w;
+        _h = h;
+        _open = true;
+        return true;
+    }
+
+    // ── janela sem borda (barra de titulo do proprio app) ──
+    forge _frameless: bool = false;
+    forge _last_down: stone = 0;      // NSEvent do ultimo clique (para arrastar a janela)
+    vein set_frameless(on: bool) -> void { _frameless = on; }
+
+    abyss vein start_move() -> void {
+        if (_win == 0 || _last_down == 0) { return; }
+        _send1(_win, _sel("performWindowDragWithEvent:"), _last_down);
+    }
+
+    abyss vein minimize() -> void {
+        if (_win != 0) { _send1(_win, _sel("miniaturize:"), 0); }
+    }
+
+    abyss vein is_maximized() -> bool {
+        if (_win == 0) { return false; }
+        return (_send0(_win, _sel("isZoomed")) & 255) != 0;
+    }
+
+    abyss vein toggle_maximize() -> void {
+        if (_win != 0) { _send1(_win, _sel("zoom:"), 0); }
+    }
+
+    vein open(title: obsidian, w: stone, h: stone) -> bool {
+        if (_open) { return true; }
+        abyss {
+            return _open_impl(title, w, h);
+        }
+    }
+
+    vein close() -> void {
+        abyss {
+            if (_win != 0) { _send0(_win, _sel("close")); }
+        }
+        _win = 0;
+        _view = 0;
+        _layer = 0;
+        _open = false;
+    }
+
+    vein is_open() -> bool {
+        return _open;
+    }
+
+    vein width() -> stone {
+        return _w;
+    }
+
+    vein height() -> stone {
+        return _h;
+    }
+
+    // Escala de HiDPI: 1 (a apresentacao e em pixels logicos, como no X11)
+    // DPI: 96 nesta versao (sem HiDPI; ver scale())
+    vein dpi() -> stone {
+        // OFS_DPI forca o valor (ex.: 144 = escala 1,5)
+        forge fd = getenv("OFS_DPI");
+        if (fd != null && ofs_str_len(fd) > 0) {
+            forge n = 0;
+            forge i = 0;
+            while (i < ofs_str_len(fd)) {
+                forge c = ofs_str_char_at(fd, i);
+                if (c >= 48 && c <= 57) { n = n * 10 + (c - 48); }
+                i++;
+            }
+            if (n >= 48 && n <= 960) { return n; }
+        }
+        return 96;
+    }
+
+    // Escala da tela (Retina = 2): pixels por ponto da janela. O programa desenha o canvas
+    // com width()*scale() x height()*scale() pixels; a camada encaixa a imagem nos pontos.
+    abyss vein scale() -> stone {
+        if (!_open || _win == 0) { return 1; }
+        forge f = _sendf0(_win, _sel("backingScaleFactor"));
+        forge s = (f + 0.5) as stone;
+        if (s < 1) { s = 1; }
+        if (s > 4) { s = 4; }
+        if (_layer != 0 && s != _layer_scale) {
+            _sendf1(_layer, _sel("setContentsScale:"), s as crystal);
+            _layer_scale = s;
+        }
+        return s;
+    }
+
+    vein mouse_x() -> stone {
+        return _mx;
+    }
+
+    vein mouse_y() -> stone {
+        return _my;
+    }
+
+    // Tamanho minimo: sem efeito nesta versao (setContentMinSize: recebe NSSize por valor,
+    // que a chamada por endereco do objc_msgSend nao passa; ver o topo do arquivo)
+    // Tamanho minimo do conteudo da janela (pontos). setContentMinSize: recebe NSSize por
+    // valor: dois double, que no x86_64 e no arm64 vao em dois registradores de ponto flutuante.
+    abyss vein set_min_size(w: stone, h: stone) -> void {
+        if (!_open || _win == 0) { return; }
+        forge f = _p_send as vein(stone, stone, crystal, crystal) -> stone;
+        f(_win, _sel("setContentMinSize:"), w as crystal, h as crystal);
+    }
+
+    // copia um C string UTF-8 inteiro para texto OFS novo (a _utf8_copy e so para teclas, 63 bytes)
+    vein _utf8_dup(cs: stone) -> obsidian {
+        forge n: stone = 0;
+        while (_byte_at(cs, n) != 0) { n++; }
+        forge buf: stone = 0;
+        fracture { buf = ofs_alloc(n + 1) as stone; }
+        forge i: stone = 0;
+        while (i < n) {
+            _put_byte(buf, i, _byte_at(cs, i));
+            i++;
+        }
+        _put_byte(buf, n, 0);
+        return buf as obsidian;
+    }
+
+    // Area de transferencia (NSPasteboard geral, tipo public.utf8-plain-text)
+    abyss vein clipboard() -> obsidian {
+        if (_p_send == 0 && !_load()) { return ""; }
+        forge pb = _send0(_cls("NSPasteboard"), _sel("generalPasteboard"));
+        if (pb == 0) { return ""; }
+        forge st = _send1(pb, _sel("stringForType:"), _nsstr("public.utf8-plain-text"));
+        if (st == 0) { return ""; }
+        forge cs = _send0(st, _sel("UTF8String"));
+        if (cs == 0) { return ""; }
+        return _utf8_dup(cs);
+    }
+
+    abyss vein set_clipboard(t: obsidian) -> bool {
+        if (_p_send == 0 && !_load()) { return false; }
+        forge pb = _send0(_cls("NSPasteboard"), _sel("generalPasteboard"));
+        if (pb == 0) { return false; }
+        _send0(pb, _sel("clearContents"));
+        forge ok = _send2(pb, _sel("setString:forType:"), _nsstr(t), _nsstr("public.utf8-plain-text"));
+        return (ok & 255) != 0;
+    }
+
+    vein set_title(t: obsidian) -> void {
+        if (!_open) { return; }
+        abyss {
+            _send1(_win, _sel("setTitle:"), _nsstr(t));
+        }
+    }
+
+    // NSCursor (seta, mao ou I-beam) vale ate o mouse sair da janela
+    vein set_cursor(kind: stone) -> void {
+        if (!_open) { return; }
+        abyss {
+            forge cur: stone = 0;
+            if (kind == CURSOR_HAND) {
+                cur = _send0(_cls("NSCursor"), _sel("pointingHandCursor"));
+            } else if (kind == CURSOR_TEXT) {
+                cur = _send0(_cls("NSCursor"), _sel("IBeamCursor"));
+            } else {
+                cur = _send0(_cls("NSCursor"), _sel("arrowCursor"));
+            }
+            _send0(cur, _sel("set"));
+        }
+    }
+
+    // Sem efeito nesta versao (o icone e o do app no Dock)
+    vein set_icon(icon: Canvas) -> void {
+    }
+
+    // Quem desenha a barra de titulo: a janela do macOS
+    vein decor() -> obsidian {
+        return "wm";
+    }
+
+    // Sempre falso: a apresentacao copia os pixels (CFData) para o CALayer
+    vein shm_active() -> bool {
+        return false;
+    }
+
+    // ── Tempo e espera ───────────────────────────────────────────────────
+    vein now_ms() -> stone {
+        // CLOCK_MONOTONIC no macOS e 6 (no Linux e 1)
+        abyss {
+            clock_gettime(6, _ts);
+            forge sec = _get_word(_ts, 0);
+            forge nsec = _get_word(_ts, 1);
+            return sec * 1000 + nsec / 1000000;
+        }
+    }
+
+    vein sleep_ms(ms: stone) -> void {
+        usleep(ms * 1000);
+    }
+
+    // ── Apresentacao ─────────────────────────────────────────────────────
+    // Canvas: u32 0xFFRRGGBB por pixel (bytes B,G,R,FF em memoria). CGImage XRGB8888
+    // em little-endian: kCGBitmapByteOrder32Little (2 << 12) | kCGImageAlphaNoneSkipFirst (6)
+    vein present(cv: Canvas) -> void {
+        if (!_open || _layer == 0) { return; }
+        abyss {
+            forge w = cv.width;
+            forge h = cv.height;
+            if (w <= 0 || h <= 0 || cv.buffer == null) { return; }
+            // CFDataCreate copia os pixels: a janela nao guarda o buffer do canvas
+            forge data = _send_cfdata(cv.buffer as stone, w * h * 4);
+            forge prov = _send_cgprov(data);
+            forge cs = _send_cgcs();
+            forge img = _send_cgimg(w, h, cs, prov);
+            _send1(_layer, _sel("setContents:"), img);
+            _cfrel(img);
+            _cfrel(prov);
+            _cfrel(cs);
+            _cfrel(data);
+        }
+    }
+
+    abyss vein _send_cfdata(bytes: stone, n: stone) -> stone {
+        forge f = _p_cfdata as vein(stone, stone, stone) -> stone;
+        return f(0, bytes, n);
+    }
+    abyss vein _send_cgprov(data: stone) -> stone {
+        forge f = _p_cgprov as vein(stone) -> stone;
+        return f(data);
+    }
+    abyss vein _send_cgcs() -> stone {
+        forge f = _p_cgcs as vein() -> stone;
+        return f();
+    }
+    abyss vein _send_cgimg(w: stone, h: stone, cs: stone, prov: stone) -> stone {
+        forge f = _p_cgimg as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone, stone, stone) -> stone;
+        // width, height, bitsPerComponent 8, bitsPerPixel 32, bytesPerRow, space, bitmapInfo, provider, decode NULL, interpolate NO, intent default
+        return f(w, h, 8, 32, w * 4, cs, 8198, prov, 0, 0, 0);
+    }
+    abyss vein _cfrel(p: stone) -> void {
+        if (p == 0) { return; }
+        forge f = _p_cfrel as vein(stone) -> stone;
+        f(p);
+    }
+
+    // ── Eventos ──────────────────────────────────────────────────────────
+    // Converte um NSEvent no evento do ofswin (EV_*) e preenche ev_*. EV_NONE se nao e util.
+    abyss vein _map(e: stone) -> stone {
+        forge t = _send0(e, _sel("type"));
+        // NSEventType: 1/2 esquerdo, 3/4 direito, 25/26 outros; 5/6/7/27 movimento
+        if (t == 1 || t == 2 || t == 3 || t == 4 || t == 25 || t == 26) {
+            _read_loc(e);
+            ev_x = _mx;
+            ev_y = _my;
+            ev_mods = _mods_of(_send0(e, _sel("modifierFlags")));
+            forge bn = _send0(e, _sel("buttonNumber"));
+            // NSEvent: 0 esquerdo, 1 direito, 2 meio (X11: 1, 3, 2); outros: n + 1
+            if (bn == 0) { ev_button = 1; } else if (bn == 1) { ev_button = 3; } else if (bn == 2) { ev_button = 2; } else { ev_button = bn + 1; }
+            if (t == 1 || t == 3 || t == 25) { return EV_MOUSE_DOWN; }
+            return EV_MOUSE_UP;
+        }
+        if (t == 5 || t == 6 || t == 7 || t == 27) {
+            _read_loc(e);
+            ev_x = _mx;
+            ev_y = _my;
+            ev_mods = _mods_of(_send0(e, _sel("modifierFlags")));
+            return EV_MOUSE_MOVE;
+        }
+        if (t == 22) {
+            // roda: deltaY > 0 = para cima (X11: botao 4 = -1); deltaX > 0 = para a esquerda (botao 6 = -2)
+            forge dy = _sendf0(e, _sel("deltaY"));
+            forge dx = _sendf0(e, _sel("deltaX"));
+            _read_loc(e);
+            ev_x = _mx;
+            ev_y = _my;
+            ev_mods = _mods_of(_send0(e, _sel("modifierFlags")));
+            if (dy > 0.0) { ev_button = -1; return EV_WHEEL; }
+            if (dy < 0.0) { ev_button = 1; return EV_WHEEL; }
+            if (dx > 0.0) { ev_button = -2; return EV_WHEEL; }
+            if (dx < 0.0) { ev_button = 2; return EV_WHEEL; }
+            return EV_NONE;
+        }
+        if (t == 10) {
+            // KeyDown (repeticoes incluidas, como o KeyPress do X11)
+            forge kc = _send0(e, _sel("keyCode")) & 65535;
+            ev_mods = _mods_of(_send0(e, _sel("modifierFlags")));
+            ev_key = _keysym_of(kc);
+            // sem o macOS repetir a tecla: a letra base (Ctrl+S entrega 's', como no X11)
+            if (ev_key == 0) {
+                forge base = _send0(e, _sel("charactersIgnoringModifiers"));
+                if (base != 0) {
+                    forge bc = _send0(base, _sel("UTF8String"));
+                    if (bc != 0) {
+                        forge c1 = _byte_at(bc, 0);
+                        if (c1 >= 32 && c1 < 127) { ev_key = c1; }
+                    }
+                }
+            }
+            // texto digitado: nao com Ctrl ou Cmd, e nao as teclas de funcao (U+E000..U+FFFF)
+            ev_text = "";
+            forge tp = _send0(e, _sel("characters"));
+            if (tp != 0 && (ev_mods & 68) == 0) {
+                forge cs = _send0(tp, _sel("UTF8String"));
+                if (cs != 0) {
+                    forge c0 = _byte_at(cs, 0);
+                    if (c0 >= 32 && c0 != 127 && c0 < 238) { ev_text = _utf8_copy(cs); }
+                }
+            }
+            if (ev_key == 0 && ofs_str_len(ev_text) == 0) { return EV_NONE; }
+            return EV_KEY;
+        }
+        if (t == 9) {
+            _mx = 0 - 1;
+            _my = 0 - 1;
+            return EV_LEAVE;
+        }
+        return EV_NONE;
+    }
+
+    // ── Arrastar e soltar arquivos ──────────────────────────────────────
+    // A view de conteudo ganha uma subclasse criada em tempo de execucao (OFSDropView) com
+    // draggingEntered:/draggingUpdated: (aceita como copia) e performDragOperation: (le os
+    // NSURL de arquivo do pasteboard do arrasto). Qualquer passo que falhe deixa a janela
+    // como estava, so sem drop.
+    abyss vein _dnd_entered(self: stone, cmd: stone, info: stone) -> stone {
+        return 1;   // NSDragOperationCopy
+    }
+
+    abyss vein _dnd_perform(self: stone, cmd: stone, info: stone) -> stone {
+        forge pb = _send0(info, _sel("draggingPasteboard"));
+        if (pb == 0) { return 0; }
+        forge classes = _send1(_cls("NSArray"), _sel("arrayWithObject:"), _cls("NSURL"));
+        forge arr = _send2(pb, _sel("readObjectsForClasses:options:"), classes, 0);
+        if (arr == 0) { return 0; }
+        forge n = _send0(arr, _sel("count"));
+        forge i = 0;
+        while (i < n) {
+            forge url = _send1(arr, _sel("objectAtIndex:"), i);
+            if (url != 0 && (_send0(url, _sel("isFileURL")) & 255) != 0) {
+                forge path = _send0(url, _sel("path"));
+                if (path != 0) {
+                    forge cs = _send0(path, _sel("UTF8String"));
+                    if (cs != 0) { ofs_array_push(_drops, _utf8_dup(cs) as stone); }
+                }
+            }
+            i++;
+        }
+        return 1;   // YES
+    }
+
+    abyss vein _drop_setup() -> void {
+        if (_p_allocpair == 0 || _p_regpair == 0 || _p_addmeth == 0 || _p_setcls == 0 || _p_clsof == 0 || _view == 0) { return; }
+        forge f_clsof = _p_clsof as vein(stone) -> stone;
+        forge f_alloc = _p_allocpair as vein(stone, obsidian, stone) -> stone;
+        forge f_reg = _p_regpair as vein(stone) -> void;
+        forge f_add = _p_addmeth as vein(stone, stone, stone, obsidian) -> stone;
+        forge f_set = _p_setcls as vein(stone, stone) -> stone;
+        forge cls = _cls("OFSDropView");
+        if (cls == 0) {
+            forge base = f_clsof(_view);
+            if (base == 0) { return; }
+            cls = f_alloc(base, "OFSDropView", 0);
+            if (cls == 0) { return; }
+            // tipos: NSDragOperation (Q) e BOOL (c), recebendo self, _cmd e o NSDraggingInfo
+            f_add(cls, _sel("draggingEntered:"), fault_addr(_dnd_entered), "Q@:@");
+            f_add(cls, _sel("draggingUpdated:"), fault_addr(_dnd_entered), "Q@:@");
+            f_add(cls, _sel("performDragOperation:"), fault_addr(_dnd_perform), "c@:@");
+            f_reg(cls);
+        }
+        f_set(_view, cls);
+        forge tipos = _send1(_cls("NSArray"), _sel("arrayWithObject:"), _nsstr("public.file-url"));
+        _send1(_view, _sel("registerForDraggedTypes:"), tipos);
+        _drop_ok = f_clsof(_view) == cls;
+    }
+
+    // a janela aceita arquivos arrastados (a subclasse OFSDropView entrou)
+    vein drop_ready() -> bool { return _drop_ok; }
+
+    // primeiro arquivo da fila -> EV_DROP (posicao: a ultima do mouse)
+    vein _next_drop() -> stone {
+        ev_text = ofs_array_get(_drops, 0) as obsidian;
+        ev_x = _mx;
+        ev_y = _my;
+        forge resto: Array<obsidian> = [];
+        forge k = 1;
+        while (k < ofs_array_len(_drops)) {
+            ofs_array_push(resto, ofs_array_get(_drops, k));
+            k++;
+        }
+        _drops = resto;
+        return EV_DROP;
+    }
+
+    // Proximo evento (EV_*) ou EV_NONE. Bombeia a fila do AppKit sem bloquear.
+    vein poll() -> stone {
+        if (!_open) { return EV_NONE; }
+        if (ofs_array_len(_drops) > 0) { return _next_drop(); }
+        abyss {
+            forge n = 0;
+            while (n < 64) {
+                n = n + 1;
+                // NSEventMaskAny = NSUIntegerMax; dequeue YES
+                forge e = _send4(_app, _sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), 0 - 1, _send0(_cls("NSDate"), _sel("distantPast")), _mode, 1);
+                if (e == 0) { break; }
+                _send1(_app, _sel("sendEvent:"), e);
+                forge t = _map(e);
+                if (t == EV_MOUSE_DOWN) { _last_down = e; }
+                if (t != EV_NONE) { return t; }
+                // o sendEvent: pode ter entregue um arrasto (performDragOperation:); se o evento
+                // valia algo, os arquivos saem no proximo poll() (verificado no inicio)
+                if (ofs_array_len(_drops) > 0) { return _next_drop(); }
+            }
+            // fila vazia: fechamento (isVisible cai, mas minimizada nao conta) e tamanho
+            forge vis = _send0(_win, _sel("isVisible")) & 255;
+            forge mini = _send0(_win, _sel("isMiniaturized")) & 255;
+            if (vis == 0 && mini == 0) {
+                _open = false;
+                return EV_CLOSE;
+            }
+            // tamanho medido agora contra o que o programa ja recebeu (_w, _h)
+            _read_frame(_view);
+            if (_fw > 0 && _fh > 0 && (_fw != _w || _fh != _h)) {
+                _w = _fw;
+                _h = _fh;
+                return EV_RESIZE;
+            }
+        }
+        return EV_NONE;
+    }
+
+    // Auto-teste sem janela: NSNumber com double (ida e volta) e NSString (length).
+    // Serve para o CI conferir que as chamadas tipadas batem com o Objective-C.
+    vein selftest() -> bool {
+        if (!_load()) { return false; }
+        abyss {
+            forge num = _sendf1(_cls("NSNumber"), _sel("numberWithDouble:"), 2.5);
+            forge dv = _sendf0(num, _sel("doubleValue"));
+            forge str = _nsstr("abc");
+            forge len = _send0(str, _sel("length"));
+            if (dv != 2.5) { return false; }
+            if (len != 3) { return false; }
+            return true;
+        }
+    }
+}

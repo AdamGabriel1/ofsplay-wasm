@@ -1,0 +1,5 @@
+//! claim rift
+// reserva do xenolith (X4) para android/log.h: so as funcoes que a stdlib usa.
+// Gerada do clang do NDK (android26); nao edite a mao sem refazer a geracao.
+extern vein __system_property_get(a0: obsidian, a1: obsidian) -> i32
+extern vein __android_log_write(a0: i32, a1: obsidian, a2: obsidian) -> i32

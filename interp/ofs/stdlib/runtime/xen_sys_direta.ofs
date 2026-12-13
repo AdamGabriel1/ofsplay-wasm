@@ -1,0 +1,125 @@
+// xen_sys_direta: a via direta do xen_sys (L1) fora do Linux: stubs que devolvem
+// -38 (ENOSYS) e _sd_disponivel() = falso, para o xen_sys ficar na libc. As
+// variantes xen_sys_direta_linux_<arquitetura>.ofs substituem este arquivo no Linux
+// (x86-64 e aarch64); a escolha e a de attach {F:...} (ver docs, variantes).
+claim rift
+
+vein _sd_disponivel() -> bool {
+    return false;
+}
+
+vein _sd_sc6(nr: stone, a1: stone, a2: stone, a3: stone, a4: stone, a5: stone, a6: stone) -> stone {
+    return -38;
+}
+
+vein _sd_read(fd: stone, buf: stone, n: stone) -> stone {
+    return -38;
+}
+
+vein _sd_write(fd: stone, buf: stone, n: stone) -> stone {
+    return -38;
+}
+
+vein _sd_openat(dirfd: stone, path: stone, flags: stone, mode: stone) -> stone {
+    return -38;
+}
+
+vein _sd_close(fd: stone) -> stone {
+    return -38;
+}
+
+vein _sd_lseek(fd: stone, off: stone, whence: stone) -> stone {
+    return -38;
+}
+
+vein _sd_mmap(addr: stone, len: stone, prot: stone, flags: stone, fd: stone, off: stone) -> stone {
+    return -38;
+}
+
+vein _sd_munmap(addr: stone, len: stone) -> stone {
+    return -38;
+}
+
+vein _sd_clock_gettime(clk: stone, ts: stone) -> stone {
+    return -38;
+}
+
+vein _sd_nanosleep(req: stone, rem: stone) -> stone {
+    return -38;
+}
+
+vein _sd_exit_group(code: stone) -> stone {
+    return -38;
+}
+
+vein _sd_getrandom(buf: stone, n: stone, flags: stone) -> stone {
+    return -38;
+}
+
+vein _sd_socket(domain: stone, type: stone, proto: stone) -> stone {
+    return -38;
+}
+
+vein _sd_connect(fd: stone, addr: stone, len: stone) -> stone {
+    return -38;
+}
+
+vein _sd_bind(fd: stone, addr: stone, len: stone) -> stone {
+    return -38;
+}
+
+vein _sd_listen(fd: stone, backlog: stone) -> stone {
+    return -38;
+}
+
+vein _sd_accept4(fd: stone, addr: stone, len: stone, flags: stone) -> stone {
+    return -38;
+}
+
+vein _sd_sendto(fd: stone, buf: stone, n: stone, flags: stone, addr: stone, alen: stone) -> stone {
+    return -38;
+}
+
+vein _sd_recvfrom(fd: stone, buf: stone, n: stone, flags: stone, addr: stone, alen: stone) -> stone {
+    return -38;
+}
+
+vein _sd_setsockopt(fd: stone, level: stone, name: stone, val: stone, len: stone) -> stone {
+    return -38;
+}
+
+vein _sd_getsockname(fd: stone, addr: stone, len: stone) -> stone {
+    return -38;
+}
+
+vein _sd_futex(uaddr: stone, op: stone, val: stone, timeout: stone, uaddr2: stone, val3: stone) -> stone {
+    return -38;
+}
+
+vein _sd_wait4(pid: stone, status: stone, opts: stone, rusage: stone) -> stone {
+    return -38;
+}
+
+vein _sd_execve(path: stone, argv: stone, envp: stone) -> stone {
+    return -38;
+}
+
+vein _sd_pipe2(fds: stone, flags: stone) -> stone {
+    return -38;
+}
+
+vein _sd_dup3(old: stone, new: stone, flags: stone) -> stone {
+    return -38;
+}
+
+vein _sd_fcntl(fd: stone, cmd: stone, arg: stone) -> stone {
+    return -38;
+}
+
+vein _sd_ioctl(fd: stone, req: stone, arg: stone) -> stone {
+    return -38;
+}
+
+vein _sd_getpid() -> stone {
+    return -38;
+}

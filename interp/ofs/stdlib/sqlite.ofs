@@ -1,0 +1,310 @@
+// OFS Standard Library — sqlite: SQLite 3 via dlopen/dlsym (libsqlite3)
+// Nao exige -lsqlite3 no link. Use sqlite.available() para conferir se
+// a biblioteca existe na maquina.
+//
+//   attach {sqlite}
+//   if (sqlite.available()) {
+//       forge db = sqlite.open(":memory:")
+//       sqlite.exec(db, "CREATE TABLE p (id INTEGER, nome TEXT, val REAL);")
+//       forge st = sqlite.prepare(db, "INSERT INTO p VALUES (?, ?, ?);")
+//       sqlite.bind_int(st, 1, 7)
+//       sqlite.bind_text(st, 2, "quartzo")
+//       sqlite.bind_double(st, 3, 2.5)
+//       sqlite.step(st)
+//       sqlite.finalize(st)
+//       sqlite.close(db)
+//   }
+
+claim rift, abyss
+
+// F3: dlsym com o identificador (inteiro) como ponteiro: o `as *stone` so vale dentro de fracture
+vein _sqlite_dl(h: stone, name: obsidian) -> *stone {
+    fracture { return dlsym(h as *stone, name); }
+}
+
+extern vein dlopen(path: obsidian, flags: i32) -> *stone
+extern vein dlsym(handle: *stone, name: obsidian) -> *stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein ofs_str_len(s: obsidian) -> stone
+
+namespace sqlite {
+    forge OK: stone = 0;
+    forge ROW: stone = 100;
+    forge DONE: stone = 101;
+    forge last_error: obsidian = "";
+
+    forge _lib: stone = 0;
+    forge _tried: bool = false;
+    forge _p_open: stone = 0;
+    forge _p_close: stone = 0;
+    forge _p_exec: stone = 0;
+    forge _p_errmsg: stone = 0;
+    forge _p_free: stone = 0;
+    forge _p_prep: stone = 0;
+    forge _p_step: stone = 0;
+    forge _p_reset: stone = 0;
+    forge _p_fin: stone = 0;
+    forge _p_bint64: stone = 0;
+    forge _p_bdbl: stone = 0;
+    forge _p_btxt: stone = 0;
+    forge _p_bnull: stone = 0;
+    forge _p_ccnt: stone = 0;
+    forge _p_cname: stone = 0;
+    forge _p_ctype: stone = 0;
+    forge _p_cint64: stone = 0;
+    forge _p_cdbl: stone = 0;
+    forge _p_ctxt: stone = 0;
+    forge _p_rowid: stone = 0;
+    forge _p_changes: stone = 0;
+
+    abyss vein _load() -> bool {
+        if (_tried) { return _lib != 0 && _p_open != 0; }
+        _tried = true;
+        _lib = dlopen("libsqlite3.so.0", 258);
+        if (_lib == 0) { _lib = dlopen("libsqlite3.so", 258); }
+        if (_lib == 0) { _lib = dlopen("libsqlite3.dylib", 258); }
+        if (_lib == 0) { _lib = dlopen("sqlite3.dll", 258); }
+        if (_lib == 0) {
+            last_error = "libsqlite3 indisponivel nesta maquina";
+            return false;
+        }
+        _p_open = _sqlite_dl(_lib, "sqlite3_open");
+        _p_close = _sqlite_dl(_lib, "sqlite3_close");
+        _p_exec = _sqlite_dl(_lib, "sqlite3_exec");
+        _p_errmsg = _sqlite_dl(_lib, "sqlite3_errmsg");
+        _p_free = _sqlite_dl(_lib, "sqlite3_free");
+        _p_prep = _sqlite_dl(_lib, "sqlite3_prepare_v2");
+        _p_step = _sqlite_dl(_lib, "sqlite3_step");
+        _p_reset = _sqlite_dl(_lib, "sqlite3_reset");
+        _p_fin = _sqlite_dl(_lib, "sqlite3_finalize");
+        _p_bint64 = _sqlite_dl(_lib, "sqlite3_bind_int64");
+        _p_bdbl = _sqlite_dl(_lib, "sqlite3_bind_double");
+        _p_btxt = _sqlite_dl(_lib, "sqlite3_bind_text");
+        _p_bnull = _sqlite_dl(_lib, "sqlite3_bind_null");
+        _p_ccnt = _sqlite_dl(_lib, "sqlite3_column_count");
+        _p_cname = _sqlite_dl(_lib, "sqlite3_column_name");
+        _p_ctype = _sqlite_dl(_lib, "sqlite3_column_type");
+        _p_cint64 = _sqlite_dl(_lib, "sqlite3_column_int64");
+        _p_cdbl = _sqlite_dl(_lib, "sqlite3_column_double");
+        _p_ctxt = _sqlite_dl(_lib, "sqlite3_column_text");
+        _p_rowid = _sqlite_dl(_lib, "sqlite3_last_insert_rowid");
+        _p_changes = _sqlite_dl(_lib, "sqlite3_changes");
+        if (_p_open == 0 || _p_close == 0 || _p_exec == 0 || _p_prep == 0 || _p_step == 0 || _p_fin == 0) {
+            last_error = "simbolos do sqlite3 ausentes";
+            return false;
+        }
+        return true;
+    }
+
+    vein available() -> bool {
+        return _load();
+    }
+
+    vein errmsg(db: *stone) -> obsidian {
+        if (db == null || _p_errmsg == 0) { return last_error; }
+        abyss {
+            forge f = _p_errmsg as vein(*stone) -> obsidian;
+            forge m = f(db);
+            if (m == null) { return ""; }
+            return m;
+        }
+    }
+
+    vein open(path: obsidian) -> *stone {
+        last_error = "";
+        if (!_load()) { return null; }
+        abyss {
+            forge out: *stone = ofs_alloc(8);
+            *out = 0;
+            forge f = _p_open as vein(obsidian, *stone) -> i32;
+            forge rc = f(path, out) as stone;
+            forge db = (*out) as *stone;
+            ofs_free(out);
+            if (rc != OK) {
+                if (db != null) {
+                    last_error = errmsg(db);
+                    close(db);
+                } else {
+                    last_error = "sqlite3_open falhou";
+                }
+                return null;
+            }
+            return db;
+        }
+    }
+
+    vein close(db: *stone) -> void {
+        if (db == null || _p_close == 0) { return; }
+        abyss {
+            forge f = _p_close as vein(*stone) -> i32;
+            f(db);
+        }
+    }
+
+    vein exec(db: *stone, sql: obsidian) -> bool {
+        if (db == null || _p_exec == 0) { return false; }
+        last_error = "";
+        abyss {
+            forge errp: *stone = ofs_alloc(8);
+            *errp = 0;
+            forge f = _p_exec as vein(*stone, obsidian, *stone, *stone, *stone) -> i32;
+            forge rc = f(db, sql, null, null, errp) as stone;
+            forge ep = *errp;
+            ofs_free(errp);
+            if (ep != 0) {
+                last_error = ep as obsidian;
+                if (_p_free != 0) {
+                    forge ff = _p_free as vein(*stone) -> void;
+                    ff(ep as *stone);
+                }
+            } else if (rc != OK) {
+                last_error = errmsg(db);
+            }
+            return rc == OK;
+        }
+    }
+
+    vein prepare(db: *stone, sql: obsidian) -> *stone {
+        if (db == null || _p_prep == 0) { return null; }
+        last_error = "";
+        abyss {
+            forge stmtp: *stone = ofs_alloc(8);
+            *stmtp = 0;
+            forge f = _p_prep as vein(*stone, obsidian, i32, *stone, *stone) -> i32;
+            forge rc = f(db, sql, -1 as i32, stmtp, null) as stone;
+            forge st = (*stmtp) as *stone;
+            ofs_free(stmtp);
+            if (rc != OK) {
+                last_error = errmsg(db);
+                return null;
+            }
+            return st;
+        }
+    }
+
+    vein bind_int(stmt: *stone, idx: stone, val: stone) -> bool {
+        if (stmt == null || _p_bint64 == 0) { return false; }
+        abyss {
+            forge f = _p_bint64 as vein(*stone, i32, stone) -> i32;
+            return (f(stmt, idx as i32, val) as stone) == OK;
+        }
+    }
+
+    vein bind_double(stmt: *stone, idx: stone, val: crystal) -> bool {
+        if (stmt == null || _p_bdbl == 0) { return false; }
+        abyss {
+            forge f = _p_bdbl as vein(*stone, i32, crystal) -> i32;
+            return (f(stmt, idx as i32, val) as stone) == OK;
+        }
+    }
+
+    vein bind_text(stmt: *stone, idx: stone, val: obsidian) -> bool {
+        if (stmt == null || _p_btxt == 0) { return false; }
+        abyss {
+            // SQLITE_TRANSIENT = -1
+            forge f = _p_btxt as vein(*stone, i32, obsidian, i32, stone) -> i32;
+            return (f(stmt, idx as i32, val, ofs_str_len(val) as i32, -1) as stone) == OK;
+        }
+    }
+
+    vein bind_null(stmt: *stone, idx: stone) -> bool {
+        if (stmt == null || _p_bnull == 0) { return false; }
+        abyss {
+            forge f = _p_bnull as vein(*stone, i32) -> i32;
+            return (f(stmt, idx as i32) as stone) == OK;
+        }
+    }
+
+    vein step(stmt: *stone) -> stone {
+        if (stmt == null || _p_step == 0) { return -1; }
+        abyss {
+            forge f = _p_step as vein(*stone) -> i32;
+            return f(stmt) as stone;
+        }
+    }
+
+    vein reset(stmt: *stone) -> stone {
+        if (stmt == null || _p_reset == 0) { return -1; }
+        abyss {
+            forge f = _p_reset as vein(*stone) -> i32;
+            return f(stmt) as stone;
+        }
+    }
+
+    vein finalize(stmt: *stone) -> void {
+        if (stmt == null || _p_fin == 0) { return; }
+        abyss {
+            forge f = _p_fin as vein(*stone) -> i32;
+            f(stmt);
+        }
+    }
+
+    vein col_count(stmt: *stone) -> stone {
+        if (stmt == null || _p_ccnt == 0) { return 0; }
+        abyss {
+            forge f = _p_ccnt as vein(*stone) -> i32;
+            return f(stmt) as stone;
+        }
+    }
+
+    vein col_name(stmt: *stone, i: stone) -> obsidian {
+        if (stmt == null || _p_cname == 0) { return ""; }
+        abyss {
+            forge f = _p_cname as vein(*stone, i32) -> obsidian;
+            forge v = f(stmt, i as i32);
+            if (v == null) { return ""; }
+            return v;
+        }
+    }
+
+    vein col_type(stmt: *stone, i: stone) -> stone {
+        if (stmt == null || _p_ctype == 0) { return 0; }
+        abyss {
+            forge f = _p_ctype as vein(*stone, i32) -> i32;
+            return f(stmt, i as i32) as stone;
+        }
+    }
+
+    vein col_int(stmt: *stone, i: stone) -> stone {
+        if (stmt == null || _p_cint64 == 0) { return 0; }
+        abyss {
+            forge f = _p_cint64 as vein(*stone, i32) -> stone;
+            return f(stmt, i as i32);
+        }
+    }
+
+    vein col_double(stmt: *stone, i: stone) -> crystal {
+        if (stmt == null || _p_cdbl == 0) { return 0.0; }
+        abyss {
+            forge f = _p_cdbl as vein(*stone, i32) -> crystal;
+            return f(stmt, i as i32);
+        }
+    }
+
+    vein col_text(stmt: *stone, i: stone) -> obsidian {
+        if (stmt == null || _p_ctxt == 0) { return ""; }
+        abyss {
+            forge f = _p_ctxt as vein(*stone, i32) -> obsidian;
+            forge v = f(stmt, i as i32);
+            if (v == null) { return ""; }
+            return v;
+        }
+    }
+
+    vein last_insert_rowid(db: *stone) -> stone {
+        if (db == null || _p_rowid == 0) { return 0; }
+        abyss {
+            forge f = _p_rowid as vein(*stone) -> stone;
+            return f(db);
+        }
+    }
+
+    vein changes(db: *stone) -> stone {
+        if (db == null || _p_changes == 0) { return 0; }
+        abyss {
+            forge f = _p_changes as vein(*stone) -> i32;
+            return f(db) as stone;
+        }
+    }
+}

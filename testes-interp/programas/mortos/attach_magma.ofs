@@ -1,0 +1,6 @@
+// attach {magma} puxa dlopen/system: rejeitado (linha 1)
+attach {magma}
+
+core main() {
+    echo(1);
+}

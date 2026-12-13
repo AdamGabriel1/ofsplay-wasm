@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teste do runner OFS</title>
+</head>
+<body>
+  <h1>Runner OFS (WebAssembly)</h1>
+  <pre id="resultado" aria-live="polite">executando...</pre>
+  <script type="module">
+    import { criarRunner } from "./runner.js";
+
+    const saida = document.getElementById("resultado");
+    const casos = {
+      eco: ["teste/ofs_run_mock.wasm", "ola, mundo"],
+      erroCompilacao: ["teste/ofs_run_mock.wasm", "!x"],
+    };
+    const linhas = [];
+
+    function mostra(nome, r) {
+      const resumo = { ...r, saida: r.saida?.slice(0, 80), tamanhoSaida: r.saida?.length };
+      linhas.push(`${nome}: ${JSON.stringify(resumo)}`);
+      saida.textContent = linhas.join("\n");
+    }
+
+    for (const [nome, [url, codigo]] of Object.entries(casos)) {
+      const runner = criarRunner(url);
+      try {
+        mostra(nome, await runner.executar(codigo));
+      } catch (e) {
+        mostra(nome, { erro: String(e) });
+      }
+    }
+  </script>
+</body>
+</html>

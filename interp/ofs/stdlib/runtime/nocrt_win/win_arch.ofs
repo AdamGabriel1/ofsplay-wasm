@@ -1,0 +1,155 @@
+claim abyss, quartz
+
+// Runtime Windows sem C runtime, x86-64 (roadmap secao 6, L6). Partes em asm da arquitetura:
+// memcpy/memmove/memset/strlen e raiz quadrada (os mesmos corpos de nolibc/arch_x86_64.ofs: as
+// constraints sao registradores explicitos, valem para a ABI Win64 sem mudar o asm), trampolins
+// das variadicas (printf/snprintf/sprintf/sscanf) e chamada de comparador (qsort) em Win64,
+// o probe de pilha (___chkstk_ms), o __main vazio do clang e o ponto de entrada mainCRTStartup.
+
+const NL_GP_N: stone = 4;
+
+// ---------------------------------------------------------------- memoria (nomes C)
+// Corpo em asm (rep movsb/stosb): um laco em OFS seria virado em chamada a
+// memcpy pelo clang (LoopIdiomRecognize) e recursaria.
+// Tamanhos pequenos (o caso do alocador e do crescimento de Array) saem por dois acessos que se
+// sobrepoem (1-3, 4-7, 8-15, 16-32 bytes; le tudo antes de escrever): o rep movsb custa dezenas de
+// ciclos so para arrancar. Acima de 32 bytes, rep movsb.
+abyss vein memcpy(dst: *stone, src: *stone, n: stone) -> *stone {
+    forge d: stone = dst as stone;
+    forge s: stone = src as stone;
+    forge c: stone = n;
+    if (c > 0) {
+        quartz { "cmp $$16, %rdx\n\tja 5f\n\tcmp $$8, %rdx\n\tjb 1f\n\tmov (%rsi), %rcx\n\tmov -8(%rsi,%rdx), %r8\n\tmov %rcx, (%rdi)\n\tmov %r8, -8(%rdi,%rdx)\n\tjmp 9f\n1:\n\tcmp $$4, %rdx\n\tjb 2f\n\tmov (%rsi), %ecx\n\tmov -4(%rsi,%rdx), %r8d\n\tmov %ecx, (%rdi)\n\tmov %r8d, -4(%rdi,%rdx)\n\tjmp 9f\n2:\n\ttest %rdx, %rdx\n\tje 9f\n\tmovzbl (%rsi), %ecx\n\tmovzbl -1(%rsi,%rdx), %r8d\n\tmov %edx, %r9d\n\tshr $$1, %r9d\n\tmovzbl (%rsi,%r9), %r10d\n\tmov %cl, (%rdi)\n\tmov %r10b, (%rdi,%r9)\n\tmov %r8b, -1(%rdi,%rdx)\n\tjmp 9f\n5:\n\tcmp $$32, %rdx\n\tja 6f\n\tmovdqu (%rsi), %xmm0\n\tmovdqu -16(%rsi,%rdx), %xmm1\n\tmovdqu %xmm0, (%rdi)\n\tmovdqu %xmm1, -16(%rdi,%rdx)\n\tjmp 9f\n6:\n\tmov %rdx, %rcx\n\trep movsb\n9:" in "{rdi}" d in "{rsi}" s in "{rdx}" c melt "rcx" "r8" "r9" "r10" "xmm0" "xmm1" "rsi" "rdi" "memory" "cc" }
+    }
+    return dst;
+}
+
+abyss vein memmove(dst: *stone, src: *stone, n: stone) -> *stone {
+    forge d: stone = dst as stone;
+    forge s: stone = src as stone;
+    forge c: stone = n;
+    if (c <= 0 || d == s) { return dst; }
+    if (d < s || d >= s + c) {
+        quartz { "rep movsb" in "{rdi}" d in "{rsi}" s in "{rcx}" c melt "rdi" "rsi" "rcx" "memory" }
+    } else {
+        // copia de tras para frente: DF=1 e depois limpa DF
+        forge last: stone = d + c - 1;
+        forge sl: stone = s + c - 1;
+        quartz { "std\n\trep movsb\n\tcld" in "{rdi}" last in "{rsi}" sl in "{rcx}" c melt "rdi" "rsi" "rcx" "memory" }
+    }
+    return dst;
+}
+
+abyss vein memset(dst: *stone, c: i32, n: stone) -> *stone {
+    forge d: stone = dst as stone;
+    forge b: stone = (c as stone) & 255;
+    forge k: stone = n;
+    if (k > 0) {
+        quartz { "rep stosb" in "{rdi}" d in "{rcx}" k in "{al}" b melt "rdi" "rcx" "memory" }
+    }
+    return dst;
+}
+
+// strlen em SSE2: blocos de 16 bytes alinhados (nunca cruzam pagina); os bytes antes de s
+// sao mascarados. Sem isso o strlen por byte custa ~2 ns/byte e o concat de strings grandes
+// (strings: char_at a cada passo) fica 70x mais lento que a glibc.
+// strlen em SSE2, 64 bytes por passo: blocos de 16 alinhados (nunca cruzam pagina) ate um
+// endereco de 64 bytes, depois blocos de 64 alinhados (tambem nunca cruzam pagina). Os bytes
+// antes de s sao mascarados. Sem isso o strlen por byte e ~2 ns/byte e o concat de strings
+// grandes (strings: char_at) fica 70x mais lento que a glibc.
+abyss vein strlen(s: obsidian) -> stone {
+    forge p: stone = s as stone;
+    forge r: stone = 0;
+    abyss {
+        quartz { "mov %rdi, %rax\n\tand $$-16, %rax\n\tpxor %xmm0, %xmm0\n\tmov %edi, %ecx\n\tand $$15, %ecx\n\tmovdqa (%rax), %xmm1\n\tpcmpeqb %xmm0, %xmm1\n\tpmovmskb %xmm1, %edx\n\tmov $$-1, %r8d\n\tshl %cl, %r8d\n\tand %r8d, %edx\n\ttest %edx, %edx\n\tjnz 3f\n\tadd $$16, %rax\n1:\n\ttest $$63, %rax\n\tjz 4f\n\tmovdqa (%rax), %xmm1\n\tpcmpeqb %xmm0, %xmm1\n\tpmovmskb %xmm1, %edx\n\ttest %edx, %edx\n\tjnz 3f\n\tadd $$16, %rax\n\tjmp 1b\n4:\n\tmovdqa (%rax), %xmm1\n\tmovdqa 16(%rax), %xmm2\n\tmovdqa 32(%rax), %xmm3\n\tmovdqa 48(%rax), %xmm4\n\tpminub %xmm2, %xmm1\n\tpminub %xmm4, %xmm3\n\tpminub %xmm3, %xmm1\n\tpcmpeqb %xmm0, %xmm1\n\tpmovmskb %xmm1, %edx\n\ttest %edx, %edx\n\tjnz 5f\n\tadd $$64, %rax\n\tjmp 4b\n5:\n\tmovdqa (%rax), %xmm1\n\tpcmpeqb %xmm0, %xmm1\n\tpmovmskb %xmm1, %edx\n\ttest %edx, %edx\n\tjnz 3f\n\tadd $$16, %rax\n\tjmp 5b\n3:\n\tbsf %edx, %edx\n\tadd %rdx, %rax\n\tsub %rdi, %rax" in "{rdi}" p melt "rcx" "rdx" "r8" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" } -> r "={rax}"
+    }
+    return r;
+}
+
+// raiz quadrada: instrucao sqrtsd (IEEE, exata: igual a libc)
+abyss vein _nl_sqrt(x: crystal) -> crystal {
+    forge r: crystal = 0.0;
+    abyss {
+        quartz { "sqrtsd %xmm0, %xmm0" in "{xmm0}" x } -> r "={xmm0}"
+    }
+    return r;
+}
+
+// TLS do x86-64 (variante II): tp aponta para o fim do bloco TLS, que fica logo abaixo de
+// tp com tamanho roundup(memsz, align); tp[0] = tp (o fs:0 que o codigo gerado nao usa, mas o
+// ABI pede). Chamado pelo _nl_tls_init de core.ofs.
+
+// ---------------------------------------------------------------- entrada (sem CRT)
+// O Windows chama o ponto de entrada com a pilha em ABI de funcao (rsp = 8 mod 16): alinha
+// para 16, reserva a sombra de 32 bytes e chama _w_start (OFS): argv, main(), exit.
+abyss vein mainCRTStartup() -> void {
+    abyss {
+        quartz { "and $$-16, %rsp\n\tsub $$32, %rsp\n\tcall _w_start\n\tud2" }
+    }
+}
+
+// __main: o clang chama __main no inicio de main() no alvo mingw; no nosso runtime nao ha
+// construtores globais para rodar (a inicializacao e a do proprio OFS), entao e vazio.
+abyss vein __main() -> void {
+}
+
+// Probe de pilha para frames acima de 4 KiB (o clang chama ___chkstk_ms com o tamanho em rax e
+// espera preservar tudo, exceto rax e os flags). Toca cada pagina do intervalo, do topo para
+// baixo, para o guard page crescer. rcx e rax sao salvos.
+abyss vein ___chkstk_ms() -> void {
+    abyss {
+        quartz { "push %rcx\n\tpush %rax\n\tcmp $$4096, %rax\n\tlea 24(%rsp), %rcx\n\tjb 2f\n1:\n\tsub $$4096, %rcx\n\torq $$0, (%rcx)\n\tsub $$4096, %rax\n\tcmp $$4096, %rax\n\tja 1b\n2:\n\tsub %rax, %rcx\n\torq $$0, (%rcx)\n\tpop %rax\n\tpop %rcx\n\tret" }
+    }
+}
+
+// ---------------------------------------------------------------- variadicos (printf_win.ofs)
+// Win64 passa os argumentos variadicos por posicao: o argumento k vai em rcx/rdx/r8/r9 (k < 4)
+// ou na pilha (k >= 4), e um double em posicao k vai em xmm_k (e tambem no inteiro de mesma
+// posicao, que nao e usado). Os trampolins salvam rcx..r9 em gp[0..3] (4 slots de 8 bytes),
+// xmm0..3 em fp[0..3] (slots de 16 bytes) e a pilha de argumentos (entrada + 40) e chamam
+// _nl_vfmt(kind, gp, fp, pilha). Quadro de 200 bytes: sombra da chamada em [rsp, rsp+32) (o
+// _nl_vfmt pode gravar ali), gp em [rsp+32], fp em [rsp+64] (slots de 16), pilha em [rsp+240].
+// kind: 0 printf, 1 snprintf, 2 sprintf, 3 sscanf (o mesmo de _nl_vfmt em printf_win.ofs).
+abyss vein printf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub $$200, %rsp\n\tmov %rcx, 32(%rsp)\n\tmov %rdx, 40(%rsp)\n\tmov %r8, 48(%rsp)\n\tmov %r9, 56(%rsp)\n\tmovdqu %xmm0, 64(%rsp)\n\tmovdqu %xmm1, 80(%rsp)\n\tmovdqu %xmm2, 96(%rsp)\n\tmovdqu %xmm3, 112(%rsp)\n\tmov $$0, %ecx\n\tlea 32(%rsp), %rdx\n\tlea 64(%rsp), %r8\n\tlea 240(%rsp), %r9\n\tcall _nl_vfmt\n\tadd $$200, %rsp" melt "rcx" "rdx" "r8" "r9" "r10" "r11" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "memory" "cc" } -> r "={rax}"
+    }
+    return r;
+}
+
+abyss vein snprintf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub $$200, %rsp\n\tmov %rcx, 32(%rsp)\n\tmov %rdx, 40(%rsp)\n\tmov %r8, 48(%rsp)\n\tmov %r9, 56(%rsp)\n\tmovdqu %xmm0, 64(%rsp)\n\tmovdqu %xmm1, 80(%rsp)\n\tmovdqu %xmm2, 96(%rsp)\n\tmovdqu %xmm3, 112(%rsp)\n\tmov $$1, %ecx\n\tlea 32(%rsp), %rdx\n\tlea 64(%rsp), %r8\n\tlea 240(%rsp), %r9\n\tcall _nl_vfmt\n\tadd $$200, %rsp" melt "rcx" "rdx" "r8" "r9" "r10" "r11" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "memory" "cc" } -> r "={rax}"
+    }
+    return r;
+}
+
+abyss vein sprintf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub $$200, %rsp\n\tmov %rcx, 32(%rsp)\n\tmov %rdx, 40(%rsp)\n\tmov %r8, 48(%rsp)\n\tmov %r9, 56(%rsp)\n\tmovdqu %xmm0, 64(%rsp)\n\tmovdqu %xmm1, 80(%rsp)\n\tmovdqu %xmm2, 96(%rsp)\n\tmovdqu %xmm3, 112(%rsp)\n\tmov $$2, %ecx\n\tlea 32(%rsp), %rdx\n\tlea 64(%rsp), %r8\n\tlea 240(%rsp), %r9\n\tcall _nl_vfmt\n\tadd $$200, %rsp" melt "rcx" "rdx" "r8" "r9" "r10" "r11" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "memory" "cc" } -> r "={rax}"
+    }
+    return r;
+}
+
+abyss vein sscanf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub $$200, %rsp\n\tmov %rcx, 32(%rsp)\n\tmov %rdx, 40(%rsp)\n\tmov %r8, 48(%rsp)\n\tmov %r9, 56(%rsp)\n\tmovdqu %xmm0, 64(%rsp)\n\tmovdqu %xmm1, 80(%rsp)\n\tmovdqu %xmm2, 96(%rsp)\n\tmovdqu %xmm3, 112(%rsp)\n\tmov $$3, %ecx\n\tlea 32(%rsp), %rdx\n\tlea 64(%rsp), %r8\n\tlea 240(%rsp), %r9\n\tcall _nl_vfmt\n\tadd $$200, %rsp" melt "rcx" "rdx" "r8" "r9" "r10" "r11" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "memory" "cc" } -> r "={rax}"
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------- chamada de comparador (qsort/bsearch)
+// fn(a, b) em Win64: a = rcx, b = rdx, sombra de 32 bytes, pilha alinhada. rbx guarda o rsp
+// de volta (callee-saved); a zona vermelha de 128 bytes e pulada antes de empilhar.
+abyss vein _nl_call2(fn: stone, a: stone, b: stone) -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "lea -128(%rsp), %rsp\n\tpush %rbx\n\tmov %rsp, %rbx\n\tand $$-16, %rsp\n\tsub $$32, %rsp\n\tcall *%r10\n\tmov %rbx, %rsp\n\tpop %rbx\n\tlea 128(%rsp), %rsp" in "{r10}" fn in "{rcx}" a in "{rdx}" b melt "rcx" "rdx" "r8" "r9" "r10" "r11" "rax" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15" "memory" "cc" } -> r "={rax}"
+    }
+    return r;
+}
+

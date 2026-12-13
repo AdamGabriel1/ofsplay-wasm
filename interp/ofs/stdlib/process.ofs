@@ -1,0 +1,321 @@
+// OFS Standard Library — process: subprocessos, pipes, env e args (POSIX/Linux)
+//
+//   attach {process}
+//   forge r = process.run("echo", ["ola", "mundo"], "")
+//   echo(r.stdout)   // exit_code, stdout, stderr
+//
+//   forge p = process.spawn("cat", [])
+//   process.write(p, "linha\n")
+//   process.close_in(p)
+//   forge out = process.read_out(p)
+//   forge rc = process.wait(p)
+//
+//   env.set("MINHA_VAR", "42")
+//   echo(env.get("MINHA_VAR"))
+//   forge argv = process.args()
+
+claim rift, abyss
+
+// pipe, waitpid, read/write/close, fopen/fread/fclose, getenv/setenv, dlopen/dlsym e
+// memcpy, posix_spawn* e os file_actions vem dos cabecalhos do sistema (xenolith).
+attach {xenolith:unistd.h}
+attach {xenolith:sys/wait.h}
+attach {xenolith:stdio.h}
+attach {xenolith:stdlib.h}
+attach {xenolith:string.h}
+attach {xenolith:dlfcn.h}
+attach {xenolith:spawn.h}
+// read/write/close: nomes _c_* (o modulo tem write e close proprios)
+rift vein _c_read(fd: i32, buf: *stone, count: stone) -> stone bind "read" abi c
+rift vein _c_write(fd: i32, buf: *stone, count: stone) -> stone bind "write" abi c
+rift vein _c_close(fd: i32) -> i32 bind "close" abi c
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein ofs_str_len(s: obsidian) -> stone
+
+monolith ProcResult {
+    exit_code: stone
+    stdout: obsidian
+    stderr: obsidian
+}
+
+namespace process {
+    forge last_error: obsidian = "";
+
+    forge _pids: Array<stone> = [];
+    forge _in_fds: Array<stone> = [];
+    forge _out_fds: Array<stone> = [];
+    forge _err_fds: Array<stone> = [];
+    forge _alive: Array<bool> = [];
+
+    vein _environ_ptr() -> *stone {
+        abyss {
+            forge ep = dlsym(null, "environ");
+            // sem o ramo dlopen(null, 1): ele puxaria o carregador ELF no link de todo programa com
+            // process (dlsym(null, "environ") ja cobre o programa principal, na libc e no runtime sem libc)
+            if (ep == null) { return null; }
+            forge ev: stone = *(ep as *stone);
+            return ev as *stone;
+        }
+    }
+
+    vein _read_fd_all(fd: stone) -> obsidian {
+        if (fd < 0) { return ""; }
+        fracture {
+            forge cap = 4096;
+            forge buf: *stone = ofs_alloc(cap + 1);
+            forge len = 0;
+            while (true) {
+                if (cap - len < 2048) {
+                    forge ncap = cap * 2;
+                    forge nb: *stone = ofs_alloc(ncap + 1);
+                    memcpy(nb, buf, len);
+                    ofs_free(buf);
+                    buf = nb;
+                    cap = ncap;
+                }
+                forge dst: *u8 = ((buf as stone) + len) as *u8;
+                forge n = _c_read(fd as i32, dst as *stone, cap - len);
+                if (n <= 0) { break; }
+                len = len + n;
+            }
+            forge term: *u8 = ((buf as stone) + len) as *u8;
+            *term = 0 as u8;
+            _c_close(fd);
+            return (buf as stone) as obsidian;
+        }
+    }
+
+    vein spawn(cmd: obsidian, argv: Array<obsidian>) -> stone {
+        last_error = "";
+        abyss {
+            forge pin: *stone = ofs_alloc(16);
+            forge pout: *stone = ofs_alloc(16);
+            forge perr: *stone = ofs_alloc(16);
+            if (pipe(pin as *i32) != (0 as i32) || pipe(pout as *i32) != (0 as i32) || pipe(perr as *i32) != (0 as i32)) {
+                ofs_free(pin);
+                ofs_free(pout);
+                ofs_free(perr);
+                last_error = "pipe falhou";
+                return -1;
+            }
+            forge in_r = (*(pin as *i32)) as stone;
+            forge in_w = (*(fault_step(pin as *i32, 1))) as stone;
+            forge out_r = (*(pout as *i32)) as stone;
+            forge out_w = (*(fault_step(pout as *i32, 1))) as stone;
+            forge err_r = (*(perr as *i32)) as stone;
+            forge err_w = (*(fault_step(perr as *i32, 1))) as stone;
+            ofs_free(pin);
+            ofs_free(pout);
+            ofs_free(perr);
+
+            forge fa: *stone = ofs_alloc(256);
+            posix_spawn_file_actions_init(fa);
+            posix_spawn_file_actions_adddup2(fa, in_r as i32, 0 as i32);
+            posix_spawn_file_actions_adddup2(fa, out_w as i32, 1 as i32);
+            posix_spawn_file_actions_adddup2(fa, err_w as i32, 2 as i32);
+            posix_spawn_file_actions_addclose(fa, in_r as i32);
+            posix_spawn_file_actions_addclose(fa, in_w as i32);
+            posix_spawn_file_actions_addclose(fa, out_r as i32);
+            posix_spawn_file_actions_addclose(fa, out_w as i32);
+            posix_spawn_file_actions_addclose(fa, err_r as i32);
+            posix_spawn_file_actions_addclose(fa, err_w as i32);
+
+            forge argc = ofs_array_len(argv);
+            forge av: *stone = ofs_alloc((argc + 2) * 8);
+            *av = cmd as stone;
+            forge i = 0;
+            while (i < argc) {
+                forge a: obsidian = ofs_array_get(argv, i);
+                forge slot: *stone = fault_step(av, i + 1);
+                *slot = a as stone;
+                i++;
+            }
+            forge end_slot: *stone = fault_step(av, argc + 1);
+            *end_slot = 0;
+
+            forge pid_buf: *stone = ofs_alloc(16);
+            *pid_buf = 0;
+            forge rc = posix_spawnp(pid_buf as *i32, cmd, fa, null, av as *obsidian, _environ_ptr() as *obsidian);
+            forge pid = (*(pid_buf as *i32)) as stone;
+
+            posix_spawn_file_actions_destroy(fa);
+            ofs_free(fa);
+            ofs_free(av);
+            ofs_free(pid_buf);
+
+            // fecha as pontas do filho no pai
+            _c_close(in_r);
+            _c_close(out_w);
+            _c_close(err_w);
+
+            if (rc != (0 as i32)) {
+                _c_close(in_w);
+                _c_close(out_r);
+                _c_close(err_r);
+                last_error = "posix_spawnp falhou para '" + cmd + "'";
+                return -1;
+            }
+
+            forge id = ofs_array_len(_pids);
+            ofs_array_push(_pids, pid);
+            ofs_array_push(_in_fds, in_w);
+            ofs_array_push(_out_fds, out_r);
+            ofs_array_push(_err_fds, err_r);
+            ofs_array_push(_alive, true);
+            return id;
+        }
+    }
+
+    vein _valid(id: stone) -> bool {
+        return id >= 0 && id < ofs_array_len(_pids);
+    }
+
+    vein write(id: stone, data: obsidian) -> stone {
+        if (!_valid(id)) { return -1; }
+        forge fd: stone = ofs_array_get(_in_fds, id);
+        if (fd < 0) { return -1; }
+        forge n = ofs_str_len(data);
+        forge off = 0;
+        while (off < n) {
+            abyss {
+                forge p: obsidian = ((data as stone) + off) as obsidian;
+                forge w = _c_write(fd as i32, p, n - off);
+                if (w <= 0) { break; }
+                off = off + w;
+            }
+        }
+        return off;
+    }
+
+    vein close_in(id: stone) -> void {
+        if (!_valid(id)) { return; }
+        forge fd: stone = ofs_array_get(_in_fds, id);
+        if (fd >= 0) {
+            _c_close(fd);
+            ofs_array_set(_in_fds, id, -1);
+        }
+    }
+
+    vein read_out(id: stone) -> obsidian {
+        if (!_valid(id)) { return ""; }
+        forge fd: stone = ofs_array_get(_out_fds, id);
+        if (fd < 0) { return ""; }
+        ofs_array_set(_out_fds, id, -1);
+        return _read_fd_all(fd);
+    }
+
+    vein read_err(id: stone) -> obsidian {
+        if (!_valid(id)) { return ""; }
+        forge fd: stone = ofs_array_get(_err_fds, id);
+        if (fd < 0) { return ""; }
+        ofs_array_set(_err_fds, id, -1);
+        return _read_fd_all(fd);
+    }
+
+    vein wait(id: stone) -> stone {
+        if (!_valid(id)) { return -1; }
+        if (!ofs_array_get(_alive, id)) { return -1; }
+        ofs_array_set(_alive, id, false);
+        close_in(id);
+        forge ofd: stone = ofs_array_get(_out_fds, id);
+        if (ofd >= 0) { _c_close(ofd); ofs_array_set(_out_fds, id, -1); }
+        forge efd: stone = ofs_array_get(_err_fds, id);
+        if (efd >= 0) { _c_close(efd); ofs_array_set(_err_fds, id, -1); }
+        forge pid: stone = ofs_array_get(_pids, id);
+        fracture {
+            forge st_buf: *stone = ofs_alloc(16);
+            *st_buf = 0;
+            waitpid(pid as i32, st_buf as *i32, 0 as i32);
+            forge st = (*(st_buf as *i32)) as stone;
+            ofs_free(st_buf);
+            if ((st & 127) == 0) { return (st >> 8) & 255; }
+            return 0 - (st & 127);
+        }
+    }
+
+    vein run(cmd: obsidian, argv: Array<obsidian>, stdin_data: obsidian = "") -> ProcResult {
+        forge res: ProcResult;
+        res.exit_code = -1;
+        res.stdout = "";
+        res.stderr = "";
+        forge id = spawn(cmd, argv);
+        if (id < 0) { return res; }
+        if (ofs_str_len(stdin_data) > 0) { write(id, stdin_data); }
+        close_in(id);
+        res.stdout = read_out(id);
+        res.stderr = read_err(id);
+        res.exit_code = wait(id);
+        return res;
+    }
+
+    vein args() -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        fracture {
+            forge f = fopen("/proc/self/cmdline", "rb");
+            if (f == null) { return out; }
+            forge cap = 4096;
+            forge buf: *stone = ofs_alloc(cap + 1);
+            forge len = 0;
+            while (true) {
+                if (cap - len < 1024) {
+                    forge ncap = cap * 2;
+                    forge nb: *stone = ofs_alloc(ncap + 1);
+                    memcpy(nb, buf, len);
+                    ofs_free(buf);
+                    buf = nb;
+                    cap = ncap;
+                }
+                forge p: *stone = ((buf as stone) + len) as *stone;
+                forge n = fread(p, 1, cap - len, f);
+                if (n <= 0) { break; }
+                len = len + n;
+            }
+            fclose(f);
+            forge base = buf as stone;
+            forge start = 0;
+            forge i = 0;
+            while (i < len) {
+                forge bp: *u8 = (base + i) as *u8;
+                forge b = (*bp) as stone;
+                if (b == 0) {
+                    forge sl = i - start;
+                    forge sbuf: *stone = ofs_alloc(sl + 1);
+                    if (sl > 0) { memcpy(sbuf, (base + start) as *stone, sl); }
+                    forge sterm: *u8 = ((sbuf as stone) + sl) as *u8;
+                    *sterm = 0 as u8;
+                    ofs_array_push(out, (sbuf as stone) as obsidian);
+                    start = i + 1;
+                }
+                i++;
+            }
+            // alguns kernels (Android 4.14) nao terminam o cmdline em \0: o ultimo argumento fica sem o terminador
+            if (start < len) {
+                forge rl = len - start;
+                forge rbuf: *stone = ofs_alloc(rl + 1);
+                memcpy(rbuf, (base + start) as *stone, rl);
+                forge rterm: *u8 = ((rbuf as stone) + rl) as *u8;
+                *rterm = 0 as u8;
+                ofs_array_push(out, (rbuf as stone) as obsidian);
+            }
+            ofs_free(buf);
+        }
+        return out;
+    }
+}
+
+namespace env {
+    vein get(name: obsidian) -> obsidian {
+        forge v = getenv(name);
+        if (v == null) { return ""; }
+        return v;
+    }
+
+    vein set(name: obsidian, val: obsidian) -> bool {
+        return setenv(name, val, 1 as i32) == (0 as i32);
+    }
+
+    vein unset(name: obsidian) -> bool {
+        return unsetenv(name) == (0 as i32);
+    }
+}

@@ -1,0 +1,123 @@
+claim abyss, quartz, rift
+
+// Threads no Windows sem C runtime (roadmap secao 6, L3 no Windows): a API pthread que plume.ofs
+// usa (pthread_create/join, mutex, cond) sobre o que o kernel32 da: CreateThread para a thread,
+// WaitForSingleObject para o join, SRWLOCK para mutex e para a trava de float do printf, e
+// CONDITION_VARIABLE (SleepConditionVariableSRW/WakeAllConditionVariable) para a condicao. Cada
+// objeto de sincronizacao (64 bytes em plume) guarda so o SRWLOCK ou a CONDITION_VARIABLE, que
+// sao de 8 bytes e tem valor inicial 0 (INIT). Mesmo contrato do thread.ofs do Linux.
+
+rift vein _w_AcquireSRWLockExclusive(l: stone) -> void bind "AcquireSRWLockExclusive" abi c
+rift vein _w_ReleaseSRWLockExclusive(l: stone) -> void bind "ReleaseSRWLockExclusive" abi c
+rift vein _w_WakeAllConditionVariable(c: stone) -> void bind "WakeAllConditionVariable" abi c
+rift vein _w_SleepConditionVariableSRW(c: stone, l: stone, ms: i32, flags: i32) -> i32 bind "SleepConditionVariableSRW" abi c
+vein _w_CreateThread(sa: stone, stack: stone, start: stone, arg: stone, flags: i32, tid: stone) -> stone {
+    return _w_s(_xs_CreateThread(_wf_p(sa), stack, start, arg, flags, _wf_p(tid)));
+}
+vein _w_WaitForSingleObject(h: stone, ms: i32) -> i32 {
+    return _xs_WaitForSingleObject(_wf_p(h), ms as u32);
+}
+
+
+// Endereco da funcao _w_thread_tramp (para o CreateThread) e chamada de uma funcao de um argumento
+// (Win64: rcx = arg, sombra de 32 bytes, pilha alinhada).
+abyss vein _w_tramp_addr() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "lea _w_thread_tramp(%rip), %rax" } -> r "={rax}"
+    }
+    return r;
+}
+
+abyss vein _w_call1(fn: stone, a: stone) -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "push %rbp\n\tmov %rsp, %rbp\n\tand $$-16, %rsp\n\tsub $$32, %rsp\n\tcall *%r10\n\tmov %rbp, %rsp\n\tpop %rbp" in "{r10}" fn in "{rcx}" a melt "rcx" "rdx" "r8" "r9" "r10" "r11" "rax" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "memory" "cc" } -> r "={rax}"
+    }
+    return r;
+}
+
+// Entrada da thread: o bloco {fn, arg} (16 bytes) fica no heap e e liberado aqui.
+vein _w_thread_tramp(p: stone) -> i32 {
+    forge fn: stone = _w_rd64(p);
+    forge arg: stone = _w_rd64(p + 8);
+    xen_free(p as *stone);
+    _w_call1(fn, arg);
+    return 0;
+}
+
+// Travas do printf (float) e do alocador: a do printf so existe com threads (__nl_flock, como no Linux).
+vein _nl_mtx_lock(m: *stone) -> void {
+    _w_AcquireSRWLockExclusive(m as stone);
+}
+
+vein _nl_mtx_unlock(m: *stone) -> void {
+    _w_ReleaseSRWLockExclusive(m as stone);
+}
+
+// Primeira criacao de thread: o programa passa a ter threads, entao o printf e o alocador
+// tem trava (como no Linux, criada aqui). O heap do processo ja e seguro entre threads.
+forge __w_threads_on: stone = 0;
+
+vein pthread_create(th: *stone, attr: *stone, start: *stone, arg: *stone) -> i32 {
+    if (__w_threads_on == 0) {
+        __w_threads_on = 1;
+        __nl_flock = calloc(1, 64) as stone;
+    }
+    forge bloco = calloc(1, 16) as stone;
+    _w_wr64(bloco, start as stone);
+    _w_wr64(bloco + 8, arg as stone);
+    forge h = _w_CreateThread(0, 0, _w_tramp_addr(), bloco, 0, 0);
+    if (h == 0) { xen_free(bloco as *stone); return 11; }
+    _w_wr64(th as stone, h);
+    return 0;
+}
+
+vein pthread_join(th: stone, ret: *stone) -> i32 {
+    _w_WaitForSingleObject(th, -1);
+    _w_CloseHandle(th);
+    if (ret != null) { _nl_put_u64(ret as stone, 0); }
+    return 0;
+}
+
+vein pthread_mutex_init(m: *stone, attr: *stone) -> i32 {
+    _nl_put_u64(m as stone, 0);
+    return 0;
+}
+
+vein pthread_mutex_destroy(m: *stone) -> i32 {
+    return 0;
+}
+
+vein pthread_mutex_lock(m: *stone) -> i32 {
+    _w_AcquireSRWLockExclusive(m as stone);
+    return 0;
+}
+
+vein pthread_mutex_unlock(m: *stone) -> i32 {
+    _w_ReleaseSRWLockExclusive(m as stone);
+    return 0;
+}
+
+vein pthread_cond_init(c: *stone, attr: *stone) -> i32 {
+    _nl_put_u64(c as stone, 0);
+    return 0;
+}
+
+vein pthread_cond_broadcast(c: *stone) -> i32 {
+    _w_WakeAllConditionVariable(c as stone);
+    return 0;
+}
+
+// Espera ate ts (tempo absoluto, CLOCK_REALTIME) ou um sinal. O mutex m e liberado enquanto espera.
+vein pthread_cond_timedwait(c: *stone, m: *stone, ts: *stone) -> i32 {
+    forge alvo = _nl_u64(ts as stone) * 1000000000 + _nl_u64(ts as stone + 8);
+    forge agora: stone = calloc(2, 8) as stone;
+    clock_gettime(0, agora as *stone);
+    forge ns = _nl_u64(agora) * 1000000000 + _nl_u64(agora + 8);
+    xen_free(agora as *stone);
+    forge ms = (alvo - ns) / 1000000;
+    if (ms < 0) { ms = 0; }
+    _w_SleepConditionVariableSRW(c as stone, m as stone, ms as i32, 0);
+    return 0;
+}

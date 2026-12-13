@@ -1,0 +1,62 @@
+claim rift
+
+// qsort e bsearch sem libc (roadmap secao 6, L2): qsort e merge sort estavel (como a glibc,
+// que usa merge sort quando cabe na memoria), e o comparador C e chamado por _nl_call2
+// (arch_*.ofs), com a pilha alinhada. Comparador: rotina C de (const void*, const void*) -> int.
+
+vein _sc_cmp(cmp: stone, a: stone, b: stone) -> stone {
+    return (_nl_call2(cmp, a, b) << 32) >> 32;
+}
+
+vein qsort(base: *stone, n: stone, size: stone, cmp: stone) -> void {
+    if (n < 2 || size <= 0) { return; }
+    forge tot: stone = n * size;
+    forge tmp: stone = calloc(1, tot) as stone;
+    forge a: stone = base as stone;
+    forge b: stone = tmp;
+    forge w: stone = 1;
+    while (w < n) {
+        forge i: stone = 0;
+        while (i < n) {
+            forge mid: stone = i + w;
+            if (mid > n) { mid = n; }
+            forge hi: stone = i + 2 * w;
+            if (hi > n) { hi = n; }
+            forge l: stone = i;
+            forge r: stone = mid;
+            forge o: stone = i;
+            while (l < mid && r < hi) {
+                if (_sc_cmp(cmp, a + l * size, a + r * size) <= 0) {
+                    memcpy((b + o * size) as *stone, (a + l * size) as *stone, size);
+                    l = l + 1;
+                } else {
+                    memcpy((b + o * size) as *stone, (a + r * size) as *stone, size);
+                    r = r + 1;
+                }
+                o = o + 1;
+            }
+            if (l < mid) { memcpy((b + o * size) as *stone, (a + l * size) as *stone, (mid - l) * size); }
+            if (r < hi) { memcpy((b + o * size) as *stone, (a + r * size) as *stone, (hi - r) * size); }
+            i = i + 2 * w;
+        }
+        forge t: stone = a;
+        a = b;
+        b = t;
+        w = w * 2;
+    }
+    if (a != base as stone) { memcpy(base, a as *stone, tot); }
+    free(tmp as *stone);
+}
+
+vein bsearch(key: stone, base: *stone, nmemb: stone, size: stone, cmp: stone) -> *stone {
+    forge lo: stone = 0;
+    forge hi: stone = nmemb;
+    while (lo < hi) {
+        forge mid: stone = lo + (hi - lo) / 2;
+        forge p: stone = (base as stone) + mid * size;
+        forge r: stone = _sc_cmp(cmp, key, p);
+        if (r == 0) { return p as *stone; }
+        if (r < 0) { hi = mid; } else { lo = mid + 1; }
+    }
+    return null;
+}

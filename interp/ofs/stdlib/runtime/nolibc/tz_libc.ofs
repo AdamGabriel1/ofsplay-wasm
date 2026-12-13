@@ -1,0 +1,856 @@
+claim rift
+
+// OFS sem libc (roadmap secao 6, L5): tempo e fuso horario com os nomes da libc que o chrono e
+// o zip usam (localtime_r, gmtime_r, localtime, gmtime, mktime, timegm, strftime, tzset).
+// O fuso vem do tzdata do sistema, como na glibc:
+//   TZ nao definido -> /etc/localtime; TZ vazio -> UTC; TZ ":x" ou "x" -> arquivo x (absoluto,
+//   ou em /usr/share/zoneinfo); se nao for arquivo, TZ e uma regra POSIX ("EST5EDT,M3.2.0,M11.1.0").
+// TZif v1, v2 e v3: transicoes, tipos e a regra do rodape (depois da ultima transicao).
+// struct tm (LP64, glibc): int sec 0, min 4, hour 8, mday 12, mon 16, year 20, wday 24, yday 28,
+// isdst 32; long gmtoff 40; const char *zone 48 (tamanho 56).
+// Limites declarados: strftime com saida acima de 4095 bytes devolve 0; sem %E/%O (modificadores
+// de localidade); sem segundos bissextos (como o glibc com zonas comuns).
+
+forge __tz_keylen: stone = -1;  // tamanho do TZ do ultimo carregamento (-2 = TZ nao definido)
+forge __tz_key: stone = 0;      // copia desse TZ
+forge __tz_buf: stone = 0;      // arquivo TZif inteiro (nunca liberado: nomes de zona apontam nele)
+forge __tz_buflen: stone = 0;
+forge __tz_posix: stone = 0;    // regra POSIX de TZ (quando nao e arquivo)
+forge __tz_posixlen: stone = 0;
+forge __tz_static: stone = 0;   // buffer do localtime/gmtime (sem _r)
+forge __tz_o: stone = 0;        // saida do strftime
+forge __tz_on: stone = 0;
+
+// ---------------------------------------------------------------- inteiros e datas
+vein _tz_i32(a: stone) -> stone {
+    forge v = _nl_u32(a);
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+}
+
+vein _tz_be32(a: stone) -> stone {
+    forge v = _nl_u8(a) * 16777216 + _nl_u8(a + 1) * 65536 + _nl_u8(a + 2) * 256 + _nl_u8(a + 3);
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+}
+
+vein _tz_be64(a: stone) -> stone {
+    forge hi = _tz_be32(a);
+    forge lo = _tz_be32(a + 4) & 4294967295;
+    return hi * 4294967296 + lo;
+}
+
+// divisao com piso (dias e segundos negativos)
+vein _tz_fdiv(a: stone, b: stone) -> stone {
+    forge q = a / b;
+    // so e usada com b > 0 (dias, segundos, meses)
+    if (a % b != 0 && a < 0) { q = q - 1; }
+    return q;
+}
+
+// dias desde 1970-01-01 de uma data civil (algoritmo de Hinnant)
+vein _tz_days(y: stone, m: stone, d: stone) -> stone {
+    forge yy = y;
+    if (m <= 2) { yy = yy - 1; }
+    forge era = _tz_fdiv(yy, 400);
+    forge yoe = yy - era * 400;
+    forge mp = m + 9;
+    if (m > 2) { mp = m - 3; }
+    forge doy = (153 * mp + 2) / 5 + d - 1;
+    forge doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// dias desde 1970 -> ano; mes (1..12) e dia (1..31) gravados em mo e dd (enderecos de stone)
+vein _tz_civil(z0: stone, mo: stone, dd: stone) -> stone {
+    forge z = z0 + 719468;
+    forge era = _tz_fdiv(z, 146097);
+    forge doe = z - era * 146097;
+    forge yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    forge y = yoe + era * 400;
+    forge doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    forge mp = (5 * doy + 2) / 153;
+    forge d = doy - (153 * mp + 2) / 5 + 1;
+    forge m = mp + 3;
+    if (mp >= 10) { m = mp - 9; }
+    if (m <= 2) { y = y + 1; }
+    _nl_put_u64(mo, m);
+    _nl_put_u64(dd, d);
+    return y;
+}
+
+vein _tz_leap(y: stone) -> bool {
+    if (y % 4 != 0) { return false; }
+    if (y % 100 != 0) { return true; }
+    return y % 400 == 0;
+}
+
+vein _tz_mdays(y: stone, m: stone) -> stone {
+    if (m == 2) {
+        if (_tz_leap(y)) { return 29; }
+        return 28;
+    }
+    if (m == 4 || m == 6 || m == 9 || m == 11) { return 30; }
+    return 31;
+}
+
+// dia da semana (0 = domingo) de um dia desde 1970
+vein _tz_wday(days: stone) -> stone {
+    forge w = (days + 4) % 7;
+    if (w < 0) { w = w + 7; }
+    return w;
+}
+
+// ---------------------------------------------------------------- regra POSIX
+// Registro rec (512 bytes): +0 std_off, +8 dst_off (segundos a leste do UTC), +16 tem_dst,
+// +24/+32 nome std (inicio, tamanho), +40/+48 nome dst, +56 regra de inicio (96 bytes),
+// +152 regra de fim (96 bytes), +248 temporario. Regra: +0 tipo (1 = Mm.w.d, 2 = Jn, 3 = n),
+// +8 mes, +16 semana, +24 dia (ou n), +32 hora em segundos.
+vein _tz_pname(p: stone, n: stone, pos: stone, rec: stone) -> stone {
+    forge k = pos;
+    forge ini = pos;
+    if (k < n && _nl_u8(p + k) == 60) {
+        k = k + 1;
+        ini = k;
+        while (k < n && _nl_u8(p + k) != 62) { k = k + 1; }
+        _nl_put_u64(rec, ini);
+        _nl_put_u64(rec + 8, k - ini);
+        if (k < n) { k = k + 1; }
+        return k;
+    }
+    while (k < n) {
+        forge c = _nl_u8(p + k);
+        if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) { break; }
+        k = k + 1;
+    }
+    _nl_put_u64(rec, ini);
+    _nl_put_u64(rec + 8, k - ini);
+    return k;
+}
+
+// numero decimal em p[pos..n): valor, ou -1 se nao ha digito; a posicao fica em _tz_pos
+forge _tz_pos: stone = 0;
+vein _tz_num(p: stone, n: stone, pos: stone) -> stone {
+    forge v: stone = 0;
+    forge k = pos;
+    while (k < n && _nl_u8(p + k) >= 48 && _nl_u8(p + k) <= 57) {
+        v = v * 10 + (_nl_u8(p + k) - 48);
+        k = k + 1;
+    }
+    _tz_pos = k;
+    if (k == pos) { return -1; }
+    return v;
+}
+
+// [+-]hh[:mm[:ss]] em segundos (com sinal) gravados em out; devolve a posicao depois, ou -1
+vein _tz_hms(p: stone, n: stone, pos: stone, out: stone) -> stone {
+    forge k = pos;
+    forge sg: stone = 1;
+    if (k < n && (_nl_u8(p + k) == 43 || _nl_u8(p + k) == 45)) {
+        if (_nl_u8(p + k) == 45) { sg = -1; }
+        k = k + 1;
+    }
+    forge h = _tz_num(p, n, k);
+    if (h < 0) { return -1; }
+    k = _tz_pos;
+    forge s: stone = h * 3600;
+    if (k < n && _nl_u8(p + k) == 58) {
+        forge mi = _tz_num(p, n, k + 1);
+        if (mi < 0) { return -1; }
+        k = _tz_pos;
+        s = s + mi * 60;
+        if (k < n && _nl_u8(p + k) == 58) {
+            forge se = _tz_num(p, n, k + 1);
+            if (se < 0) { return -1; }
+            k = _tz_pos;
+            s = s + se;
+        }
+    }
+    _nl_put_u64(out, s * sg);
+    return k;
+}
+
+// regra de data em rec (Mm.w.d, Jn ou n) e, opcional, /hora; devolve a posicao depois, ou -1
+vein _tz_rule(p: stone, n: stone, pos: stone, rec: stone) -> stone {
+    forge k = pos;
+    if (k < n && _nl_u8(p + k) == 77) {
+        forge m = _tz_num(p, n, k + 1);
+        if (m < 1 || m > 12) { return -1; }
+        k = _tz_pos;
+        if (k >= n || _nl_u8(p + k) != 46) { return -1; }
+        forge w = _tz_num(p, n, k + 1);
+        if (w < 1 || w > 5) { return -1; }
+        k = _tz_pos;
+        if (k >= n || _nl_u8(p + k) != 46) { return -1; }
+        forge d = _tz_num(p, n, k + 1);
+        if (d < 0 || d > 6) { return -1; }
+        k = _tz_pos;
+        _nl_put_u64(rec, 1);
+        _nl_put_u64(rec + 8, m);
+        _nl_put_u64(rec + 16, w);
+        _nl_put_u64(rec + 24, d);
+    } else if (k < n && _nl_u8(p + k) == 74) {
+        forge jn = _tz_num(p, n, k + 1);
+        if (jn < 1 || jn > 365) { return -1; }
+        k = _tz_pos;
+        _nl_put_u64(rec, 2);
+        _nl_put_u64(rec + 24, jn);
+    } else {
+        forge nn = _tz_num(p, n, k);
+        if (nn < 0 || nn > 365) { return -1; }
+        k = _tz_pos;
+        _nl_put_u64(rec, 3);
+        _nl_put_u64(rec + 24, nn);
+    }
+    _nl_put_u64(rec + 32, 7200);
+    if (k < n && _nl_u8(p + k) == 47) {
+        forge e = _tz_hms(p, n, k + 1, rec + 32);
+        if (e < 0) { return -1; }
+        k = e;
+    }
+    return k;
+}
+
+// interpreta a regra POSIX p[0..n) em rec; 1 se certo, 0 se nao
+vein _tz_parse(p: stone, n: stone, rec: stone) -> stone {
+    forge k = _tz_pname(p, n, 0, rec + 24);
+    if (_nl_u64(rec + 32) == 0) { return 0; }
+    forge e = _tz_hms(p, n, k, rec + 248);
+    if (e < 0) { return 0; }
+    _nl_put_u64(rec, -_nl_u64(rec + 248));
+    k = e;
+    if (k >= n) {
+        _nl_put_u64(rec + 8, 0);
+        _nl_put_u64(rec + 16, 0);
+        return 1;
+    }
+    k = _tz_pname(p, n, k, rec + 40);
+    if (_nl_u64(rec + 48) == 0) { return 0; }
+    _nl_put_u64(rec + 16, 1);
+    _nl_put_u64(rec + 8, _nl_u64(rec) + 3600);
+    if (k < n && _nl_u8(p + k) != 44) {
+        forge e2 = _tz_hms(p, n, k, rec + 248);
+        if (e2 < 0) { return 0; }
+        _nl_put_u64(rec + 8, -_nl_u64(rec + 248));
+        k = e2;
+    }
+    if (k >= n || _nl_u8(p + k) != 44) {
+        // sem regras: M3.2.0 (inicio) e M11.1.0 (fim), o padrao do glibc
+        _nl_put_u64(rec + 56, 1);
+        _nl_put_u64(rec + 64, 3);
+        _nl_put_u64(rec + 72, 2);
+        _nl_put_u64(rec + 80, 0);
+        _nl_put_u64(rec + 88, 7200);
+        _nl_put_u64(rec + 152, 1);
+        _nl_put_u64(rec + 160, 11);
+        _nl_put_u64(rec + 168, 1);
+        _nl_put_u64(rec + 176, 0);
+        _nl_put_u64(rec + 184, 7200);
+        return 1;
+    }
+    k = _tz_rule(p, n, k + 1, rec + 56);
+    if (k < 0 || k >= n || _nl_u8(p + k) != 44) { return 0; }
+    k = _tz_rule(p, n, k + 1, rec + 152);
+    if (k < 0) { return 0; }
+    return 1;
+}
+
+// instante, em segundos desde 1970 na hora local (sem deslocamento) do ano y, da regra r
+vein _tz_rule_secs(r: stone, y: stone) -> stone {
+    forge tipo = _nl_u64(r);
+    forge dia: stone = 0;
+    if (tipo == 1) {
+        forge m = _nl_u64(r + 8);
+        forge w = _nl_u64(r + 16);
+        forge d = _nl_u64(r + 24);
+        forge primeiro = _tz_days(y, m, 1);
+        forge wd1 = _tz_wday(primeiro);
+        forge x = 1 + (d - wd1 + 7) % 7 + (w - 1) * 7;
+        forge md = _tz_mdays(y, m);
+        while (x > md) { x = x - 7; }
+        dia = primeiro + x - 1;
+    } else if (tipo == 2) {
+        forge jn = _nl_u64(r + 24);
+        forge yd = jn - 1;
+        if (_tz_leap(y) && jn >= 60) { yd = yd + 1; }
+        dia = _tz_days(y, 1, 1) + yd;
+    } else {
+        dia = _tz_days(y, 1, 1) + _nl_u64(r + 24);
+    }
+    return dia * 86400 + _nl_u64(r + 32);
+}
+
+// deslocamento, horario de verao e nome no instante t (UTC) pela regra rec; base = texto da regra.
+// Grava em res: +0 gmtoff, +8 isdst, +16 ponteiro do nome, +24 tamanho do nome.
+vein _tz_rule_at(rec: stone, base: stone, t: stone, res: stone) -> void {
+    forge std_off = _nl_u64(rec);
+    if (_nl_u64(rec + 16) == 0) {
+        _nl_put_u64(res, std_off);
+        _nl_put_u64(res + 8, 0);
+        _nl_put_u64(res + 16, _tz_zname(base + _nl_u64(rec + 24), _nl_u64(rec + 32)));
+        _nl_put_u64(res + 24, _nl_u64(rec + 32));
+        return;
+    }
+    forge dst_off = _nl_u64(rec + 8);
+    forge scratch: stone = calloc(1, 16) as stone;
+    forge y = _tz_civil(_tz_fdiv(t + std_off, 86400), scratch, scratch + 8);
+    free(_nl_ptr(scratch));
+    forge s_utc = _tz_rule_secs(rec + 56, y) - std_off;
+    forge e_utc = _tz_rule_secs(rec + 152, y) - dst_off;
+    forge dst = false;
+    if (s_utc < e_utc) {
+        dst = t >= s_utc && t < e_utc;
+    } else {
+        dst = !(t >= e_utc && t < s_utc);
+    }
+    // igual a glibc: a regra POSIX (sem tabela) nunca usa o horario de verao antes de 1970
+    // (medido: EST5EDT,M3.2.0,M11.1.0 em 1955..1969 da EST o ano todo, e de 1970 em diante ok)
+    if (t < 0) { dst = false; }
+    if (dst) {
+        _nl_put_u64(res, dst_off);
+        _nl_put_u64(res + 8, 1);
+        _nl_put_u64(res + 16, _tz_zname(base + _nl_u64(rec + 40), _nl_u64(rec + 48)));
+        _nl_put_u64(res + 24, _nl_u64(rec + 48));
+    } else {
+        _nl_put_u64(res, std_off);
+        _nl_put_u64(res + 8, 0);
+        _nl_put_u64(res + 16, _tz_zname(base + _nl_u64(rec + 24), _nl_u64(rec + 32)));
+        _nl_put_u64(res + 24, _nl_u64(rec + 32));
+    }
+}
+
+// lista de nomes de zona copiados (terminados em NUL: tm_zone e uma string C). Cada no tem
+// +0 ponteiro, +8 tamanho, +16 proximo; so cresce com nomes novos.
+forge __tz_zc: stone = 0;
+
+vein _tz_zname(src: stone, n: stone) -> stone {
+    forge no = __tz_zc;
+    while (no != 0) {
+        if (_nl_u64(no + 8) == n && memcmp(_nl_ptr(_nl_u64(no)), _nl_ptr(src), n) == 0) { return _nl_u64(no); }
+        no = _nl_u64(no + 16);
+    }
+    forge copia: stone = calloc(1, n + 1) as stone;
+    _nl_copy_bytes(copia, src, n);
+    forge novo: stone = calloc(1, 24) as stone;
+    _nl_put_u64(novo, copia);
+    _nl_put_u64(novo + 8, n);
+    _nl_put_u64(novo + 16, __tz_zc);
+    __tz_zc = novo;
+    return copia;
+}
+
+// ---------------------------------------------------------------- arquivo TZif
+// valor de transicao n (tsz = 4 ou 8 bytes, ordem de rede)
+vein _tz_trans(dat: stone, tsz: stone, n: stone) -> stone {
+    if (tsz == 8) { return _tz_be64(dat + n * 8); }
+    return _tz_be32(dat + n * 4);
+}
+
+// fuso do instante t num TZif (buf, len): res como _tz_rule_at. 1 se leu o arquivo.
+vein _tz_file_at(buf: stone, len: stone, t: stone, res: stone, rec: stone) -> stone {
+    if (len < 44) { return 0; }
+    if (_nl_u8(buf) != 84 || _nl_u8(buf + 1) != 90 || _nl_u8(buf + 2) != 105 || _nl_u8(buf + 3) != 102) { return 0; }
+    forge ver = _nl_u8(buf + 4);
+    forge base: stone = 0;
+    forge tsz: stone = 4;
+    if (ver >= 50) {
+        // v2+: o bloco v1 e pulado; o cabecalho de 64 bits vem depois
+        forge v1 = _tz_be32(buf + 32) * 5 + _tz_be32(buf + 36) * 6 + _tz_be32(buf + 40) + _tz_be32(buf + 28) * 8 + _tz_be32(buf + 24) + _tz_be32(buf + 20);
+        base = 44 + v1;
+        if (base + 44 > len) { return 0; }
+        tsz = 8;
+    }
+    forge isut = _tz_be32(buf + base + 20);
+    forge isstd = _tz_be32(buf + base + 24);
+    forge leapn = _tz_be32(buf + base + 28);
+    forge timen = _tz_be32(buf + base + 32);
+    forge typen = _tz_be32(buf + base + 36);
+    forge charn = _tz_be32(buf + base + 40);
+    forge dat = buf + base + 44;
+    forge idx = dat + timen * tsz;
+    forge types = idx + timen;
+    forge chars = types + typen * 6;
+    forge after = chars + charn + leapn * (tsz + 4) + isstd + isut;
+    // rodape (so em v2+): \n regra \n
+    forge posix: stone = 0;
+    forge posixn: stone = 0;
+    if (tsz == 8 && after + 2 <= buf + len && _nl_u8(after) == 10) {
+        forge q = after + 1;
+        while (q < buf + len && _nl_u8(q) != 10) { q = q + 1; }
+        posix = after + 1;
+        posixn = q - posix;
+    }
+    forge tp: stone = 0;
+    if (timen == 0 || t < _tz_trans(dat, tsz, 0)) {
+        // antes da primeira transicao: o primeiro tipo que nao e de verao
+        forge i: stone = 0;
+        while (i < typen && _nl_u8(types + i * 6 + 4) != 0) { i = i + 1; }
+        if (i >= typen) { i = 0; }
+        tp = i;
+    } else if (posixn > 0 && t >= _tz_trans(dat, tsz, timen - 1)) {
+        if (_tz_parse(posix, posixn, rec) == 1) {
+            _tz_rule_at(rec, posix, t, res);
+            return 1;
+        }
+        tp = _nl_u8(idx + timen - 1);
+    } else {
+        // ultima transicao <= t (busca binaria)
+        forge lo: stone = 0;
+        forge hi = timen - 1;
+        while (lo < hi) {
+            forge mid = (lo + hi + 1) / 2;
+            if (_tz_trans(dat, tsz, mid) <= t) { lo = mid; } else { hi = mid - 1; }
+        }
+        tp = _nl_u8(idx + lo);
+    }
+    forge ty = types + tp * 6;
+    _nl_put_u64(res, _tz_be32(ty));
+    _nl_put_u64(res + 8, _nl_u8(ty + 4));
+    forge nome = chars + _nl_u8(ty + 5);
+    _nl_put_u64(res + 16, nome);
+    forge an: stone = 0;
+    while (_nl_u8(nome + an) != 0) { an = an + 1; }
+    _nl_put_u64(res + 24, an);
+    return 1;
+}
+
+// ---------------------------------------------------------------- carregamento (cache por TZ)
+// carrega o fuso do ambiente; so relê o arquivo quando TZ muda
+vein _tz_load() -> void {
+    forge tzv: obsidian = getenv("TZ");
+    forge keyn: stone = -2;
+    if (tzv != null) { keyn = strlen(tzv); }
+    if (keyn == __tz_keylen) {
+        if (keyn <= 0 || memcmp(_nl_ptr(tzv as stone), _nl_ptr(__tz_key), keyn) == 0) { return; }
+    }
+    __tz_keylen = keyn;
+    __tz_key = 0;
+    if (keyn > 0) {
+        __tz_key = calloc(1, keyn + 1) as stone;
+        _nl_copy_bytes(__tz_key, tzv as stone, keyn);
+    }
+    __tz_buf = 0;
+    __tz_buflen = 0;
+    __tz_posix = 0;
+    __tz_posixlen = 0;
+    forge lenp: stone = calloc(1, 8) as stone;
+    if (keyn == -2) {
+        __tz_buf = _nl_read_file("/etc/localtime", lenp);
+        __tz_buflen = _nl_u64(lenp);
+        free(_nl_ptr(lenp));
+        return;
+    }
+    free(_nl_ptr(lenp));
+    if (keyn == 0) {
+        __tz_posix = "UTC0" as stone;
+        __tz_posixlen = 4;
+        return;
+    }
+    forge nome: stone = __tz_key;
+    forge nomen = keyn;
+    if (_nl_u8(__tz_key) == 58) {
+        nome = __tz_key + 1;
+        nomen = keyn - 1;
+    }
+    forge path: stone = calloc(1, nomen + 64) as stone;
+    if (_nl_u8(nome) == 47) {
+        _nl_copy_bytes(path, nome, nomen);
+    } else {
+        _nl_copy_bytes(path, "/usr/share/zoneinfo/" as stone, 20);
+        _nl_copy_bytes(path + 20, nome, nomen);
+    }
+    forge lp: stone = calloc(1, 8) as stone;
+    forge buf = _nl_read_file(_tz_as_ob(path), lp);
+    forge blen = _nl_u64(lp);
+    free(_nl_ptr(lp));
+    if (buf != 0 && blen > 44 && _nl_u8(buf) == 84) {
+        __tz_buf = buf;
+        __tz_buflen = blen;
+        return;
+    }
+    // nao e arquivo: o proprio TZ e a regra POSIX
+    __tz_posix = nome;
+    __tz_posixlen = nomen;
+}
+
+// fuso no instante t (UTC) -> res (ver _tz_rule_at)
+vein _tz_lookup(t: stone, res: stone) -> void {
+    _tz_load();
+    forge rec: stone = calloc(1, 512) as stone;
+    if (__tz_buf != 0) {
+        if (_tz_file_at(__tz_buf, __tz_buflen, t, res, rec) == 1) {
+            free(_nl_ptr(rec));
+            return;
+        }
+    }
+    if (__tz_posixlen > 0 && _tz_parse(__tz_posix, __tz_posixlen, rec) == 1) {
+        _tz_rule_at(rec, __tz_posix, t, res);
+        free(_nl_ptr(rec));
+        return;
+    }
+    _nl_put_u64(res, 0);
+    _nl_put_u64(res + 8, 0);
+    _nl_put_u64(res + 16, "UTC" as stone);
+    _nl_put_u64(res + 24, 3);
+    free(_nl_ptr(rec));
+}
+
+// ---------------------------------------------------------------- struct tm
+// preenche tm (endereco) a partir do instante local `local` (segundos), com deslocamento off,
+// isdst e nome de zona (ponteiro, tamanho zn)
+vein _tz_fill(local: stone, tm: stone, off: stone, isdst: stone, zona: stone) -> void {
+    forge days = _tz_fdiv(local, 86400);
+    forge sd = local - days * 86400;
+    forge mo: stone = 0;
+    forge dd: stone = 0;
+    forge scratch: stone = calloc(1, 16) as stone;
+    forge y = _tz_civil(days, scratch, scratch + 8);
+    mo = _nl_u64(scratch);
+    dd = _nl_u64(scratch + 8);
+    free(_nl_ptr(scratch));
+    _nl_put_u32(tm, sd % 60);
+    _nl_put_u32(tm + 4, (sd / 60) % 60);
+    _nl_put_u32(tm + 8, sd / 3600);
+    _nl_put_u32(tm + 12, dd);
+    _nl_put_u32(tm + 16, mo - 1);
+    _nl_put_u32(tm + 20, y - 1900);
+    _nl_put_u32(tm + 24, _tz_wday(days));
+    _nl_put_u32(tm + 28, days - _tz_days(y, 1, 1));
+    _nl_put_u32(tm + 32, isdst);
+    _nl_put_u64(tm + 40, off);
+    _nl_put_u64(tm + 48, zona);
+}
+
+// data local (campos de tm) -> segundos, sem deslocamento (como se fosse UTC)
+vein _tz_naive(tm: stone) -> stone {
+    forge total = (_tz_i32(tm + 20) + 1900) * 12 + _tz_i32(tm + 16);
+    forge yy = _tz_fdiv(total, 12);
+    forge mm = total - yy * 12;
+    forge days = _tz_days(yy, mm + 1, 1) + _tz_i32(tm + 12) - 1;
+    return days * 86400 + _tz_i32(tm + 8) * 3600 + _tz_i32(tm + 4) * 60 + _tz_i32(tm);
+}
+
+// offset (segundos) do fuso no instante t
+vein _tz_off_at(t: stone) -> stone {
+    forge r: stone = calloc(1, 32) as stone;
+    _tz_lookup(t, r);
+    forge o = _nl_u64(r);
+    free(_nl_ptr(r));
+    return o;
+}
+
+// ---------------------------------------------------------------- API
+// instante t (ponteiro para time_t) no fuso local, preenchido em tm
+vein localtime_r(t: *stone, tm: *stone) -> *stone {
+    forge tt = _nl_u64(_nl_ptr_s(t));
+    forge r: stone = calloc(1, 32) as stone;
+    _tz_lookup(tt, r);
+    _tz_fill(tt + _nl_u64(r), _nl_ptr_s(tm), _nl_u64(r), _nl_u64(r + 8), _nl_u64(r + 16));
+    free(_nl_ptr(r));
+    return tm;
+}
+
+vein gmtime_r(t: *stone, tm: *stone) -> *stone {
+    forge tt = _nl_u64(_nl_ptr_s(t));
+    _tz_fill(tt, _nl_ptr_s(tm), 0, 0, "GMT" as stone);
+    return tm;
+}
+
+vein localtime(t: *stone) -> *stone {
+    if (__tz_static == 0) { __tz_static = calloc(1, 64) as stone; }
+    localtime_r(t, _nl_ptr(__tz_static));
+    return _nl_ptr(__tz_static);
+}
+
+vein gmtime(t: *stone) -> *stone {
+    if (__tz_static == 0) { __tz_static = calloc(1, 64) as stone; }
+    gmtime_r(t, _nl_ptr(__tz_static));
+    return _nl_ptr(__tz_static);
+}
+
+// tm local -> instante. Campos fora do intervalo sao normalizados (e tm e reescrito, como o glibc).
+// Em horario ambiguo, tm_isdst escolhe (>0 verao, 0 padrao; <0 o primeiro); em lacuna, o
+// deslocamento de antes da lacuna.
+vein mktime(tm: *stone) -> stone {
+    forge tmv = _nl_ptr_s(tm);
+    forge L = _tz_naive(tmv);
+    forge isd = _tz_i32(tmv + 32);
+    forge oa = _tz_off_at(L - 86400);
+    forge ob = _tz_off_at(L + 86400);
+    forge ta = L - oa;
+    forge tb = L - ob;
+    forge va = _tz_off_at(ta) == oa;
+    forge vb = _tz_off_at(tb) == ob;
+    forge t = ta;
+    if (va && vb && oa != ob) {
+        // ambiguo: escolhe pelo tm_isdst
+        forge da = _tz_isdst_at(ta);
+        forge db = _tz_isdst_at(tb);
+        if (isd > 0 && db == 1 && da != 1) { t = tb; }
+        if (isd == 0 && db == 0 && da != 0) { t = tb; }
+        if (isd > 0 && da == 1) { t = ta; }
+    } else if (vb && !va) {
+        t = tb;
+    }
+    forge r: stone = calloc(1, 32) as stone;
+    _tz_lookup(t, r);
+    _tz_fill(t + _nl_u64(r), tmv, _nl_u64(r), _nl_u64(r + 8), _nl_u64(r + 16));
+    free(_nl_ptr(r));
+    return t;
+}
+
+vein _tz_isdst_at(t: stone) -> stone {
+    forge r: stone = calloc(1, 32) as stone;
+    _tz_lookup(t, r);
+    forge d = _nl_u64(r + 8);
+    free(_nl_ptr(r));
+    return d;
+}
+
+// como mktime, mas em UTC (sem fuso)
+vein timegm(tm: *stone) -> stone {
+    forge tmv = _nl_ptr_s(tm);
+    forge L = _tz_naive(tmv);
+    _tz_fill(L, tmv, 0, 0, "GMT" as stone);
+    return L;
+}
+
+vein tzset() -> void {
+    _tz_load();
+}
+
+// ---------------------------------------------------------------- strftime
+vein _tz_app_bytes(s: stone, n: stone) -> void {
+    forge i: stone = 0;
+    while (i < n && __tz_on < 4095) {
+        _nl_put_u8(__tz_o + __tz_on, _nl_u8(s + i));
+        __tz_on = __tz_on + 1;
+        i = i + 1;
+    }
+}
+
+vein _tz_app_str(s: obsidian) -> void {
+    _tz_app_bytes(s as stone, strlen(s));
+}
+
+// numero com largura w e preenchimento pad (0 = sem preenchimento)
+vein _tz_app_num(v: stone, w: stone, pad: stone) -> void {
+    forge neg = v < 0;
+    forge x = v;
+    if (neg) { x = -v; }
+    forge digs: stone = 0;
+    forge t = x;
+    while (true) {
+        digs = digs + 1;
+        t = t / 10;
+        if (t == 0) { break; }
+    }
+    forge total = digs;
+    if (neg) { total = total + 1; }
+    if (pad != 0 && total < w) {
+        forge k = total;
+        while (k < w) {
+            _tz_app_char(pad);
+            k = k + 1;
+        }
+    }
+    if (neg) { _tz_app_char(45); }
+    forge pos = digs;
+    forge buf: stone = calloc(1, 24) as stone;
+    while (pos > 0) {
+        pos = pos - 1;
+        _nl_put_u8(buf + pos, 48 + x % 10);
+        x = x / 10;
+    }
+    _tz_app_bytes(buf, digs);
+    free(_nl_ptr(buf));
+}
+
+vein _tz_app_char(c: stone) -> void {
+    if (__tz_on < 4095) {
+        _nl_put_u8(__tz_o + __tz_on, c);
+        __tz_on = __tz_on + 1;
+    }
+}
+
+// texto C -> stone (para os nomes fixos de dia e mes)
+vein _tz_as_st(s: obsidian) -> stone {
+    return s as stone;
+}
+
+// stone -> texto C (o `as` de ponteiro so vale dentro de fracture)
+vein _tz_as_ob(p: stone) -> obsidian {
+    forge o: obsidian = "";
+    fracture { o = p as obsidian; }
+    return o;
+}
+
+vein _tz_nome_sem(dias: bool, i: stone) -> obsidian {
+    if (dias) {
+        if (i == 0) { return "Sunday"; }
+        if (i == 1) { return "Monday"; }
+        if (i == 2) { return "Tuesday"; }
+        if (i == 3) { return "Wednesday"; }
+        if (i == 4) { return "Thursday"; }
+        if (i == 5) { return "Friday"; }
+        return "Saturday";
+    }
+    if (i == 0) { return "January"; }
+    if (i == 1) { return "February"; }
+    if (i == 2) { return "March"; }
+    if (i == 3) { return "April"; }
+    if (i == 4) { return "May"; }
+    if (i == 5) { return "June"; }
+    if (i == 6) { return "July"; }
+    if (i == 7) { return "August"; }
+    if (i == 8) { return "September"; }
+    if (i == 9) { return "October"; }
+    if (i == 10) { return "November"; }
+    return "December";
+}
+
+// semanas ISO do ano y (52 ou 53)
+vein _tz_iso_weeks(y: stone) -> stone {
+    forge p1 = (y + y / 4 - y / 100 + y / 400) % 7;
+    forge y1 = y - 1;
+    forge p0 = (y1 + y1 / 4 - y1 / 100 + y1 / 400) % 7;
+    if (p1 == 4 || p0 == 3) { return 53; }
+    return 52;
+}
+
+// formata fmt com o tm (endereco); acrescenta em __tz_o
+vein _tz_fmt(fmt: obsidian, tm: stone) -> void {
+    forge f: stone = fmt as stone;
+    forge n = strlen(fmt);
+    forge i: stone = 0;
+    while (i < n) {
+        forge c = _nl_u8(f + i);
+        if (c != 37 || i + 1 >= n) {
+            _tz_app_bytes(f + i, 1);
+            i = i + 1;
+        } else {
+            i = i + 1;
+            // flags: '-' sem preenchimento, '_' espaco, '0' zeros, '^' maiusculas
+            forge flag: stone = 0;
+            while (i < n && (_nl_u8(f + i) == 45 || _nl_u8(f + i) == 95 || _nl_u8(f + i) == 48 || _nl_u8(f + i) == 94 || _nl_u8(f + i) == 35)) {
+                if (_nl_u8(f + i) != 94 && _nl_u8(f + i) != 35) { flag = _nl_u8(f + i); }
+                i = i + 1;
+            }
+            forge sp = _nl_u8(f + i);
+            i = i + 1;
+            forge sec = _tz_i32(tm);
+            forge mi = _tz_i32(tm + 4);
+            forge hr = _tz_i32(tm + 8);
+            forge md = _tz_i32(tm + 12);
+            forge mo = _tz_i32(tm + 16);
+            forge yr = _tz_i32(tm + 20) + 1900;
+            forge wd = _tz_i32(tm + 24);
+            forge yd = _tz_i32(tm + 28);
+            forge hr12 = hr % 12;
+            if (hr12 == 0) { hr12 = 12; }
+            forge pad: stone = 48;
+            if (flag == 95) { pad = 32; }
+            if (flag == 45) { pad = 0; }
+            forge padsp: stone = 32;
+            if (flag == 48) { padsp = 48; }
+            // numeros: largura padrao e preenchimento padrao (0 ou espaco)
+            if (sp == 89) { _tz_app_num(yr, 0, 0); }
+            else if (sp == 109) { _tz_app_num(mo + 1, 2, pad); }
+            else if (sp == 100) { _tz_app_num(md, 2, pad); }
+            else if (sp == 101) { _tz_app_num(md, 2, padsp); }
+            else if (sp == 72) { _tz_app_num(hr, 2, pad); }
+            else if (sp == 107) { _tz_app_num(hr, 2, padsp); }
+            else if (sp == 73) { _tz_app_num(hr12, 2, pad); }
+            else if (sp == 108) { _tz_app_num(hr12, 2, padsp); }
+            else if (sp == 77) { _tz_app_num(mi, 2, pad); }
+            else if (sp == 83) { _tz_app_num(sec, 2, pad); }
+            else if (sp == 106) { _tz_app_num(yd + 1, 3, pad); }
+            else if (sp == 121) { _tz_app_num(((yr % 100) + 100) % 100, 2, pad); }
+            else if (sp == 67) { _tz_app_num(_tz_fdiv(yr, 100), 2, pad); }
+            else if (sp == 117) {
+                forge uw = wd;
+                if (wd == 0) { uw = 7; }
+                _tz_app_num(uw, 1, 0);
+            }
+            else if (sp == 119) { _tz_app_num(wd, 1, 0); }
+            else if (sp == 85) { _tz_app_num((yd + 7 - wd) / 7, 2, pad); }
+            else if (sp == 87) { _tz_app_num((yd + 7 - (wd + 6) % 7) / 7, 2, pad); }
+            else if (sp == 86 || sp == 71 || sp == 103) {
+                // ISO 8601: semana e ano
+                forge iwd = (wd + 6) % 7 + 1;
+                forge wk = (yd + 1 - iwd + 10) / 7;
+                forge iy = yr;
+                if (wk < 1) {
+                    iy = yr - 1;
+                    wk = _tz_iso_weeks(iy);
+                } else if (wk > _tz_iso_weeks(yr)) {
+                    wk = 1;
+                    iy = yr + 1;
+                }
+                if (sp == 86) { _tz_app_num(wk, 2, pad); }
+                else if (sp == 71) { _tz_app_num(iy, 0, 0); }
+                else { _tz_app_num(((iy % 100) + 100) % 100, 2, pad); }
+            }
+            else if (sp == 115) {
+                // segundos desde 1970 (mktime de uma copia)
+                forge copia: stone = calloc(1, 64) as stone;
+                _nl_copy_bytes(copia, tm, 56);
+                _tz_app_num(mktime(_nl_ptr(copia)), 0, 0);
+                free(_nl_ptr(copia));
+            }
+            else if (sp == 97) {
+                _tz_app_bytes(_tz_as_st(_tz_nome_sem(true, wd)), 3);
+            }
+            else if (sp == 65) {
+                _tz_app_str(_tz_nome_sem(true, wd));
+            }
+            else if (sp == 98 || sp == 104) {
+                _tz_app_bytes(_tz_as_st(_tz_nome_sem(false, mo)), 3);
+            }
+            else if (sp == 66) {
+                _tz_app_str(_tz_nome_sem(false, mo));
+            }
+            else if (sp == 112) { if (hr < 12) { _tz_app_str("AM"); } else { _tz_app_str("PM"); } }
+            else if (sp == 80) { if (hr < 12) { _tz_app_str("am"); } else { _tz_app_str("pm"); } }
+            else if (sp == 99) { _tz_fmt("%a %b %e %H:%M:%S %Y", tm); }
+            else if (sp == 68 || sp == 120) { _tz_fmt("%m/%d/%y", tm); }
+            else if (sp == 70) { _tz_fmt("%Y-%m-%d", tm); }
+            else if (sp == 82) { _tz_fmt("%H:%M", tm); }
+            else if (sp == 84 || sp == 88) { _tz_fmt("%H:%M:%S", tm); }
+            else if (sp == 114) { _tz_fmt("%I:%M:%S %p", tm); }
+            else if (sp == 110) { _tz_app_str("\n"); }
+            else if (sp == 116) { _tz_app_str("\t"); }
+            else if (sp == 37) { _tz_app_str("%"); }
+            else if (sp == 122) {
+                // +hhmm pelo deslocamento do tm
+                forge off = _nl_u64(tm + 40);
+                if (off < 0) { _tz_app_str("-"); off = -off; } else { _tz_app_str("+"); }
+                _tz_app_num(off / 3600, 2, 48);
+                _tz_app_num((off / 60) % 60, 2, 48);
+            }
+            else if (sp == 90) {
+                forge zp = _nl_u64(tm + 48);
+                if (zp != 0) {
+                    forge zn: stone = 0;
+                    while (_nl_u8(zp + zn) != 0) { zn = zn + 1; }
+                    _tz_app_bytes(zp, zn);
+                }
+            }
+            else {
+                _tz_app_char(37);
+                _tz_app_bytes(f + i - 1, 1);
+            }
+        }
+    }
+}
+
+// strftime(buf, max, fmt, tm): bytes escritos sem o NUL, ou 0 se nao cabe
+vein strftime(buf: *stone, max: stone, fmt: obsidian, tm: *stone) -> stone {
+    if (__tz_o == 0) { __tz_o = calloc(1, 4096) as stone; }
+    __tz_on = 0;
+    _tz_fmt(fmt, _nl_ptr_s(tm));
+    if (__tz_on + 1 > max) { return 0; }
+    _nl_copy_bytes(_nl_ptr_s(buf), __tz_o, __tz_on);
+    _nl_put_u8(_nl_ptr_s(buf) + __tz_on, 0);
+    return __tz_on;
+}

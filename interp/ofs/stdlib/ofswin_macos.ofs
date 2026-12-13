@@ -1,0 +1,246 @@
+// OFS Standard Library — ofswin_macos: a variante do ofswin para o macOS.
+// `attach {ofswin}` escolhe este arquivo quando OFSCC_TARGET e apple, darwin ou
+// macos (ver target_variant_suffixes no ofscc). Mesma API de ofswin.ofs, mas so
+// com o backend cocoa (cocoa_macos.ofs): nao anexa x11win nem wlwin, entao nao
+// precisa dos cabecalhos de X11 nem do Wayland no build.
+//
+//   attach {ofswin}
+//   ofswin.open("Meu App", 1280, 800)
+//   while (ofswin.is_open()) {
+//       forge ev = ofswin.poll()
+//       while (ev != 0) { ... ev = ofswin.poll() }
+//       ofswin.present(cv)
+//       ofswin.sleep_ms(8)
+//   }
+//
+// Com `attach {F:ofswin.ofs}` (caminho direto) o arquivo base e usado e, no macOS,
+// ele ainda puxa x11win/wlwin. Para o macOS, use `attach {ofswin}`.
+// Se OFS_WINDOW pedir x11 ou wayland, aqui nao ha outro backend: open() falha.
+
+claim rift, abyss
+
+attach {F:cocoa_macos.ofs}
+attach {F:canvas.ofs}
+
+extern vein getenv(name: obsidian) -> obsidian
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+extern vein ofs_alloc(size: stone) -> *stone
+rift vein _ofw_exe_path(buf: *stone, size: *u32) -> i32 bind "_NSGetExecutablePath" abi c
+
+namespace ofswin {
+
+    // pasta de um caminho (sem a barra final); "" se nao houver barra
+    vein _exe_pai(p: obsidian) -> obsidian {
+        forge i = ofs_str_len(p) - 1;
+        while (i >= 0) {
+            forge c = ofs_str_char_at_known(p, i);
+            if (c == 47 || c == 92) { return ofs_str_substr(p, 0, i); }
+            i--;
+        }
+        return "";
+    }
+
+    // pasta do executavel (_NSGetExecutablePath), "" se nao der
+    vein exe_dir() -> obsidian {
+        forge out = "";
+        fracture {
+            forge buf: *stone = ofs_alloc(4104);
+            forge tam: *stone = ofs_alloc(8);
+            *(tam as *u32) = 4096 as u32;
+            if (_ofw_exe_path(buf, tam as *u32) == (0 as i32)) {
+                out = _exe_pai(((buf as stone) as obsidian) + "");
+            }
+        }
+        return out;
+    }
+
+    // Tipos de evento (iguais aos de x11win, wlwin e cocoa_macos)
+    forge EV_NONE: stone = 0;
+    forge EV_KEY: stone = 1;
+    forge EV_MOUSE_DOWN: stone = 2;
+    forge EV_MOUSE_UP: stone = 3;
+    forge EV_MOUSE_MOVE: stone = 4;
+    forge EV_WHEEL: stone = 5;
+    forge EV_RESIZE: stone = 6;
+    forge EV_CLOSE: stone = 7;
+    forge EV_EXPOSE: stone = 8;
+    forge EV_LEAVE: stone = 9;
+    // arquivo solto na janela: caminho em ev_text (UTF-8), posicao em ev_x/ev_y; um evento por arquivo
+    forge EV_DROP: stone = 10;
+
+    forge CURSOR_ARROW: stone = 0;
+    forge CURSOR_HAND: stone = 1;
+    forge CURSOR_TEXT: stone = 2;
+
+    // Dados do ultimo evento (copiados do backend em poll())
+    forge ev_x: stone = 0;
+    forge ev_y: stone = 0;
+    forge ev_button: stone = 0;
+    forge ev_key: stone = 0;
+    forge ev_text: obsidian = "";
+    forge ev_mods: stone = 0;
+
+    // Escolha do backend: o cocoa, se a janela abriu
+    vein backend() -> obsidian {
+        if (cocoa_macos.is_open()) { return "cocoa"; }
+        return "none";
+    }
+
+    // Abre a janela AppKit. false = nao abriu (ver mensagem do cocoa_macos).
+    vein open(title: obsidian, w: stone, h: stone) -> bool {
+        forge forced = getenv("OFS_WINDOW");
+        if (forced != null) {
+            if (ofs_str_eq(forced, "x11") || ofs_str_eq(forced, "wayland")) {
+                echo("[ofswin] OFS_WINDOW=" + forced + " nao existe no macOS (use cocoa)");
+                return false;
+            }
+        }
+        return cocoa_macos.open(title, w, h);
+    }
+
+    vein close() -> void {
+        cocoa_macos.close();
+    }
+
+    vein is_open() -> bool {
+        return cocoa_macos.is_open();
+    }
+
+    vein width() -> stone {
+        return cocoa_macos.width();
+    }
+
+    vein height() -> stone {
+        return cocoa_macos.height();
+    }
+
+    // Escala de HiDPI: sempre 1 nesta versao (ver cocoa_macos.ofs)
+    vein dpi() -> stone {
+        return cocoa_macos.dpi();
+    }
+
+    vein scale() -> stone {
+        return cocoa_macos.scale();
+    }
+
+    // A barra de titulo e a do macOS
+    vein decor() -> obsidian {
+        return "wm";
+    }
+
+    // Codepoint -> texto UTF-8 (funcao pura, como utf8 do x11win)
+    vein utf8(cp: stone) -> obsidian {
+        fracture {
+            forge buf: *u8 = ofs_alloc(8) as *u8;
+            forge base = buf as stone;
+            forge n = 0;
+            if (cp < 128) {
+                _put(base, 0, cp);
+                n = 1;
+            } else if (cp < 2048) {
+                _put(base, 0, 192 | (cp >> 6));
+                _put(base, 1, 128 | (cp & 63));
+                n = 2;
+            } else if (cp < 65536) {
+                _put(base, 0, 224 | (cp >> 12));
+                _put(base, 1, 128 | ((cp >> 6) & 63));
+                _put(base, 2, 128 | (cp & 63));
+                n = 3;
+            } else {
+                _put(base, 0, 240 | (cp >> 18));
+                _put(base, 1, 128 | ((cp >> 12) & 63));
+                _put(base, 2, 128 | ((cp >> 6) & 63));
+                _put(base, 3, 128 | (cp & 63));
+                n = 4;
+            }
+            _put(base, n, 0);
+            return base as obsidian;
+        }
+    }
+
+    vein _put(base: stone, i: stone, v: stone) -> void {
+        fracture {
+            forge p: *u8 = (base + i) as *u8;
+            forge b: u8 = (v & 255) as u8;
+            fracture {
+                *p = b;
+            }
+        }
+    }
+
+    vein mouse_x() -> stone {
+        return cocoa_macos.mouse_x();
+    }
+
+    vein mouse_y() -> stone {
+        return cocoa_macos.mouse_y();
+    }
+
+    // Texto da area de transferencia ("" se vazia ou sem texto)
+    vein clipboard() -> obsidian {
+        return cocoa_macos.clipboard();
+    }
+
+    // Poe texto na area de transferencia (true = conseguiu)
+    vein set_clipboard(t: obsidian) -> bool {
+        return cocoa_macos.set_clipboard(t);
+    }
+
+    vein set_min_size(w: stone, h: stone) -> void {
+        cocoa_macos.set_min_size(w, h);
+    }
+
+    // janela sem borda (o app desenha a barra de titulo): chamar antes do open
+    vein set_frameless(on: bool) -> void { cocoa_macos.set_frameless(on); }
+    // app_id (Wayland): sem efeito no macOS
+    vein set_app_id(id: obsidian) -> void { }
+    // fundo transparente ainda nao suportado: o runtime pinta o fundo do tema
+    vein set_alpha(on: bool) -> void { }
+    vein alpha_ok() -> bool { return false; }
+    // comeca a arrastar a janela (no clique do botao esquerdo)
+    vein start_move() -> void { cocoa_macos.start_move(); }
+    vein minimize() -> void { cocoa_macos.minimize(); }
+    vein toggle_maximize() -> void { cocoa_macos.toggle_maximize(); }
+    vein is_maximized() -> bool { return cocoa_macos.is_maximized(); }
+
+    vein set_title(t: obsidian) -> void {
+        cocoa_macos.set_title(t);
+    }
+
+    vein set_cursor(kind: stone) -> void {
+        cocoa_macos.set_cursor(kind);
+    }
+
+    vein set_icon(icon: Canvas) -> void {
+        cocoa_macos.set_icon(icon);
+    }
+
+    // false: a apresentacao copia os pixels para o CALayer (ver cocoa_macos.ofs)
+    vein shm_active() -> bool {
+        return false;
+    }
+
+    vein now_ms() -> stone {
+        return cocoa_macos.now_ms();
+    }
+
+    vein sleep_ms(ms: stone) -> void {
+        cocoa_macos.sleep_ms(ms);
+    }
+
+    vein present(cv: Canvas) -> void {
+        cocoa_macos.present(cv);
+    }
+
+    // Proximo evento (EV_*) ou EV_NONE. Copia os campos ev_* do cocoa_macos.
+    vein poll() -> stone {
+        forge t = cocoa_macos.poll();
+        ev_x = cocoa_macos.ev_x;
+        ev_y = cocoa_macos.ev_y;
+        ev_button = cocoa_macos.ev_button;
+        ev_key = cocoa_macos.ev_key;
+        ev_text = cocoa_macos.ev_text;
+        ev_mods = cocoa_macos.ev_mods;
+        return t;
+    }
+}

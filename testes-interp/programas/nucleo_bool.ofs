@@ -1,0 +1,9 @@
+// Comparacoes e operadores logicos impressos
+core main() {
+    forge a: stone = 3;
+    forge b: stone = 5;
+    echo(a < b);
+    echo(a == b);
+    echo(a != b);
+    echo(a > b);
+}

@@ -1,0 +1,8 @@
+//! claim rift
+// reserva do xenolith (X4) para android/asset_manager.h: so as funcoes que a stdlib usa.
+// Gerada do clang do NDK (android26) e conferida contra o leitor proprio.
+// Nao edite a mao sem refazer a conferencia (docs/LANGUAGE_REFERENCE.md, secao xenolith).
+extern vein AAssetManager_open(a0: *stone, a1: obsidian, a2: i32) -> *stone
+extern vein AAsset_read(a0: *stone, a1: *stone, a2: stone) -> i32
+extern vein AAsset_close(a0: *stone) -> void
+extern vein AAsset_getLength(a0: *stone) -> stone

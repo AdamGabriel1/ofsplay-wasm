@@ -1,0 +1,521 @@
+// OFS Standard Library — HTTP/1.1 & HTTPS Client + Helpers (Onda 3)
+// Suporta IPv4/IPv6 (getaddrinfo), request(method, url, headers, body),
+// Transfer-Encoding: chunked, redirecionamentos (301/302/303/307/308),
+// corpo binario (body_ptr + body_len) e HTTPS via tls.ofs / tls_windows.ofs.
+
+claim rift
+
+attach {net}
+attach {tls}
+
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_contains(haystack: obsidian, needle: obsidian) -> bool
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein ofs_str_char_at_known(s: obsidian, idx: stone) -> stone
+extern vein ofs_stone_to_obsidian(v: stone) -> obsidian
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+
+monolith HttpResponse {
+    status: stone
+    body: obsidian
+    content_type: obsidian
+    headers: obsidian
+    body_ptr: *stone
+    body_len: stone
+    url: obsidian
+}
+
+monolith HttpUrl {
+    scheme: obsidian
+    host: obsidian
+    port: stone
+    path: obsidian
+}
+
+namespace http {
+    forge last_error: obsidian = "";
+
+    vein _lower_ascii(c: stone) -> stone {
+        if (c >= 65 && c <= 90) { return c + 32; }
+        return c;
+    }
+
+    vein _ieq(a: obsidian, b: obsidian) -> bool {
+        forge la = ofs_str_len(a);
+        forge lb = ofs_str_len(b);
+        if (la != lb) { return false; }
+        forge i = 0;
+        while (i < la) {
+            if (_lower_ascii(ofs_str_char_at_known(a, i)) != _lower_ascii(ofs_str_char_at_known(b, i))) {
+                return false;
+            }
+            i++;
+        }
+        return true;
+    }
+
+    vein _icontains(hay: obsidian, needle: obsidian) -> bool {
+        forge nh = ofs_str_len(hay);
+        forge nn = ofs_str_len(needle);
+        if (nn == 0) { return true; }
+        if (nh < nn) { return false; }
+        forge i = 0;
+        while (i <= nh - nn) {
+            forge j = 0;
+            while (j < nn && _lower_ascii(ofs_str_char_at_known(hay, i + j)) == _lower_ascii(ofs_str_char_at_known(needle, j))) {
+                j++;
+            }
+            if (j == nn) { return true; }
+            i++;
+        }
+        return false;
+    }
+
+    vein _trim_ows(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge a = 0;
+        while (a < n && (ofs_str_char_at_known(s, a) == 32 || ofs_str_char_at_known(s, a) == 9 || ofs_str_char_at_known(s, a) == 13)) { a++; }
+        forge b = n;
+        while (b > a && (ofs_str_char_at_known(s, b - 1) == 32 || ofs_str_char_at_known(s, b - 1) == 9 || ofs_str_char_at_known(s, b - 1) == 13)) { b--; }
+        return ofs_str_substr(s, a, b - a);
+    }
+
+    vein _parse_pos_int(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        if (n == 0) { return -1; }
+        forge v = 0;
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at_known(s, i);
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + (c - 48);
+            i++;
+        }
+        return v;
+    }
+
+    vein parse_url(url: obsidian) -> HttpUrl {
+        forge u: HttpUrl;
+        u.scheme = "http";
+        u.host = "";
+        u.port = 80;
+        u.path = "/";
+
+        forge n = ofs_str_len(url);
+        forge pos = 0;
+        if (n >= 8 && _ieq(ofs_str_substr(url, 0, 8), "https://")) {
+            u.scheme = "https";
+            u.port = 443;
+            pos = 8;
+        } else if (n >= 7 && _ieq(ofs_str_substr(url, 0, 7), "http://")) {
+            u.scheme = "http";
+            u.port = 80;
+            pos = 7;
+        }
+
+        forge slash = pos;
+        while (slash < n && ofs_str_char_at_known(url, slash) != 47 && ofs_str_char_at_known(url, slash) != 63) {
+            slash++;
+        }
+        forge auth = ofs_str_substr(url, pos, slash - pos);
+        if (slash < n) {
+            if (ofs_str_char_at_known(url, slash) == 63) {
+                u.path = "/" + ofs_str_substr(url, slash, n - slash);
+            } else {
+                u.path = ofs_str_substr(url, slash, n - slash);
+            }
+        }
+        forge alen = ofs_str_len(auth);
+        if (alen > 0 && ofs_str_char_at_known(auth, 0) == 91) {
+            // IPv6 literal `[::1]:8080`
+            forge close_b = 1;
+            while (close_b < alen && ofs_str_char_at_known(auth, close_b) != 93) { close_b++; }
+            u.host = ofs_str_substr(auth, 1, close_b - 1);
+            if (close_b + 2 < alen && ofs_str_char_at_known(auth, close_b + 1) == 58) {
+                forge p = _parse_pos_int(ofs_str_substr(auth, close_b + 2, alen - close_b - 2));
+                if (p > 0) { u.port = p; }
+            }
+        } else {
+            forge colon = -1;
+            forge i = 0;
+            while (i < alen) {
+                if (ofs_str_char_at_known(auth, i) == 58) { colon = i; break; }
+                i++;
+            }
+            if (colon >= 0) {
+                u.host = ofs_str_substr(auth, 0, colon);
+                forge p2 = _parse_pos_int(ofs_str_substr(auth, colon + 1, alen - colon - 1));
+                if (p2 > 0) { u.port = p2; }
+            } else {
+                u.host = auth;
+            }
+        }
+        return u;
+    }
+
+    vein _authority_of(u: HttpUrl) -> obsidian {
+        forge h = u.host;
+        if (ofs_str_contains(h, ":")) { h = "[" + h + "]"; }
+        if ((ofs_str_eq(u.scheme, "http") && u.port == 80) ||
+            (ofs_str_eq(u.scheme, "https") && u.port == 443)) {
+            return h;
+        }
+        return h + ":" + ofs_stone_to_obsidian(u.port);
+    }
+
+    vein resolve_redirect(base_url: obsidian, loc: obsidian) -> obsidian {
+        forge l = _trim_ows(loc);
+        forge ln = ofs_str_len(l);
+        if (ln == 0) { return base_url; }
+        if (ln >= 8 && (_ieq(ofs_str_substr(l, 0, 8), "https://") || _ieq(ofs_str_substr(l, 0, 7), "http://"))) {
+            return l;
+        }
+        forge bu = parse_url(base_url);
+        forge auth = _authority_of(bu);
+        if (ln >= 2 && ofs_str_char_at_known(l, 0) == 47 && ofs_str_char_at_known(l, 1) == 47) {
+            return bu.scheme + ":" + l;
+        }
+        if (ofs_str_char_at_known(l, 0) == 47) {
+            return bu.scheme + "://" + auth + l;
+        }
+        // Relativo ao diretorio de bu.path
+        forge p = bu.path;
+        forge pn = ofs_str_len(p);
+        forge last_sl = 0;
+        forge i = 0;
+        while (i < pn && ofs_str_char_at_known(p, i) != 63) {
+            if (ofs_str_char_at_known(p, i) == 47) { last_sl = i; }
+            i++;
+        }
+        return bu.scheme + "://" + auth + ofs_str_substr(p, 0, last_sl + 1) + l;
+    }
+
+    vein header_get(raw_headers: obsidian, name: obsidian) -> obsidian {
+        forge n = ofs_str_len(raw_headers);
+        forge i = 0;
+        while (i < n) {
+            forge le = i;
+            while (le < n && ofs_str_char_at_known(raw_headers, le) != 10) { le++; }
+            forge line = ofs_str_substr(raw_headers, i, le - i);
+            forge ln = ofs_str_len(line);
+            forge col = -1;
+            forge k = 0;
+            while (k < ln) {
+                if (ofs_str_char_at_known(line, k) == 58) { col = k; break; }
+                k++;
+            }
+            if (col > 0) {
+                forge hn = _trim_ows(ofs_str_substr(line, 0, col));
+                if (_ieq(hn, name)) {
+                    return _trim_ows(ofs_str_substr(line, col + 1, ln - col - 1));
+                }
+            }
+            i = le + 1;
+        }
+        return "";
+    }
+
+    vein response(status: stone, content_type: obsidian, body: obsidian) -> obsidian {
+        forge status_msg = "OK";
+        if (status == 404) {
+            status_msg = "Not Found";
+        } else if (status == 500) {
+            status_msg = "Internal Server Error";
+        } else if (status == 201) {
+            status_msg = "Created";
+        } else if (status == 400) {
+            status_msg = "Bad Request";
+        }
+        forge head = "HTTP/1.1 " + ofs_stone_to_obsidian(status) + " " + status_msg + "\r\n";
+        head = head + "Content-Type: " + content_type + "\r\n";
+        head = head + "Content-Length: " + ofs_stone_to_obsidian(ofs_str_len(body)) + "\r\n";
+        head = head + "Connection: close\r\n\r\n";
+        return head + body;
+    }
+
+    vein parse_status_code(response_text: obsidian) -> stone {
+        forge n = ofs_str_len(response_text);
+        if (n < 12) { return 0; }
+        forge i = 0;
+        while (i < n && ofs_str_char_at_known(response_text, i) != 32) { i++; }
+        i++;
+        if (i + 3 > n) { return 0; }
+        forge c0 = ofs_str_char_at_known(response_text, i) - 48;
+        forge c1 = ofs_str_char_at_known(response_text, i + 1) - 48;
+        forge c2 = ofs_str_char_at_known(response_text, i + 2) - 48;
+        if (c0 >= 0 && c0 <= 9 && c1 >= 0 && c1 <= 9 && c2 >= 0 && c2 <= 9) {
+            return c0 * 100 + c1 * 10 + c2;
+        }
+        return 0;
+    }
+
+    vein extract_body(response_text: obsidian) -> obsidian {
+        forge len = ofs_str_len(response_text);
+        forge i = 0;
+        while (i < len - 3) {
+            if (ofs_str_char_at_known(response_text, i) == 13 &&
+                ofs_str_char_at_known(response_text, i + 1) == 10 &&
+                ofs_str_char_at_known(response_text, i + 2) == 13 &&
+                ofs_str_char_at_known(response_text, i + 3) == 10) {
+                return ofs_str_substr(response_text, i + 4, len - (i + 4));
+            }
+            i++;
+        }
+        forge j = 0;
+        while (j < len - 1) {
+            if (ofs_str_char_at_known(response_text, j) == 10 &&
+                ofs_str_char_at_known(response_text, j + 1) == 10) {
+                return ofs_str_substr(response_text, j + 2, len - (j + 2));
+            }
+            j++;
+        }
+        return response_text;
+    }
+
+    vein _buf_byte(ptr: stone, idx: stone) -> stone {
+        fracture {
+            forge p: *u8 = (ptr + idx) as *u8;
+            return (*p) as stone;
+        }
+    }
+
+    vein _find_hdr_end(base: stone, total: stone, sep_len_out: *stone) -> stone {
+        forge i = 0;
+        while (i + 3 < total) {
+            if (_buf_byte(base, i) == 13 && _buf_byte(base, i + 1) == 10 &&
+                _buf_byte(base, i + 2) == 13 && _buf_byte(base, i + 3) == 10) {
+                fracture { *sep_len_out = 4; }
+                return i;
+            }
+            i++;
+        }
+        forge j = 0;
+        while (j + 1 < total) {
+            if (_buf_byte(base, j) == 10 && _buf_byte(base, j + 1) == 10) {
+                fracture { *sep_len_out = 2; }
+                return j;
+            }
+            j++;
+        }
+        fracture { *sep_len_out = 0; }
+        return -1;
+    }
+
+    vein decode_chunked_buf(src: *stone, src_len: stone, out_len_ptr: *stone) -> *stone {
+        fracture {
+            forge out: *stone = ofs_alloc(src_len + 8);
+            forge opos = 0;
+            forge pos = 0;
+            forge base = src as stone;
+            while (pos < src_len) {
+                forge csz = 0;
+                forge got_hex = false;
+                while (pos < src_len) {
+                    forge b = _buf_byte(base, pos);
+                    if (b == 13 || b == 10 || b == 59) { break; }
+                    forge d = -1;
+                    if (b >= 48 && b <= 57) { d = b - 48; }
+                    else if (b >= 97 && b <= 102) { d = b - 87; }
+                    else if (b >= 65 && b <= 70) { d = b - 55; }
+                    if (d >= 0) {
+                        csz = csz * 16 + d;
+                        got_hex = true;
+                    }
+                    pos++;
+                }
+                while (pos < src_len && _buf_byte(base, pos) != 10) { pos++; }
+                if (pos < src_len && _buf_byte(base, pos) == 10) { pos++; }
+                if (!got_hex || csz == 0) { break; }
+                if (pos + csz > src_len) { csz = src_len - pos; }
+                if (csz > 0) {
+                    memcpy((out as stone + opos) as *stone, (base + pos) as *stone, csz);
+                    opos = opos + csz;
+                    pos = pos + csz;
+                }
+                if (pos + 1 < src_len && _buf_byte(base, pos) == 13 && _buf_byte(base, pos + 1) == 10) {
+                    pos = pos + 2;
+                } else if (pos < src_len && _buf_byte(base, pos) == 10) {
+                    pos++;
+                }
+            }
+            forge term: *u8 = (out as stone + opos) as *u8;
+            *term = 0 as u8;
+            if (out_len_ptr != null) { *out_len_ptr = opos; }
+            return out;
+        }
+    }
+
+    vein decode_chunked(s: obsidian) -> obsidian {
+        fracture {
+            forge olen: *stone = ofs_alloc(8);
+            *olen = 0;
+            forge p = decode_chunked_buf((s as stone) as *stone, ofs_str_len(s), olen);
+            ofs_free(olen);
+            return (p as stone) as obsidian;
+        }
+    }
+
+    vein _request_once(method: obsidian, url: obsidian, headers: obsidian, body: obsidian) -> HttpResponse {
+        forge resp: HttpResponse;
+        resp.status = 0;
+        resp.body = "";
+        resp.content_type = "text/plain";
+        resp.headers = "";
+        resp.body_ptr = null;
+        resp.body_len = 0;
+        resp.url = url;
+        last_error = "";
+
+        forge u = parse_url(url);
+        if (ofs_str_len(u.host) == 0) {
+            last_error = "URL invalida: " + url;
+            return resp;
+        }
+        forge use_tls = ofs_str_eq(u.scheme, "https");
+        forge fd = net.tcp_connect_host(u.host, u.port);
+        if (fd < 0) {
+            last_error = "falha ao conectar em " + u.host;
+            return resp;
+        }
+
+        forge req = method + " " + u.path + " HTTP/1.1\r\n";
+        req = req + "Host: " + _authority_of(u) + "\r\n";
+        req = req + "User-Agent: OFS-HTTP/1.1\r\n";
+        req = req + "Accept: */*\r\n";
+        if (ofs_str_len(headers) > 0) {
+            req = req + headers;
+            if (ofs_str_char_at_known(headers, ofs_str_len(headers) - 1) != 10) {
+                req = req + "\r\n";
+            }
+        }
+        forge blen = ofs_str_len(body);
+        if (blen > 0 && !_icontains(headers, "Content-Length:")) {
+            req = req + "Content-Length: " + ofs_stone_to_obsidian(blen) + "\r\n";
+        }
+        if (!_icontains(headers, "Connection:")) {
+            req = req + "Connection: close\r\n";
+        }
+        req = req + "\r\n";
+        if (blen > 0) { req = req + body; }
+
+        forge raw: *stone = null;
+        forge raw_len = 0;
+        if (use_tls) {
+            forge ssl = tls.connect(fd, u.host);
+            if (ssl == null) {
+                last_error = tls.last_error;
+                net.tcp_close(fd);
+                return resp;
+            }
+            tls.send(ssl, req);
+            raw = tls.recv_all(ssl);
+            raw_len = tls.last_len;
+            tls.close(ssl);
+            net.tcp_close(fd);
+        } else {
+            net.tcp_send(fd, req);
+            raw = net.recv_all(fd);
+            raw_len = net.last_len;
+            net.tcp_close(fd);
+        }
+
+        if (raw == null || raw_len <= 0) {
+            last_error = "resposta vazia";
+            return resp;
+        }
+
+        fracture {
+            forge sep_ptr: *stone = ofs_alloc(8);
+            *sep_ptr = 0;
+            forge rbase = raw as stone;
+            forge h_end = _find_hdr_end(rbase, raw_len, sep_ptr);
+            forge sep_len = *sep_ptr;
+            ofs_free(sep_ptr);
+            if (h_end < 0) {
+                resp.body_ptr = raw;
+                resp.body_len = raw_len;
+                resp.body = rbase as obsidian;
+                return resp;
+            }
+            forge hbuf: *stone = ofs_alloc(h_end + 1);
+            if (h_end > 0) { memcpy(hbuf, raw, h_end); }
+            forge hterm: *u8 = ((hbuf as stone) + h_end) as *u8;
+            *hterm = 0 as u8;
+            forge hstr = (hbuf as stone) as obsidian;
+
+            resp.status = parse_status_code(hstr);
+            resp.headers = hstr;
+            forge ct = header_get(hstr, "Content-Type");
+            if (ofs_str_len(ct) > 0) { resp.content_type = ct; }
+
+            forge b_start = h_end + sep_len;
+            forge bl = raw_len - b_start;
+            if (bl < 0) { bl = 0; }
+            forge bbuf: *stone = ofs_alloc(bl + 1);
+            if (bl > 0) { memcpy(bbuf, (rbase + b_start) as *stone, bl); }
+            forge bterm: *u8 = ((bbuf as stone) + bl) as *u8;
+            *bterm = 0 as u8;
+            ofs_free(raw);
+
+            forge te = header_get(hstr, "Transfer-Encoding");
+            if (_icontains(te, "chunked")) {
+                forge dlen_p: *stone = ofs_alloc(8);
+                *dlen_p = 0;
+                forge dec = decode_chunked_buf(bbuf, bl, dlen_p);
+                forge dlen = *dlen_p;
+                ofs_free(dlen_p);
+                ofs_free(bbuf);
+                resp.body_ptr = dec;
+                resp.body_len = dlen;
+                resp.body = (dec as stone) as obsidian;
+            } else {
+                resp.body_ptr = bbuf;
+                resp.body_len = bl;
+                resp.body = (bbuf as stone) as obsidian;
+            }
+            return resp;
+        }
+    }
+
+    vein request(method: obsidian, url: obsidian, headers: obsidian = "", body: obsidian = "") -> HttpResponse {
+        forge cur_url = url;
+        forge cur_m = method;
+        forge cur_b = body;
+        forge hops = 0;
+        while (hops < 5) {
+            forge r = _request_once(cur_m, cur_url, headers, cur_b);
+            if (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
+                forge loc = header_get(r.headers, "Location");
+                if (ofs_str_len(loc) == 0) { return r; }
+                cur_url = resolve_redirect(cur_url, loc);
+                if (r.status == 303 || ((r.status == 301 || r.status == 302) && ofs_str_eq(cur_m, "POST"))) {
+                    cur_m = "GET";
+                    cur_b = "";
+                }
+                hops++;
+                continue;
+            }
+            return r;
+        }
+        return _request_once(cur_m, cur_url, headers, cur_b);
+    }
+
+    vein fetch(url: obsidian) -> HttpResponse {
+        return request("GET", url, "", "");
+    }
+
+    // Compativel com chamadores antigos: GET direto em ip:port
+    vein get(ip: obsidian, port: stone, host: obsidian, path: obsidian) -> HttpResponse {
+        forge u = "http://" + ip + ":" + ofs_stone_to_obsidian(port) + path;
+        forge extra = "";
+        if (ofs_str_len(host) > 0 && !ofs_str_eq(host, ip)) {
+            forge req_m = _request_once("GET", u, "Host: " + host + "\r\n", "");
+            return req_m;
+        }
+        return _request_once("GET", u, extra, "");
+    }
+}

@@ -1,0 +1,450 @@
+// OFS Standard Library — chrono: tempo, datas e duracoes
+//
+//   attach {chrono}
+//   core main() {
+//       echo(chrono.now_ms())                       // relogio de parede, ms desde 1970 UTC
+//       forge t0 = chrono.mono_ns()                 // relogio monotonico (so diferencas)
+//       forge d = chrono.utc(951782400)             // DateTime em UTC (29/02/2000)
+//       echo(chrono.format(951782400, "%Y-%m-%d %H:%M:%S %a"))
+//       echo(chrono.parse_iso("2024-03-01T12:00:00-03:00"))   // unix segundos
+//       echo(chrono.fmt_duration(chrono.hours(1) + chrono.sec(2)))  // 1h 00m 02s
+//   }
+//
+// Conversoes de data (utc, make_utc, format, parse_iso) sao aritmetica pura:
+// a mesma saida no `ofs run`, no `ofs build` e em qualquer sistema. Quem
+// depende do fuso e local(t) e o relogio (now_ms, unix, mono_*), que variam
+// de maquina para maquina.
+//
+// Convencoes:
+//   - tempo de parede: `now_ms()` (ms desde 1970-01-01T00:00:00Z) e `unix()` (s);
+//   - monotonico: `mono_ns()` e `mono_ms()`, nunca voltam; servem para medir;
+//   - DateTime.wday: 0 = domingo ... 6 = sabado (como tm_wday);
+//   - DateTime.yday: 1 = 1o de janeiro ... 366 (o %j de strftime);
+//   - DateTime.offset: segundos a leste do UTC (0 em utc(), o fuso local em local());
+//   - duracoes sao sempre em milissegundos (`stone`): sec(2) = 2000.
+//   - datas invalidas em parse_iso devolvem chrono.BAD_TIME (o menor stone).
+//
+// Plataforma: este arquivo e a versao POSIX (Linux/Android/macOS): clock_gettime,
+// localtime_r e usleep. A versao do Windows e chrono_windows.ofs, com a mesma
+// API e o mesmo codigo puro; a troca e so o `attach` (o namespace e o mesmo).
+
+claim rift
+
+// clock_gettime, usleep e localtime_r vem dos cabecalhos do sistema (xenolith)
+attach {xenolith:time.h}
+attach {xenolith:unistd.h}
+
+// relogio de parede pela camada xen_sys (runtime): ver xenolith.ofs
+extern vein xen_wall_ns() -> stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+extern vein ofs_str_char_at(s: obsidian, i: stone) -> stone
+extern vein ofs_stone_to_obsidian(n: stone) -> obsidian
+
+// Data e hora decomposta. Todos os campos sao `stone`.
+monolith DateTime {
+    year: stone
+    month: stone
+    day: stone
+    hour: stone
+    min: stone
+    sec: stone
+    wday: stone
+    yday: stone
+    offset: stone
+}
+
+namespace chrono {
+    // Valor de parse_iso/parse_iso_ms quando o texto nao e uma data ISO valida.
+    const BAD_TIME: stone = -9223372036854775807 - 1;
+
+    // ---------------------------------------------------------------------
+    // aritmetica de calendario (algoritmo de dias civis, proleptico gregoriano)
+    // ---------------------------------------------------------------------
+
+    // divisao que arredonda para baixo (a / b com b > 0)
+    vein _floor_div(a: stone, b: stone) -> stone {
+        forge q = a / b;
+        if (a < 0 && a % b != 0) { q = q - 1; }
+        return q;
+    }
+
+    // dias desde 1970-01-01 para a data civil (y, m 1..12, d 1..31)
+    vein days_from_civil(y: stone, m: stone, d: stone) -> stone {
+        forge yy = y;
+        if (m <= 2) { yy = yy - 1; }
+        forge era = _floor_div(yy, 400);
+        forge yoe = yy - era * 400;
+        forge mp = m + 9;
+        if (m > 2) { mp = m - 3; }
+        forge doy = (153 * mp + 2) / 5 + d - 1;
+        forge doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    // data civil de z dias desde 1970-01-01, gravada em dt (year, month, day)
+    vein _set_civil(dt: DateTime, z0: stone) -> void {
+        forge z = z0 + 719468;
+        forge era = _floor_div(z, 146097);
+        forge doe = z - era * 146097;
+        forge yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        forge doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        forge mp = (5 * doy + 2) / 153;
+        forge d = doy - (153 * mp + 2) / 5 + 1;
+        forge m = mp + 3;
+        if (mp >= 10) { m = mp - 9; }
+        forge y = yoe + era * 400;
+        if (m <= 2) { y = y + 1; }
+        dt.year = y;
+        dt.month = m;
+        dt.day = d;
+    }
+
+    vein _leap(y: stone) -> bool {
+        return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    }
+
+    vein _days_in_month(y: stone, m: stone) -> stone {
+        if (m == 2) {
+            if (_leap(y)) { return 29; }
+            return 28;
+        }
+        if (m == 4 || m == 6 || m == 9 || m == 11) { return 30; }
+        return 31;
+    }
+
+    // monta o DateTime de `t` segundos UTC deslocado por `off` segundos
+    vein _from_secs(t: stone, off: stone) -> DateTime {
+        forge l = t + off;
+        forge days = _floor_div(l, 86400);
+        forge rem = l - days * 86400;
+        forge dt: DateTime;
+        _set_civil(dt, days);
+        dt.hour = rem / 3600;
+        dt.min = (rem % 3600) / 60;
+        dt.sec = rem % 60;
+        dt.wday = (days % 7 + 11) % 7;
+        dt.yday = days - days_from_civil(dt.year, 1, 1) + 1;
+        dt.offset = off;
+        return dt;
+    }
+
+    // ---------------------------------------------------------------------
+    // conversoes publicas
+    // ---------------------------------------------------------------------
+
+    // DateTime em UTC de `t` (segundos desde 1970-01-01T00:00:00Z)
+    vein utc(t: stone) -> DateTime {
+        return _from_secs(t, 0);
+    }
+
+    // DateTime no fuso local de `t` (o fuso do sistema; `offset` diz quanto)
+    vein local(t: stone) -> DateTime {
+        return _from_secs(t, _utc_offset(t));
+    }
+
+    // segundos desde 1970-01-01T00:00:00Z para a data UTC; mes 1..12, o dia,
+    // hora, minuto e segundo podem passar do limite (normalizam por aritmetica)
+    vein make_utc(y: stone, mo: stone, d: stone, h: stone, mi: stone, s: stone) -> stone {
+        return days_from_civil(y, mo, 1) * 86400 + (d - 1) * 86400 + h * 3600 + mi * 60 + s;
+    }
+
+    // segundos desde 1970 (UTC) do relogio de parede
+    vein unix() -> stone {
+        return _wall_ns() / 1000000000;
+    }
+
+    // milissegundos desde 1970-01-01T00:00:00Z
+    vein now_ms() -> stone {
+        return _wall_ns() / 1000000;
+    }
+
+    // nanossegundos de um relogio monotonico (so diferencas fazem sentido)
+    vein mono_ns() -> stone {
+        return _mono_ns();
+    }
+
+    // milissegundos de um relogio monotonico
+    vein mono_ms() -> stone {
+        return _mono_ns() / 1000000;
+    }
+
+    // dorme `ms` milissegundos (em pedacos de 1 s, para nao estourar usleep)
+    vein sleep_ms(ms: stone) -> void {
+        forge resto = ms;
+        while (resto > 0) {
+            forge pedaco = resto;
+            if (pedaco > 1000) { pedaco = 1000; }
+            _sleep_ms(pedaco);
+            resto = resto - pedaco;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // duracoes (em milissegundos)
+    // ---------------------------------------------------------------------
+
+    vein ms(n: stone) -> stone { return n; }
+    vein sec(n: stone) -> stone { return n * 1000; }
+    vein min(n: stone) -> stone { return n * 60000; }
+    vein hours(n: stone) -> stone { return n * 3600000; }
+    vein days(n: stone) -> stone { return n * 86400000; }
+
+    // "1h 02m 03s", "2m 03s", "3s" ou "250ms"; negativo ganha "-" na frente
+    vein fmt_duration(ms_total: stone) -> obsidian {
+        forge sinal = "";
+        forge t = ms_total;
+        if (t < 0) {
+            sinal = "-";
+            t = 0 - t;
+        }
+        forge total_s = t / 1000;
+        forge h = total_s / 3600;
+        forge m = (total_s % 3600) / 60;
+        forge s = total_s % 60;
+        if (h > 0) {
+            return sinal + ofs_stone_to_obsidian(h) + "h " + _pad(m, 2) + "m " + _pad(s, 2) + "s";
+        }
+        if (m > 0) {
+            return sinal + ofs_stone_to_obsidian(m) + "m " + _pad(s, 2) + "s";
+        }
+        if (total_s > 0) {
+            return sinal + ofs_stone_to_obsidian(s) + "s";
+        }
+        return sinal + ofs_stone_to_obsidian(t) + "ms";
+    }
+
+    // ---------------------------------------------------------------------
+    // texto: format (strftime) e parse_iso
+    // ---------------------------------------------------------------------
+
+    vein _pad(n: stone, w: stone) -> obsidian {
+        forge s = ofs_stone_to_obsidian(n);
+        while (ofs_str_len(s) < w) {
+            s = "0" + s;
+        }
+        return s;
+    }
+
+    // %z: +HHMM (ou -HHMM) a partir de dt.offset
+    vein _zone(off: stone) -> obsidian {
+        forge a = off;
+        forge sinal = "+";
+        if (a < 0) {
+            a = 0 - a;
+            sinal = "-";
+        }
+        return sinal + _pad(a / 3600, 2) + _pad((a % 3600) / 60, 2);
+    }
+
+    vein _spec(dt: DateTime, k: obsidian) -> obsidian {
+        forge meses_curtos: Array<obsidian> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        forge meses: Array<obsidian> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        forge dias_curtos: Array<obsidian> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        forge dias: Array<obsidian> = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        if (k == "Y") { return _pad(dt.year, 4); }
+        if (k == "y") { return _pad(dt.year % 100, 2); }
+        if (k == "m") { return _pad(dt.month, 2); }
+        if (k == "d") { return _pad(dt.day, 2); }
+        if (k == "e") {
+            if (dt.day < 10) { return " " + ofs_stone_to_obsidian(dt.day); }
+            return ofs_stone_to_obsidian(dt.day);
+        }
+        if (k == "H") { return _pad(dt.hour, 2); }
+        if (k == "I") {
+            forge h12 = dt.hour % 12;
+            if (h12 == 0) { h12 = 12; }
+            return _pad(h12, 2);
+        }
+        if (k == "M") { return _pad(dt.min, 2); }
+        if (k == "S") { return _pad(dt.sec, 2); }
+        if (k == "p") {
+            if (dt.hour < 12) { return "AM"; }
+            return "PM";
+        }
+        if (k == "j") { return _pad(dt.yday, 3); }
+        if (k == "a") { return ofs_array_get(dias_curtos, dt.wday); }
+        if (k == "A") { return ofs_array_get(dias, dt.wday); }
+        if (k == "w") { return ofs_stone_to_obsidian(dt.wday); }
+        if (k == "b" || k == "h") { return ofs_array_get(meses_curtos, dt.month - 1); }
+        if (k == "B") { return ofs_array_get(meses, dt.month - 1); }
+        if (k == "z") { return _zone(dt.offset); }
+        if (k == "F") { return _pad(dt.year, 4) + "-" + _pad(dt.month, 2) + "-" + _pad(dt.day, 2); }
+        if (k == "T") { return _pad(dt.hour, 2) + ":" + _pad(dt.min, 2) + ":" + _pad(dt.sec, 2); }
+        if (k == "%") { return "%"; }
+        return "%" + k;
+    }
+
+    // strftime sobre um DateTime. Especificadores: %Y %y %m %d %e %H %I %M %S
+    // %p %j %a %A %b %B %w %z %F %T %% (nomes em ingles). Desconhecido: "%x"
+    // sai como esta.
+    vein format_tm(dt: DateTime, fmt: obsidian) -> obsidian {
+        forge out = "";
+        forge n = ofs_str_len(fmt);
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_substr(fmt, i, 1);
+            if (c == "%" && i + 1 < n) {
+                out = out + _spec(dt, ofs_str_substr(fmt, i + 1, 1));
+                i = i + 2;
+            } else {
+                out = out + c;
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    // format de `t` (segundos desde 1970) em UTC
+    vein format(t: stone, fmt: obsidian) -> obsidian {
+        return format_tm(utc(t), fmt);
+    }
+
+    // valor digito a digito de s[i .. i+n); -1 se algum caractere nao for digito
+    vein _num(s: obsidian, i: stone, n: stone) -> stone {
+        forge v = 0;
+        forge k = 0;
+        while (k < n) {
+            forge c = ofs_str_char_at(s, i + k);
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + (c - 48);
+            k++;
+        }
+        return v;
+    }
+
+    vein _char_is(s: obsidian, i: stone, c: obsidian) -> bool {
+        return ofs_str_substr(s, i, 1) == c;
+    }
+
+    // "YYYY-MM-DD" ou "YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM|-HH:MM]" -> milissegundos
+    // desde 1970 UTC; BAD_TIME se o formato ou um campo estiver fora do intervalo.
+    // Sem fuso, o horario e tratado como UTC. Aceita "T", "t" ou espaco como separador.
+    vein parse_iso_ms(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        if (n < 10) { return BAD_TIME; }
+        if (!_char_is(s, 4, "-") || !_char_is(s, 7, "-")) { return BAD_TIME; }
+        forge y = _num(s, 0, 4);
+        forge mo = _num(s, 5, 2);
+        forge d = _num(s, 8, 2);
+        if (y < 0 || mo < 1 || mo > 12 || d < 1) { return BAD_TIME; }
+        if (d > _days_in_month(y, mo)) { return BAD_TIME; }
+        forge h = 0;
+        forge mi = 0;
+        forge sg = 0;
+        forge frac_ms = 0;
+        forge off_s = 0;
+        forge i = 10;
+        if (n > 10) {
+            if (!(_char_is(s, 10, "T") || _char_is(s, 10, "t") || _char_is(s, 10, " "))) { return BAD_TIME; }
+            if (n < 19 || !_char_is(s, 13, ":") || !_char_is(s, 16, ":")) { return BAD_TIME; }
+            h = _num(s, 11, 2);
+            mi = _num(s, 14, 2);
+            sg = _num(s, 17, 2);
+            if (h < 0 || h > 23 || mi < 0 || mi > 59 || sg < 0 || sg > 59) { return BAD_TIME; }
+            i = 19;
+            if (i < n && _char_is(s, i, ".")) {
+                i = i + 1;
+                forge digs = 0;
+                while (i < n) {
+                    forge c = ofs_str_char_at(s, i);
+                    if (c < 48 || c > 57) { break; }
+                    if (digs < 3) {
+                        frac_ms = frac_ms * 10 + (c - 48);
+                        digs++;
+                    }
+                    i++;
+                }
+                if (digs == 0) { return BAD_TIME; }
+                while (digs < 3) {
+                    frac_ms = frac_ms * 10;
+                    digs++;
+                }
+            }
+            if (i < n) {
+                if (_char_is(s, i, "Z") || _char_is(s, i, "z")) {
+                    i = i + 1;
+                } else if (_char_is(s, i, "+") || _char_is(s, i, "-")) {
+                    forge sinal = 1;
+                    if (_char_is(s, i, "-")) { sinal = -1; }
+                    if (i + 6 > n || !_char_is(s, i + 3, ":")) { return BAD_TIME; }
+                    forge oh = _num(s, i + 1, 2);
+                    forge om = _num(s, i + 4, 2);
+                    if (oh < 0 || oh > 23 || om < 0 || om > 59) { return BAD_TIME; }
+                    off_s = sinal * (oh * 3600 + om * 60);
+                    i = i + 6;
+                } else {
+                    return BAD_TIME;
+                }
+            }
+        }
+        if (i != n) { return BAD_TIME; }
+        forge segundos = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sg - off_s;
+        return segundos * 1000 + frac_ms;
+    }
+
+    // mesmo que parse_iso_ms, em segundos desde 1970 UTC (arredonda para baixo)
+    vein parse_iso(s: obsidian) -> stone {
+        forge ms_v = parse_iso_ms(s);
+        if (ms_v == BAD_TIME) { return BAD_TIME; }
+        return _floor_div(ms_v, 1000);
+    }
+
+    // [plataforma] inicio: POSIX (Linux, Android, macOS)
+    // nanossegundos desde 1970 UTC (CLOCK_REALTIME), pela camada xen_sys (xen_wall_ns).
+    // Medido em 200 mil chamadas (nativo, mediana): 4,6 ms contra 4,8 ms do
+    // clock_gettime direto com ofs_alloc, entao a camada nao piora.
+    vein _wall_ns() -> stone {
+        return xen_wall_ns();
+    }
+
+    // nanossegundos de CLOCK_MONOTONIC
+    vein _mono_ns() -> stone {
+        fracture {
+            forge ts: *stone = ofs_alloc(16);
+            clock_gettime(1, ts);
+            forge sec = *ts;
+            forge pnsec: *stone = fault_step(ts, 1);
+            forge nsec = *pnsec;
+            ofs_free(ts);
+            return sec * 1000000000 + nsec;
+        }
+    }
+
+    vein _sleep_ms(ms: stone) -> void {
+        if (ms > 0) {
+            usleep(ms * 1000);
+        }
+    }
+
+    // le um campo `int`/`unsigned` de 4 bytes da struct tm (offset em bytes)
+    vein _u32(base: stone, off: stone) -> stone {
+        fracture {
+            forge p: *u32 = (base + off) as *u32;
+            return *p as stone;
+        }
+    }
+
+    // segundos a leste do UTC no fuso local, no instante t (tm pelo localtime_r)
+    vein _utc_offset(t: stone) -> stone {
+        fracture {
+            forge tb: *stone = ofs_alloc(8);
+            forge tm: *stone = ofs_alloc(64);
+            *tb = t;
+            if (localtime_r(tb, tm) == null) {
+                ofs_free(tb);
+                ofs_free(tm);
+                return 0;
+            }
+            forge base = tm as stone;
+            // struct tm: sec 0, min 4, hour 8, mday 12, mon 16, year 20
+            forge local_s = make_utc(_u32(base, 20) + 1900, _u32(base, 16) + 1, _u32(base, 12), _u32(base, 8), _u32(base, 4), _u32(base, 0));
+            ofs_free(tb);
+            ofs_free(tm);
+            return local_s - t;
+        }
+    }
+    // [plataforma] fim
+}

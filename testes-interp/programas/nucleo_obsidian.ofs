@@ -1,0 +1,7 @@
+// Concatenacao de texto com + e +=
+core main() {
+    forge s: obsidian = "Ola";
+    forge t: obsidian = s + ", " + "OFS";
+    t += "!";
+    echo(t);
+}

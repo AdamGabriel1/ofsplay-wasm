@@ -1,0 +1,2614 @@
+// OFS Standard Library — gpu_vulkan: backend Vulkan 1.0 (fase 4 do plano GPU).
+//
+// Mesma superficie de gpu_gles (mesmos nomes e assinaturas), para o modulo `gpu`
+// despachar com OFS_GPU=vulkan. Nada e ligado no link: libvulkan.so.1 (Android:
+// libvulkan.so) abre com dlopen, e cada funcao vem por vkGetInstanceProcAddr /
+// vkGetDeviceProcAddr. As chamadas sao tipadas por veins (`endereco as
+// vein(...) -> R`), como em gpu_gles; so inteiros e ponteiros cruzam a fronteira
+// (os floats vao pela memoria). VkResult e lido como i32.
+//
+// Modelo de desenho (igual ao GLES, pixel a pixel):
+//   - o quadro e desenhado num VkImage offscreen B8G8R8A8_UNORM (linha 0 = topo);
+//   - janela: no fim do quadro o offscreen e copiado (vkCmdBlitImage) para a
+//     imagem do swapchain e apresentado (VkSurfaceKHR com xlib/wayland/android);
+//   - texturas sao B8G8R8A8 (bytes B,G,R,A = memoria 0xAARRGGBB, como no GLES);
+//   - lote: uma vkCmdDraw por troca de textura (flush), mesmos limites de gpu_gles;
+//   - read_rgba devolve RGBA com a linha 0 embaixo (ordem do GL), igual a gpu_gles.
+//
+// Programas: o padrao vem do SPIR-V embutido (gpu_vulkan_spv.ofs, gerado por
+// ofs/tools/spirvc.ofs a partir de ofs/stdlib/shaders). shader(vs, fs) aceita GLSL
+// ES 3.00 como o GLES: compila em tempo de execucao com libshaderc (se existir;
+// sem ela devolve 0 e crack()). Contrato igual ao do GLES: location 0 = a_pos
+// (NDC), 1 = a_uv, 2 = a_col; o fragmento usa `uniform sampler2D u_tex`.
+//
+// Variaveis: OFS_VK_DEVICE=<trecho do nome> escolhe a GPU (ex.: llvmpipe para o
+// lavapipe, em CI). Sem ela: discreta > integrada > virtual > cpu.
+//
+// Limites: um contexto por processo; sem redimensionar a janela; um quadro vai
+// inteiro na memoria de vertices (65536 vertices; acima disso o lote e enviado
+// no meio do quadro, sem custo para o programa).
+
+claim rift, abyss
+
+// F3: dlsym com o identificador (inteiro) como ponteiro: o `as *stone` so vale dentro de fracture
+vein _gpuvk_dl(h: stone, name: obsidian) -> *stone {
+    fracture { return dlsym(h as *stone, name); }
+}
+
+attach {gpu_vulkan_spv}
+
+extern vein dlopen(path: obsidian, flags: i32) -> *stone
+extern vein dlsym(handle: *stone, name: obsidian) -> *stone
+extern vein getenv(name: obsidian) -> obsidian
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_array_set(a: Array, index: stone, value: stone) -> void
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein strstr(hay: obsidian, needle: obsidian) -> obsidian
+extern vein sinf(x: f32) -> f32
+extern vein cosf(x: f32) -> f32
+
+namespace gpu_vulkan {
+    // ------------------------------------------------------------------
+    // Estado global (um contexto por processo)
+    // ------------------------------------------------------------------
+    forge _lib: stone = 0;
+    forge _gipa: stone = 0;
+    forge _gdpa: stone = 0;
+    forge _ok: bool = false;
+    forge _window: bool = false;
+    forge _closed: bool = false;
+    forge _crack: obsidian = "";
+    forge _devname: obsidian = "";
+    forge _inst: stone = 0;
+    forge _phys: stone = 0;
+    forge _dev: stone = 0;
+    forge _fam: stone = 0;
+    forge _queue: stone = 0;
+    forge _pool: stone = 0;
+    forge _cmd: stone = 0;
+    forge _ucmd: stone = 0;
+    forge _fence: stone = 0;
+    forge _ufence: stone = 0;
+    forge _sem_acq: stone = 0;
+    forge _sem_done: stone = 0;
+    // 2 quadros em voo: o conjunto "atual" (_cmd, _fence, _sem_acq, _sem_done) e o
+    // outro (_cmd2...). _alterna() troca os dois no fim de cada quadro. O begin espera
+    // so o fence do conjunto que vai reusar; o end envia sem esperar.
+    forge _cmd2: stone = 0;
+    forge _fence2: stone = 0;
+    forge _sem_acq2: stone = 0;
+    forge _sem_done2: stone = 0;
+    forge _memprops: stone = 0;
+    forge _last_mem: stone = 0;
+    forge _scr: stone = 0;          // area de trabalho (structs e celulas do caminho quente)
+    forge _w: stone = 0;
+    forge _h: stone = 0;
+    forge _sampler: stone = 0;
+    forge _sampler_lin: stone = 0;
+    forge _sampler3: stone = 0;      // 3D: NEAREST nos dois sentidos (como o GL do gpu3d)
+    forge _tex_set3: Array<stone> = [];   // conjunto do 3D por textura (criado na primeira malha)
+    forge _swap_ok: bool = true;
+    forge _inst_kind: stone = 0;
+    forge _dsl: stone = 0;
+    forge _dpool: stone = 0;
+    forge _pl: stone = 0;
+    forge _rp: stone = 0;
+    forge _img: stone = 0;          // offscreen (render target)
+    forge _img_mem: stone = 0;
+    forge _img_view: stone = 0;
+    forge _fb: stone = 0;
+    forge _vbuf: stone = 0;
+    forge _vmem: stone = 0;
+    forge _vptr: stone = 0;
+    forge _vcap: stone = 0;
+    forge _stg: stone = 0;
+    forge _stg_mem: stone = 0;
+    forge _stg_ptr: stone = 0;
+    forge _stg_cap: stone = 0;
+    forge _surf: stone = 0;
+    forge _swap: stone = 0;
+    forge _swap_imgs: Array<stone> = [];
+    forge _swap_idx: stone = 0;
+    forge _draws: stone = 0;
+    forge _vcount: stone = 0;
+    forge _bstart: stone = 0;
+    forge _cur_tex: stone = 0;
+    forge _cur_prog: stone = 0;
+    forge _white: stone = 0;
+    forge _tex_w: Array<stone> = [];
+    forge _tex_h: Array<stone> = [];
+    forge _tex_img: Array<stone> = [];
+    forge _tex_view: Array<stone> = [];
+    forge _tex_set: Array<stone> = [];
+    forge _tex_set_lin: Array<stone> = [];
+    forge _tex_filt: Array<stone> = [];
+    forge _tex_swz: Array<stone> = [];
+    forge _pg_vs: Array<stone> = [];
+    forge _pg_fs: Array<stone> = [];
+    forge _pg_pipe: Array<stone> = [];
+    forge _shc_lib: stone = 0;
+    forge _shc_comp: stone = 0;
+    forge _shc_opts: stone = 0;
+    forge _x11: stone = 0;
+    forge _xdpy: stone = 0;
+    forge _xwin: stone = 0;
+    forge _xdel: stone = 0;
+    forge _xev: stone = 0;
+
+    // ── 3D (gpu3d_vulkan): passagem com profundidade sobre o mesmo offscreen ──
+    forge _frame_on: bool = false;   // entre begin() e end() (ha comando gravado)
+    forge _in3d: bool = false;       // passagem 3D aberta agora
+    forge _dimg: stone = 0;          // profundidade D32_SFLOAT
+    forge _dview: stone = 0;
+    forge _rp3: stone = 0;           // render pass 3D: cor (CLEAR) + profundidade (CLEAR)
+    forge _fb3: stone = 0;
+    forge _pl3: stone = 0;           // layout: conjunto de descritores + 128 bytes de push
+    forge _pipe3: stone = 0;
+    forge _pg3_vs: stone = 0;
+    forge _pg3_fs: stone = 0;
+    forge _m3_vb: Array<stone> = [];
+    forge _m3_vm: Array<stone> = [];
+    forge _m3_ib: Array<stone> = [];
+    forge _m3_im: Array<stone> = [];
+    forge _m3_n: Array<stone> = [];
+
+    // Ponteiros das funcoes Vulkan (preenchidos em _carregar_funcoes)
+    forge _v_CreateInstance: stone = 0;
+    forge _v_DestroyInstance: stone = 0;
+    forge _v_EnumeratePhysicalDevices: stone = 0;
+    forge _v_GetPhysicalDeviceProperties: stone = 0;
+    forge _v_GetPhysicalDeviceQueueFamilyProperties: stone = 0;
+    forge _v_GetPhysicalDeviceMemoryProperties: stone = 0;
+    forge _v_GetPhysicalDeviceSurfaceSupportKHR: stone = 0;
+    forge _v_GetPhysicalDeviceSurfaceCapabilitiesKHR: stone = 0;
+    forge _v_GetPhysicalDeviceSurfaceFormatsKHR: stone = 0;
+    forge _v_GetPhysicalDeviceSurfacePresentModesKHR: stone = 0;
+    forge _v_CreateDevice: stone = 0;
+    forge _v_CreateXlibSurfaceKHR: stone = 0;
+    forge _v_CreateWaylandSurfaceKHR: stone = 0;
+    forge _v_CreateAndroidSurfaceKHR: stone = 0;
+    forge _v_DestroySurfaceKHR: stone = 0;
+    forge _v_DestroyDevice: stone = 0;
+    forge _v_DeviceWaitIdle: stone = 0;
+    forge _v_GetDeviceQueue: stone = 0;
+    forge _v_CreateCommandPool: stone = 0;
+    forge _v_AllocateCommandBuffers: stone = 0;
+    forge _v_ResetCommandBuffer: stone = 0;
+    forge _v_BeginCommandBuffer: stone = 0;
+    forge _v_EndCommandBuffer: stone = 0;
+    forge _v_QueueSubmit: stone = 0;
+    forge _v_QueueWaitIdle: stone = 0;
+    forge _v_QueuePresentKHR: stone = 0;
+    forge _v_CreateFence: stone = 0;
+    forge _v_ResetFences: stone = 0;
+    forge _v_WaitForFences: stone = 0;
+    forge _v_CreateSemaphore: stone = 0;
+    forge _v_CreateImage: stone = 0;
+    forge _v_GetImageMemoryRequirements: stone = 0;
+    forge _v_AllocateMemory: stone = 0;
+    forge _v_BindImageMemory: stone = 0;
+    forge _v_CreateImageView: stone = 0;
+    forge _v_CreateSampler: stone = 0;
+    forge _v_CreateBuffer: stone = 0;
+    forge _v_GetBufferMemoryRequirements: stone = 0;
+    forge _v_BindBufferMemory: stone = 0;
+    forge _v_MapMemory: stone = 0;
+    forge _v_CreateRenderPass: stone = 0;
+    forge _v_CreateFramebuffer: stone = 0;
+    forge _v_CreateShaderModule: stone = 0;
+    forge _v_CreateDescriptorSetLayout: stone = 0;
+    forge _v_CreatePipelineLayout: stone = 0;
+    forge _v_CreateGraphicsPipelines: stone = 0;
+    forge _v_CreateDescriptorPool: stone = 0;
+    forge _v_AllocateDescriptorSets: stone = 0;
+    forge _v_UpdateDescriptorSets: stone = 0;
+    forge _v_CmdBeginRenderPass: stone = 0;
+    forge _v_CmdEndRenderPass: stone = 0;
+    forge _v_CmdBindPipeline: stone = 0;
+    forge _v_CmdBindDescriptorSets: stone = 0;
+    forge _v_CmdBindVertexBuffers: stone = 0;
+    forge _v_CmdDraw: stone = 0;
+    forge _v_CmdClearAttachments: stone = 0;
+    forge _v_CmdClearColorImage: stone = 0;
+    forge _v_CmdPipelineBarrier: stone = 0;
+    forge _v_CmdCopyBufferToImage: stone = 0;
+    forge _v_CmdCopyImageToBuffer: stone = 0;
+    forge _v_CmdBlitImage: stone = 0;
+    forge _v_CreateSwapchainKHR: stone = 0;
+    forge _v_DestroySwapchainKHR: stone = 0;
+    forge _v_GetSwapchainImagesKHR: stone = 0;
+    forge _v_AcquireNextImageKHR: stone = 0;
+    forge _v_UnmapMemory: stone = 0;
+    forge _v_CmdBindIndexBuffer: stone = 0;
+    forge _v_CmdPushConstants: stone = 0;
+    forge _v_CmdDrawIndexed: stone = 0;
+
+    // Deslocamentos dentro de _scr (area de trabalho do caminho quente)
+    forge OFF_CELL: stone = 0;       // 8 bytes: handle de saida
+    forge OFF_CELL2: stone = 8;
+    forge OFF_IDX: stone = 16;       // u32: indice do swapchain
+    forge OFF_FCELL: stone = 24;     // 8 bytes: celula de VkFence
+    forge OFF_VBCELL: stone = 32;    // 8 bytes: celula de VkBuffer (bind)
+    forge OFF_VBOFF: stone = 40;     // 8 bytes: offset zero (bind)
+    forge OFF_DSCELL: stone = 48;    // 8 bytes: celula de VkDescriptorSet
+    forge OFF_LAYCELL: stone = 56;   // 8 bytes: celula de VkDescriptorSetLayout
+    forge OFF_PIPECELL: stone = 64;  // 8 bytes: celula de VkPipeline
+    forge OFF_BAR: stone = 128;      // VkImageMemoryBarrier (72)
+    forge OFF_BLIT: stone = 256;     // VkImageBlit (80)
+    forge OFF_REG: stone = 384;      // VkBufferImageCopy (56)
+    forge OFF_RPB: stone = 448;      // VkRenderPassBeginInfo (64)
+    forge OFF_RECT: stone = 512;     // VkClearRect (24)
+    forge OFF_CATT: stone = 544;     // VkClearAttachment (24)
+    forge OFF_SUB: stone = 576;      // VkSubmitInfo (72)
+    forge OFF_SCMD: stone = 648;     // 8 bytes: celula de VkCommandBuffer (submit)
+    forge OFF_SWAIT: stone = 656;    // 8 bytes: semaforo de espera
+    forge OFF_SSTAGE: stone = 664;   // 4 bytes: mascara de estagio
+    forge OFF_SSIG: stone = 672;     // 8 bytes: semaforo de sinal
+    forge OFF_PRES: stone = 704;     // VkPresentInfoKHR (64)
+    forge OFF_PSEM: stone = 768;     // 8 bytes
+    forge OFF_PSWAP: stone = 776;    // 8 bytes
+    forge OFF_PIDX: stone = 784;     // 4 bytes
+    forge OFF_WRITE: stone = 800;    // VkWriteDescriptorSet (64)
+    forge OFF_IMGI: stone = 864;     // VkDescriptorImageInfo (24)
+    forge OFF_DSAI: stone = 896;     // VkDescriptorSetAllocateInfo (40)
+    forge OFF_BI: stone = 960;       // VkCommandBufferBeginInfo (32)
+    forge OFF_CLR: stone = 1024;     // VkClearValue (16)
+    forge OFF_CMDAI: stone = 1056;   // VkCommandBufferAllocateInfo (32)
+    forge OFF_RNG: stone = 1088;     // VkImageSubresourceRange de clear (20)
+    forge OFF_PC: stone = 1152;      // 128 bytes: constantes de empurrao da malha 3D
+    forge OFF_PCLR: stone = 1280;    // 2 x VkClearValue (32): cor e profundidade do inicio da passagem 3D
+    forge OFF_CATT3: stone = 1312;   // 2 x VkClearAttachment (48): clear da passagem 3D
+    forge OFF_RECT3: stone = 1360;   // VkClearRect (24) da passagem 3D
+    forge OFF_IBCELL: stone = 1392;  // 8 bytes: celula de VkBuffer (indices)
+
+    // ------------------------------------------------------------------
+    // Memoria crua (enderecos como stone). Tudo fora do bedrock: o backend guarda.
+    // ------------------------------------------------------------------
+
+    abyss vein _al(n: stone) -> stone {
+        forge p = ofs_alloc(n) as stone;
+        _zero(p, n);
+        return p;
+    }
+
+    abyss vein _zero(a: stone, n: stone) -> void {
+        forge i: stone = 0;
+        while (i + 8 <= n) {
+            _p64(a, i, 0);
+            i = i + 8;
+        }
+        while (i < n) {
+            _pb(a, i, 0);
+            i = i + 1;
+        }
+    }
+
+    abyss vein _p32(a: stone, o: stone, v: stone) -> void {
+        forge p: *i32 = (a + o) as *i32;
+        *p = v as i32;
+    }
+
+    abyss vein _g32(a: stone, o: stone) -> stone {
+        forge p: *u32 = (a + o) as *u32;
+        forge v: u32 = *p;
+        return v as stone;
+    }
+
+    abyss vein _p64(a: stone, o: stone, v: stone) -> void {
+        forge p: *stone = (a + o) as *stone;
+        *p = v;
+    }
+
+    abyss vein _g64(a: stone, o: stone) -> stone {
+        forge p: *stone = (a + o) as *stone;
+        forge v: stone = *p;
+        return v;
+    }
+
+    abyss vein _pf(a: stone, o: stone, v: crystal) -> void {
+        forge p: *f32 = (a + o) as *f32;
+        *p = v as f32;
+    }
+
+    abyss vein _pb(a: stone, o: stone, v: stone) -> void {
+        forge p: *u8 = (a + o) as *u8;
+        *p = v as u8;
+    }
+
+    abyss vein _gb(a: stone, o: stone) -> stone {
+        forge p: *u8 = (a + o) as *u8;
+        forge v: u8 = *p;
+        return v as stone;
+    }
+
+    // ------------------------------------------------------------------
+    // Chamadas Vulkan: funcao (endereco) + N argumentos inteiros/ponteiros.
+    // VkResult volta como i32 (ler o sinal certo). Void: ignore o retorno.
+    // ------------------------------------------------------------------
+
+    abyss vein _k1(f: stone, a: stone) -> i32 {
+        forge fn = f as vein(stone) -> i32;
+        return fn(a);
+    }
+
+    abyss vein _k2(f: stone, a: stone, b: stone) -> i32 {
+        forge fn = f as vein(stone, stone) -> i32;
+        return fn(a, b);
+    }
+
+    abyss vein _k3(f: stone, a: stone, b: stone, c: stone) -> i32 {
+        forge fn = f as vein(stone, stone, stone) -> i32;
+        return fn(a, b, c);
+    }
+
+    abyss vein _k4(f: stone, a: stone, b: stone, c: stone, d: stone) -> i32 {
+        forge fn = f as vein(stone, stone, stone, stone) -> i32;
+        return fn(a, b, c, d);
+    }
+
+    abyss vein _k5(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone) -> i32 {
+        forge fn = f as vein(stone, stone, stone, stone, stone) -> i32;
+        return fn(a, b, c, d, e);
+    }
+
+    abyss vein _k6(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g: stone) -> i32 {
+        forge fn = f as vein(stone, stone, stone, stone, stone, stone) -> i32;
+        return fn(a, b, c, d, e, g);
+    }
+
+    abyss vein _k8(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g: stone, h: stone, i: stone) -> i32 {
+        forge fn = f as vein(stone, stone, stone, stone, stone, stone, stone, stone) -> i32;
+        return fn(a, b, c, d, e, g, h, i);
+    }
+
+    abyss vein _k10(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g: stone, h: stone, i: stone, j: stone, k: stone) -> i32 {
+        forge fn = f as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone, stone) -> i32;
+        return fn(a, b, c, d, e, g, h, i, j, k);
+    }
+
+    // Busca de funcao: gipa(instancia ou dispositivo, nome) -> endereco
+    abyss vein _lookup(f: stone, h: stone, nome: obsidian) -> stone {
+        forge fn = f as vein(stone, obsidian) -> stone;
+        return fn(h, nome);
+    }
+
+    abyss vein _ldi(nome: obsidian) -> stone {
+        return _lookup(_gipa, _inst, nome);
+    }
+
+    abyss vein _ldd(nome: obsidian) -> stone {
+        return _lookup(_gdpa, _dev, nome);
+    }
+
+    // ------------------------------------------------------------------
+    // Carregamento da biblioteca e das funcoes
+    // ------------------------------------------------------------------
+
+    abyss vein _carregar_lib() -> bool {
+        if (_lib != 0) { return true; }
+        _lib = dlopen("libvulkan.so.1", 258);
+        if (_lib == 0) { _lib = dlopen("libvulkan.so", 258); }
+        if (_lib == 0) {
+            _crack = "Vulkan: libvulkan nao encontrada";
+            return false;
+        }
+        _gipa = _gpuvk_dl(_lib, "vkGetInstanceProcAddr");
+        if (_gipa == 0) {
+            _crack = "Vulkan: vkGetInstanceProcAddr ausente";
+            return false;
+        }
+        _v_CreateInstance = _lookup(_gipa, 0, "vkCreateInstance");
+        if (_v_CreateInstance == 0) {
+            _crack = "Vulkan: vkCreateInstance ausente";
+            return false;
+        }
+        return true;
+    }
+
+    // Funcoes de instancia (depois de criar a instancia)
+    abyss vein _carregar_instancia() -> void {
+        _v_DestroyInstance = _ldi("vkDestroyInstance");
+        _v_EnumeratePhysicalDevices = _ldi("vkEnumeratePhysicalDevices");
+        _v_GetPhysicalDeviceProperties = _ldi("vkGetPhysicalDeviceProperties");
+        _v_GetPhysicalDeviceQueueFamilyProperties = _ldi("vkGetPhysicalDeviceQueueFamilyProperties");
+        _v_GetPhysicalDeviceMemoryProperties = _ldi("vkGetPhysicalDeviceMemoryProperties");
+        _v_GetPhysicalDeviceSurfaceSupportKHR = _ldi("vkGetPhysicalDeviceSurfaceSupportKHR");
+        _v_GetPhysicalDeviceSurfaceCapabilitiesKHR = _ldi("vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        _v_GetPhysicalDeviceSurfaceFormatsKHR = _ldi("vkGetPhysicalDeviceSurfaceFormatsKHR");
+        _v_GetPhysicalDeviceSurfacePresentModesKHR = _ldi("vkGetPhysicalDeviceSurfacePresentModesKHR");
+        _v_CreateDevice = _ldi("vkCreateDevice");
+        _v_CreateXlibSurfaceKHR = _ldi("vkCreateXlibSurfaceKHR");
+        _v_CreateWaylandSurfaceKHR = _ldi("vkCreateWaylandSurfaceKHR");
+        _v_CreateAndroidSurfaceKHR = _ldi("vkCreateAndroidSurfaceKHR");
+        _v_DestroySurfaceKHR = _ldi("vkDestroySurfaceKHR");
+        _gdpa = _ldi("vkGetDeviceProcAddr");
+    }
+
+    // Funcoes de dispositivo (depois de criar o dispositivo)
+    abyss vein _carregar_dispositivo() -> void {
+        _v_DestroyDevice = _ldd("vkDestroyDevice");
+        _v_DeviceWaitIdle = _ldd("vkDeviceWaitIdle");
+        _v_GetDeviceQueue = _ldd("vkGetDeviceQueue");
+        _v_CreateCommandPool = _ldd("vkCreateCommandPool");
+        _v_AllocateCommandBuffers = _ldd("vkAllocateCommandBuffers");
+        _v_ResetCommandBuffer = _ldd("vkResetCommandBuffer");
+        _v_BeginCommandBuffer = _ldd("vkBeginCommandBuffer");
+        _v_EndCommandBuffer = _ldd("vkEndCommandBuffer");
+        _v_QueueSubmit = _ldd("vkQueueSubmit");
+        _v_QueueWaitIdle = _ldd("vkQueueWaitIdle");
+        _v_QueuePresentKHR = _ldd("vkQueuePresentKHR");
+        _v_CreateFence = _ldd("vkCreateFence");
+        _v_ResetFences = _ldd("vkResetFences");
+        _v_WaitForFences = _ldd("vkWaitForFences");
+        _v_CreateSemaphore = _ldd("vkCreateSemaphore");
+        _v_CreateImage = _ldd("vkCreateImage");
+        _v_GetImageMemoryRequirements = _ldd("vkGetImageMemoryRequirements");
+        _v_AllocateMemory = _ldd("vkAllocateMemory");
+        _v_BindImageMemory = _ldd("vkBindImageMemory");
+        _v_CreateImageView = _ldd("vkCreateImageView");
+        _v_CreateSampler = _ldd("vkCreateSampler");
+        _v_CreateBuffer = _ldd("vkCreateBuffer");
+        _v_GetBufferMemoryRequirements = _ldd("vkGetBufferMemoryRequirements");
+        _v_BindBufferMemory = _ldd("vkBindBufferMemory");
+        _v_MapMemory = _ldd("vkMapMemory");
+        _v_CreateRenderPass = _ldd("vkCreateRenderPass");
+        _v_CreateFramebuffer = _ldd("vkCreateFramebuffer");
+        _v_CreateShaderModule = _ldd("vkCreateShaderModule");
+        _v_CreateDescriptorSetLayout = _ldd("vkCreateDescriptorSetLayout");
+        _v_CreatePipelineLayout = _ldd("vkCreatePipelineLayout");
+        _v_CreateGraphicsPipelines = _ldd("vkCreateGraphicsPipelines");
+        _v_CreateDescriptorPool = _ldd("vkCreateDescriptorPool");
+        _v_AllocateDescriptorSets = _ldd("vkAllocateDescriptorSets");
+        _v_UpdateDescriptorSets = _ldd("vkUpdateDescriptorSets");
+        _v_CmdBeginRenderPass = _ldd("vkCmdBeginRenderPass");
+        _v_CmdEndRenderPass = _ldd("vkCmdEndRenderPass");
+        _v_CmdBindPipeline = _ldd("vkCmdBindPipeline");
+        _v_CmdBindDescriptorSets = _ldd("vkCmdBindDescriptorSets");
+        _v_CmdBindVertexBuffers = _ldd("vkCmdBindVertexBuffers");
+        _v_CmdDraw = _ldd("vkCmdDraw");
+        _v_CmdClearAttachments = _ldd("vkCmdClearAttachments");
+        _v_CmdClearColorImage = _ldd("vkCmdClearColorImage");
+        _v_CmdPipelineBarrier = _ldd("vkCmdPipelineBarrier");
+        _v_CmdCopyBufferToImage = _ldd("vkCmdCopyBufferToImage");
+        _v_CmdCopyImageToBuffer = _ldd("vkCmdCopyImageToBuffer");
+        _v_CmdBlitImage = _ldd("vkCmdBlitImage");
+        _v_CreateSwapchainKHR = _ldd("vkCreateSwapchainKHR");
+        _v_DestroySwapchainKHR = _ldd("vkDestroySwapchainKHR");
+        _v_GetSwapchainImagesKHR = _ldd("vkGetSwapchainImagesKHR");
+        _v_AcquireNextImageKHR = _ldd("vkAcquireNextImageKHR");
+        _v_UnmapMemory = _ldd("vkUnmapMemory");
+        _v_CmdBindIndexBuffer = _ldd("vkCmdBindIndexBuffer");
+        _v_CmdPushConstants = _ldd("vkCmdPushConstants");
+        _v_CmdDrawIndexed = _ldd("vkCmdDrawIndexed");
+    }
+
+    // ------------------------------------------------------------------
+    // Instancia, dispositivo e superficie
+    // ------------------------------------------------------------------
+
+    // kind: 0 = sem superficie, 1 = xlib, 2 = wayland, 3 = android
+    abyss vein _criar_instancia(kind: stone) -> bool {
+        forge app = _al(48);
+        _p32(app, 0, 0);
+        _p32(app, 44, 4194304);
+        forge exts = _al(24);
+        forge n: stone = 0;
+        if (kind > 0) {
+            forge s1: obsidian = "VK_KHR_surface";
+            _p64(exts, 0, s1 as stone);
+            n = 1;
+            if (kind == 1) { forge s2: obsidian = "VK_KHR_xlib_surface"; _p64(exts, 8, s2 as stone); }
+            if (kind == 2) { forge s3: obsidian = "VK_KHR_wayland_surface"; _p64(exts, 8, s3 as stone); }
+            if (kind == 3) { forge s4: obsidian = "VK_KHR_android_surface"; _p64(exts, 8, s4 as stone); }
+            n = 2;
+        }
+        forge ci = _al(64);
+        _p32(ci, 0, 1);
+        _p64(ci, 24, app);
+        _p32(ci, 48, n);
+        _p64(ci, 56, exts);
+        forge cell = _al(8);
+        forge r = _k3(_v_CreateInstance, ci, 0, cell);
+        if (r != 0) {
+            _crack = "Vulkan: vkCreateInstance falhou";
+            return false;
+        }
+        _inst = _g64(cell, 0);
+        _carregar_instancia();
+        return true;
+    }
+
+    // Escolhe o dispositivo fisico (e a familia de filas com graficos, e apresentacao se need)
+    abyss vein _escolher_dispositivo(need: stone) -> bool {
+        _phys = 0;
+        _fam = 0;
+        _devname = "";
+        forge cnt = _al(8);
+        _k3(_v_EnumeratePhysicalDevices, _inst, cnt, 0);
+        forge n = _g32(cnt, 0);
+        if (n == 0) {
+            _crack = "Vulkan: nenhum dispositivo";
+            return false;
+        }
+        forge lista = _al(n * 8);
+        _k3(_v_EnumeratePhysicalDevices, _inst, cnt, lista);
+        forge filtro = getenv("OFS_VK_DEVICE");
+        if (filtro == null) { filtro = ""; }
+        forge melhor_pontos: stone = 0 - 1;
+        forge props = _al(824);
+        forge qcnt = _al(8);
+        forge i: stone = 0;
+        while (i < n) {
+            forge ph = _g64(lista, i * 8);
+            _zero(props, 824);
+            _k2(_v_GetPhysicalDeviceProperties, ph, props);
+            forge nome = (props + 20) as obsidian;
+            forge tipo = _g32(props, 16);
+            forge ok_nome = true;
+            if (filtro != "") {
+                forge achou = strstr(nome, filtro);
+                if (achou == null) { ok_nome = false; }
+            }
+            if (ok_nome) {
+                _k3(_v_GetPhysicalDeviceQueueFamilyProperties, ph, qcnt, 0);
+                forge nq = _g32(qcnt, 0);
+                forge qprops = _al(nq * 24 + 24);
+                _k3(_v_GetPhysicalDeviceQueueFamilyProperties, ph, qcnt, qprops);
+                forge j: stone = 0;
+                while (j < nq) {
+                    forge flags = _g32(qprops, j * 24);
+                    forge serve = (flags & 1) == 1;
+                    if (serve && need != 0) {
+                        forge suporta = _al(8);
+                        _k4(_v_GetPhysicalDeviceSurfaceSupportKHR, ph, j, _surf, suporta);
+                        if (_g32(suporta, 0) == 0) { serve = false; }
+                    }
+                    if (serve) {
+                        forge pts: stone = 1;
+                        if (tipo == 2) { pts = 5; }
+                        if (tipo == 1) { pts = 4; }
+                        if (tipo == 3) { pts = 3; }
+                        if (tipo == 4) { pts = 2; }
+                        if (pts > melhor_pontos) {
+                            melhor_pontos = pts;
+                            _phys = ph;
+                            _fam = j;
+                            _devname = nome + "";
+                        }
+                        break;
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if (_phys == 0) {
+            _crack = "Vulkan: nenhum dispositivo util";
+            if (filtro != "") { _crack = _crack + " (OFS_VK_DEVICE=" + filtro + ")"; }
+            return false;
+        }
+        forge mp = _al(520);
+        _k2(_v_GetPhysicalDeviceMemoryProperties, _phys, mp);
+        _memprops = mp;
+        return true;
+    }
+
+    abyss vein _criar_dispositivo(swapchain: bool) -> bool {
+        forge pr = _al(8);
+        _pf(pr, 0, 1.0);
+        forge qi = _al(40);
+        _p32(qi, 0, 2);
+        _p32(qi, 20, _fam);
+        _p32(qi, 24, 1);
+        _p64(qi, 32, pr);
+        forge exts = _al(8);
+        forge ne: stone = 0;
+        if (swapchain) {
+            forge s: obsidian = "VK_KHR_swapchain";
+            _p64(exts, 0, s as stone);
+            ne = 1;
+        }
+        forge di = _al(72);
+        _p32(di, 0, 3);
+        _p32(di, 20, 1);
+        _p64(di, 24, qi);
+        _p32(di, 48, ne);
+        _p64(di, 56, exts);
+        forge cell = _al(8);
+        forge r = _k4(_v_CreateDevice, _phys, di, 0, cell);
+        if (r != 0) {
+            _crack = "Vulkan: vkCreateDevice falhou";
+            return false;
+        }
+        _dev = _g64(cell, 0);
+        _carregar_dispositivo();
+        _k4(_v_GetDeviceQueue, _dev, _fam, 0, cell);
+        _queue = _g64(cell, 0);
+        return true;
+    }
+
+    // Superficie por janela nativa: kind 1 = xlib (a = Display*, b = Window), 2 = wayland
+    // (a = wl_display*, b = wl_surface*), 3 = android (a = ANativeWindow*)
+    abyss vein _criar_superficie(kind: stone, a: stone, b: stone) -> bool {
+        forge cell = _al(8);
+        forge ci = _al(40);
+        forge r: i32 = 0;
+        if (kind == 1) {
+            _p32(ci, 0, 1000004000);
+            _p64(ci, 24, a);
+            _p64(ci, 32, b);
+            r = _k4(_v_CreateXlibSurfaceKHR, _inst, ci, 0, cell);
+        }
+        if (kind == 2) {
+            _p32(ci, 0, 1000006000);
+            _p64(ci, 24, a);
+            _p64(ci, 32, b);
+            r = _k4(_v_CreateWaylandSurfaceKHR, _inst, ci, 0, cell);
+        }
+        if (kind == 3) {
+            _p32(ci, 0, 1000008000);
+            _p64(ci, 24, a);
+            r = _k4(_v_CreateAndroidSurfaceKHR, _inst, ci, 0, cell);
+        }
+        if (r != 0) {
+            _crack = "Vulkan: criar superficie falhou";
+            return false;
+        }
+        _surf = _g64(cell, 0);
+        return true;
+    }
+
+    // Swapchain de w x h; formato B8G8R8A8_UNORM quando existir. Apresentacao MAILBOX quando
+    // o aparelho a oferece (o quadro nao espera o vsync no acquire); senao FIFO (sempre existe)
+    abyss vein _criar_swapchain(w: stone, h: stone) -> bool {
+        forge modo: stone = 2;
+        forge nm = _al(8);
+        _k4(_v_GetPhysicalDeviceSurfacePresentModesKHR, _phys, _surf, nm, 0);
+        forge nmodos = _g32(nm, 0);
+        if (nmodos > 0) {
+            forge lista = _al(nmodos * 4);
+            _k4(_v_GetPhysicalDeviceSurfacePresentModesKHR, _phys, _surf, nm, lista);
+            forge im: stone = 0;
+            while (im < nmodos) {
+                if (_g32(lista, im * 4) == 1) { modo = 1; }      // VK_PRESENT_MODE_MAILBOX_KHR
+                im = im + 1;
+            }
+        }
+        forge caps = _al(52);
+        _k3(_v_GetPhysicalDeviceSurfaceCapabilitiesKHR, _phys, _surf, caps);
+        forge minimo = _g32(caps, 0);
+        forge maximo = _g32(caps, 4);
+        forge cnt = _al(8);
+        _k4(_v_GetPhysicalDeviceSurfaceFormatsKHR, _phys, _surf, cnt, 0);
+        forge nf = _g32(cnt, 0);
+        if (nf == 0) {
+            _crack = "Vulkan: superficie sem formatos";
+            return false;
+        }
+        forge fmts = _al(nf * 8);
+        _k4(_v_GetPhysicalDeviceSurfaceFormatsKHR, _phys, _surf, cnt, fmts);
+        forge fmt = _g32(fmts, 0);
+        forge k: stone = 0;
+        while (k < nf) {
+            if (_g32(fmts, k * 8) == 44) { fmt = 44; }
+            k = k + 1;
+        }
+        forge transf = _g32(caps, 40);
+        forge alfa_sup = _g32(caps, 44);
+        forge usos = _g32(caps, 48);
+        if ((usos & 18) != 18) {
+            _crack = "Vulkan: superficie sem COLOR_ATTACHMENT e TRANSFER_DST";
+            return false;
+        }
+        forge alfa: stone = 0;
+        forge bit: stone = 1;
+        while (bit <= 8) {
+            if (alfa == 0 && (alfa_sup & bit) != 0) { alfa = bit; }
+            bit = bit * 2;
+        }
+        if (alfa == 0) {
+            _crack = "Vulkan: superficie sem composite alpha";
+            return false;
+        }
+        forge imagens = minimo + 1;
+        if (maximo > 0 && imagens > maximo) { imagens = maximo; }
+        forge ci = _al(104);
+        _p32(ci, 0, 1000001000);
+        _p64(ci, 24, _surf);
+        _p32(ci, 32, imagens);
+        _p32(ci, 36, fmt);
+        _p32(ci, 40, 0);
+        _p32(ci, 44, w);
+        _p32(ci, 48, h);
+        _p32(ci, 52, 1);
+        _p32(ci, 56, 18);
+        _p32(ci, 60, 0);
+        _p32(ci, 80, transf);
+        _p32(ci, 84, alfa);
+        _p32(ci, 88, modo);
+        _p32(ci, 92, 1);
+        forge cell = _al(8);
+        forge r = _k4(_v_CreateSwapchainKHR, _dev, ci, 0, cell);
+        if (r != 0) {
+            _crack = "Vulkan: vkCreateSwapchainKHR falhou";
+            return false;
+        }
+        _swap = _g64(cell, 0);
+        forge n = _al(8);
+        _k4(_v_GetSwapchainImagesKHR, _dev, _swap, n, 0);
+        forge ni = _g32(n, 0);
+        forge lista = _al(ni * 8);
+        _k4(_v_GetSwapchainImagesKHR, _dev, _swap, n, lista);
+        _swap_imgs = [];
+        forge q: stone = 0;
+        while (q < ni) {
+            ofs_array_push(_swap_imgs, _g64(lista, q * 8));
+            q = q + 1;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Comandos de uma vez (uploads e leituras), com a fila e uma fence propria
+    // ------------------------------------------------------------------
+
+    // espera o fence (uma vez); usado pelos envios sincronos (uploads, leituras)
+    abyss vein _submeter(cmd: stone, fence: stone, espera: stone, sinal: stone, estagio: stone) -> void {
+        _submeter_sem_espera(cmd, fence, espera, sinal, estagio);
+        _p64(_scr, OFF_FCELL, fence);
+        _k5(_v_WaitForFences, _dev, 1, _scr + OFF_FCELL, 1, 0 - 1);
+    }
+
+    // espera so o fence de um quadro (o outro quadro pode continuar na GPU)
+    abyss vein _esperar_fence(fence: stone) -> void {
+        if (fence == 0) { return; }
+        _p64(_scr, OFF_FCELL, fence);
+        _k5(_v_WaitForFences, _dev, 1, _scr + OFF_FCELL, 1, 0 - 1);
+    }
+
+    // espera os dois quadros em voo (antes de ler a imagem ou de subir uma textura)
+    abyss vein _esperar_quadros() -> void {
+        _esperar_fence(_fence);
+        _esperar_fence(_fence2);
+    }
+
+    // troca o conjunto de quadro atual pelo outro (fim de cada quadro)
+    vein _alterna() -> void {
+        forge t: stone = _cmd;
+        _cmd = _cmd2;
+        _cmd2 = t;
+        t = _fence;
+        _fence = _fence2;
+        _fence2 = t;
+        t = _sem_acq;
+        _sem_acq = _sem_acq2;
+        _sem_acq2 = t;
+        t = _sem_done;
+        _sem_done = _sem_done2;
+        _sem_done2 = t;
+    }
+
+    // envia sem esperar o fence (o fence e reiniciado aqui)
+    abyss vein _submeter_sem_espera(cmd: stone, fence: stone, espera: stone, sinal: stone, estagio: stone) -> void {
+        _p64(_scr, OFF_FCELL, fence);
+        _k3(_v_ResetFences, _dev, 1, _scr + OFF_FCELL);
+        _p64(_scr, OFF_SCMD, cmd);
+        _p32(_scr, OFF_SUB + 0, 4);
+        _zero(_scr + OFF_SUB, 72);
+        _p32(_scr, OFF_SUB + 0, 4);
+        _p64(_scr, OFF_SUB + 24, 0);
+        _p64(_scr, OFF_SUB + 32, 0);
+        if (espera != 0) {
+            _p64(_scr, OFF_SWAIT, espera);
+            _p32(_scr, OFF_SSTAGE, estagio);
+            _p32(_scr, OFF_SUB + 16, 1);
+            _p64(_scr, OFF_SUB + 24, _scr + OFF_SWAIT);
+            _p64(_scr, OFF_SUB + 32, _scr + OFF_SSTAGE);
+        }
+        _p32(_scr, OFF_SUB + 40, 1);
+        _p64(_scr, OFF_SUB + 48, _scr + OFF_SCMD);
+        if (sinal != 0) {
+            _p64(_scr, OFF_SSIG, sinal);
+            _p32(_scr, OFF_SUB + 56, 1);
+            _p64(_scr, OFF_SUB + 64, _scr + OFF_SSIG);
+        }
+        _k4(_v_QueueSubmit, _queue, 1, _scr + OFF_SUB, fence);
+    }
+
+    abyss vein _um_inicio() -> void {
+        _esperar_quadros();
+        _k2(_v_ResetCommandBuffer, _ucmd, 0);
+        _zero(_scr + OFF_BI, 32);
+        _p32(_scr, OFF_BI, 42);
+        _p32(_scr, OFF_BI + 16, 1);
+        _k2(_v_BeginCommandBuffer, _ucmd, _scr + OFF_BI);
+    }
+
+    abyss vein _um_fim() -> void {
+        _k1(_v_EndCommandBuffer, _ucmd);
+        _submeter(_ucmd, _ufence, 0, 0, 0);
+    }
+
+    // Barreira de imagem (uma imagem, um intervalo de cor)
+    abyss vein _barreira(cmd: stone, img: stone, velho: stone, novo: stone, sacc: stone, dacc: stone, sst: stone, dst: stone) -> void {
+        forge b = _scr + OFF_BAR;
+        _zero(b, 72);
+        _p32(b, 0, 45);
+        _p32(b, 16, sacc);
+        _p32(b, 20, dacc);
+        _p32(b, 24, velho);
+        _p32(b, 28, novo);
+        _p32(b, 32, 0 - 1);
+        _p32(b, 36, 0 - 1);
+        _p64(b, 40, img);
+        _p32(b, 48, 1);
+        _p32(b, 56, 1);
+        _p32(b, 64, 1);
+        _k10(_v_CmdPipelineBarrier, cmd, sst, dst, 0, 0, 0, 0, 0, 1, b);
+    }
+
+    // Regiao de copia buffer <-> imagem: w x h, camada 0, a partir do inicio do buffer
+    abyss vein _regiao_copia(w: stone, h: stone) -> stone {
+        forge r = _scr + OFF_REG;
+        _zero(r, 56);
+        _p32(r, 16, 1);
+        _p32(r, 28, 1);
+        _p32(r, 44, w);
+        _p32(r, 48, h);
+        _p32(r, 52, 1);
+        return r;
+    }
+
+    // ------------------------------------------------------------------
+    // Buffers, imagens, memoria
+    // ------------------------------------------------------------------
+
+    // Indice do tipo de memoria com os bits pedidos e as propriedades (-1 se nao achar)
+    abyss vein _tipo_memoria(bits: stone, props: stone) -> stone {
+        forge n = _g32(_memprops, 0);
+        forge i: stone = 0;
+        while (i < n) {
+            forge f = _g32(_memprops, 4 + i * 8);
+            if (((bits >> i) & 1) == 1 && (f & props) == props) { return i; }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    // Aloca e liga memoria a um recurso (buffer ou imagem); devolve a memoria em _last_mem
+    abyss vein _alocar_para(recurso: stone, imagem: bool, props: stone) -> bool {
+        forge req = _al(24);
+        if (imagem) {
+            _k3(_v_GetImageMemoryRequirements, _dev, recurso, req);
+        } else {
+            _k3(_v_GetBufferMemoryRequirements, _dev, recurso, req);
+        }
+        forge tipo = _tipo_memoria(_g32(req, 16), props);
+        if (tipo < 0) {
+            _crack = "Vulkan: sem memoria do tipo pedido";
+            return false;
+        }
+        forge ai = _al(32);
+        _p32(ai, 0, 5);
+        _p64(ai, 16, _g64(req, 0));
+        _p32(ai, 24, tipo);
+        forge cell = _al(8);
+        if (_k4(_v_AllocateMemory, _dev, ai, 0, cell) != 0) {
+            _crack = "Vulkan: vkAllocateMemory falhou";
+            return false;
+        }
+        _last_mem = _g64(cell, 0);
+        if (imagem) {
+            _k4(_v_BindImageMemory, _dev, recurso, _last_mem, 0);
+        } else {
+            _k4(_v_BindBufferMemory, _dev, recurso, _last_mem, 0);
+        }
+        return true;
+    }
+
+    // Buffer com o uso e as propriedades de memoria (devolve o buffer; memoria em _last_mem)
+    abyss vein _criar_buffer(tamanho: stone, uso: stone, props: stone) -> stone {
+        forge ci = _al(56);
+        _p32(ci, 0, 12);
+        _p64(ci, 24, tamanho);
+        _p32(ci, 32, uso);
+        _p32(ci, 36, 0);
+        forge cell = _al(8);
+        if (_k4(_v_CreateBuffer, _dev, ci, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateBuffer falhou";
+            return 0;
+        }
+        forge buf = _g64(cell, 0);
+        if (!_alocar_para(buf, false, props)) { return 0; }
+        return buf;
+    }
+
+    // Imagem 2D B8G8R8A8_UNORM com o uso dado (memoria so da GPU)
+    abyss vein _criar_imagem(w: stone, h: stone, uso: stone) -> stone {
+        forge ci = _al(88);
+        _p32(ci, 0, 14);
+        _p32(ci, 20, 1);
+        _p32(ci, 24, 44);
+        _p32(ci, 28, w);
+        _p32(ci, 32, h);
+        _p32(ci, 36, 1);
+        _p32(ci, 40, 1);
+        _p32(ci, 44, 1);
+        _p32(ci, 48, 1);
+        _p32(ci, 56, uso);
+        forge cell = _al(8);
+        if (_k4(_v_CreateImage, _dev, ci, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateImage falhou";
+            return 0;
+        }
+        forge img = _g64(cell, 0);
+        if (!_alocar_para(img, true, 1)) { return 0; }
+        return img;
+    }
+
+    abyss vein _criar_visao(img: stone) -> stone {
+        forge ci = _al(80);
+        _p32(ci, 0, 15);
+        _p64(ci, 24, img);
+        _p32(ci, 32, 1);
+        _p32(ci, 36, 44);
+        _p32(ci, 56, 1);
+        _p32(ci, 64, 1);
+        _p32(ci, 72, 1);
+        forge cell = _al(8);
+        _k4(_v_CreateImageView, _dev, ci, 0, cell);
+        return _g64(cell, 0);
+    }
+
+    // Garante a area de staging (buffer de transferencia mapeado) com pelo menos n bytes
+    abyss vein _garantir_stg(n: stone) -> void {
+        if (n <= _stg_cap) { return; }
+        forge tam = n;
+        if (tam < 65536) { tam = 65536; }
+        forge b = _criar_buffer(tam, 3, 6);
+        forge cell = _al(8);
+        _k6(_v_MapMemory, _dev, _last_mem, 0, tam, 0, cell);
+        _stg = b;
+        _stg_mem = _last_mem;
+        _stg_ptr = _g64(cell, 0);
+        _stg_cap = tam;
+    }
+
+    // ------------------------------------------------------------------
+    // Texturas
+    // ------------------------------------------------------------------
+
+    // Copia w x h pixels (u32) para a imagem. swz: pixels ja em BGRA (0xAARRGGBB);
+    // senao (ordem RGBA do canvas) troca R e B na copia. first: imagem nova (UNDEFINED).
+    abyss vein _enviar(img: stone, w: stone, h: stone, pixels: stone, swz: bool, first: bool) -> void {
+        forge n = w * h * 4;
+        _garantir_stg(n);
+        if (swz) {
+            memcpy(_stg_ptr as *stone, pixels as *stone, n);
+        } else {
+            forge i: stone = 0;
+            while (i < w * h) {
+                forge v = _g32(pixels, i * 4);
+                forge out = (v & 4278255360) | ((v & 255) << 16) | ((v >> 16) & 255);
+                _p32(_stg_ptr, i * 4, out);
+                i = i + 1;
+            }
+        }
+        _um_inicio();
+        if (first) {
+            _barreira(_ucmd, img, 0, 7, 0, 4096, 1, 4096);
+        } else {
+            _barreira(_ucmd, img, 5, 7, 32, 4096, 128, 4096);
+        }
+        _k6(_v_CmdCopyBufferToImage, _ucmd, _stg, img, 7, 1, _regiao_copia(w, h));
+        _barreira(_ucmd, img, 7, 5, 4096, 32, 4096, 128);
+        _um_fim();
+    }
+
+    // Conjunto de descritores com a visao (amostrador do programa: set 0, binding 0)
+    abyss vein _criar_conjunto(visao: stone, amostrador: stone) -> stone {
+        forge ai = _scr + OFF_DSAI;
+        _zero(ai, 40);
+        _p32(ai, 0, 34);
+        _p64(ai, 16, _dpool);
+        _p32(ai, 24, 1);
+        _p64(_scr, OFF_LAYCELL, _dsl);
+        _p64(ai, 32, _scr + OFF_LAYCELL);
+        forge cell = _al(8);
+        if (_k3(_v_AllocateDescriptorSets, _dev, ai, cell) != 0) {
+            _crack = "Vulkan: sem conjuntos de descritores";
+            return 0;
+        }
+        forge conj = _g64(cell, 0);
+        forge ii = _scr + OFF_IMGI;
+        _zero(ii, 24);
+        _p64(ii, 0, amostrador);
+        _p64(ii, 8, visao);
+        _p32(ii, 16, 5);
+        forge wr = _scr + OFF_WRITE;
+        _zero(wr, 64);
+        _p32(wr, 0, 35);
+        _p64(wr, 16, conj);
+        _p32(wr, 24, 0);
+        _p32(wr, 32, 1);
+        _p32(wr, 36, 1);
+        _p64(wr, 40, ii);
+        _k5(_v_UpdateDescriptorSets, _dev, 1, wr, 0, 0);
+        return conj;
+    }
+
+    // Cria uma textura (imagem + visao + conjunto) e envia os pixels; devolve o handle (1..n)
+    abyss vein _nova_textura(w: stone, h: stone, pixels: stone, swz: bool) -> stone {
+        forge img = _criar_imagem(w, h, 6);
+        if (img == 0) { return 0; }
+        forge visao = _criar_visao(img);
+        forge conj = _criar_conjunto(visao, _sampler);
+        forge conj_l = _criar_conjunto(visao, _sampler_lin);
+        if (conj == 0 || conj_l == 0) { return 0; }
+        _enviar(img, w, h, pixels, swz, true);
+        ofs_array_push(_tex_w, w);
+        ofs_array_push(_tex_h, h);
+        ofs_array_push(_tex_img, img);
+        ofs_array_push(_tex_view, visao);
+        ofs_array_push(_tex_set, conj);
+        ofs_array_push(_tex_set_lin, conj_l);
+        ofs_array_push(_tex_filt, 0);
+        ofs_array_push(_tex_set3, 0);
+        if (swz) { ofs_array_push(_tex_swz, 1); } else { ofs_array_push(_tex_swz, 0); }
+        return ofs_array_len(_tex_w);
+    }
+
+    // ------------------------------------------------------------------
+    // Render pass, offscreen, pipelines, vertices
+    // ------------------------------------------------------------------
+
+    abyss vein _criar_render_pass() -> bool {
+        forge att = _al(36);
+        _p32(att, 4, 44);
+        _p32(att, 8, 1);
+        _p32(att, 12, 0);
+        _p32(att, 16, 0);
+        _p32(att, 20, 2);
+        _p32(att, 24, 1);
+        _p32(att, 28, 2);
+        _p32(att, 32, 2);
+        forge ref = _al(8);
+        _p32(ref, 0, 0);
+        _p32(ref, 4, 2);
+        forge sub = _al(72);
+        _p32(sub, 24, 1);
+        _p64(sub, 32, ref);
+        forge dep = _al(28);
+        _p32(dep, 0, 4294967295);
+        _p32(dep, 4, 0);
+        _p32(dep, 8, 1024);
+        _p32(dep, 12, 1024);
+        _p32(dep, 20, 256);
+        forge ci = _al(64);
+        _p32(ci, 0, 38);
+        _p32(ci, 20, 1);
+        _p64(ci, 24, att);
+        _p32(ci, 32, 1);
+        _p64(ci, 40, sub);
+        _p32(ci, 48, 1);
+        _p64(ci, 56, dep);
+        forge cell = _al(8);
+        if (_k4(_v_CreateRenderPass, _dev, ci, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateRenderPass falhou";
+            return false;
+        }
+        _rp = _g64(cell, 0);
+        return true;
+    }
+
+    abyss vein _criar_recursos_comuns() -> bool {
+        forge cmdcell = _al(8);
+        forge pci = _al(24);
+        _p32(pci, 0, 39);
+        _p32(pci, 16, 2);
+        _p32(pci, 20, _fam);
+        if (_k4(_v_CreateCommandPool, _dev, pci, 0, cmdcell) != 0) {
+            _crack = "Vulkan: vkCreateCommandPool falhou";
+            return false;
+        }
+        _pool = _g64(cmdcell, 0);
+        forge ai = _al(32);
+        _p32(ai, 0, 40);
+        _p64(ai, 16, _pool);
+        _p32(ai, 28, 3);
+        forge pares = _al(24);
+        _k3(_v_AllocateCommandBuffers, _dev, ai, pares);
+        _cmd = _g64(pares, 0);
+        _ucmd = _g64(pares, 8);
+        _cmd2 = _g64(pares, 16);
+        // fences dos quadros nascem sinalizados: o primeiro begin nao espera nada
+        forge fci = _al(24);
+        _p32(fci, 0, 8);
+        forge fcis = _al(24);
+        _p32(fcis, 0, 8);
+        _p32(fcis, 16, 1);
+        _k4(_v_CreateFence, _dev, fcis, 0, cmdcell);
+        _fence = _g64(cmdcell, 0);
+        _k4(_v_CreateFence, _dev, fcis, 0, cmdcell);
+        _fence2 = _g64(cmdcell, 0);
+        _k4(_v_CreateFence, _dev, fci, 0, cmdcell);
+        _ufence = _g64(cmdcell, 0);
+        if (_window) {
+            forge sci = _al(24);
+            _p32(sci, 0, 9);
+            _k4(_v_CreateSemaphore, _dev, sci, 0, cmdcell);
+            _sem_acq = _g64(cmdcell, 0);
+            _k4(_v_CreateSemaphore, _dev, sci, 0, cmdcell);
+            _sem_done = _g64(cmdcell, 0);
+            _k4(_v_CreateSemaphore, _dev, sci, 0, cmdcell);
+            _sem_acq2 = _g64(cmdcell, 0);
+            _k4(_v_CreateSemaphore, _dev, sci, 0, cmdcell);
+            _sem_done2 = _g64(cmdcell, 0);
+        }
+        // amostrador: mag NEAREST, min LINEAR, clamp (como o GLES)
+        forge sci2 = _al(80);
+        _p32(sci2, 0, 31);
+        _p32(sci2, 20, 0);
+        _p32(sci2, 24, 1);
+        _p32(sci2, 32, 2);
+        _p32(sci2, 36, 2);
+        _p32(sci2, 40, 2);
+        _pf(sci2, 64, 0.0);
+        _pf(sci2, 68, 1000.0);
+        _k4(_v_CreateSampler, _dev, sci2, 0, cmdcell);
+        _sampler = _g64(cmdcell, 0);
+        forge sci3 = _al(80);
+        _p32(sci3, 0, 31);
+        _p32(sci3, 20, 1);
+        _p32(sci3, 24, 1);
+        _p32(sci3, 32, 2);
+        _p32(sci3, 36, 2);
+        _p32(sci3, 40, 2);
+        _pf(sci3, 68, 1000.0);
+        _k4(_v_CreateSampler, _dev, sci3, 0, cmdcell);
+        _sampler_lin = _g64(cmdcell, 0);
+        forge sci4 = _al(80);
+        _p32(sci4, 0, 31);
+        _p32(sci4, 32, 2);
+        _p32(sci4, 36, 2);
+        _p32(sci4, 40, 2);
+        _pf(sci4, 68, 1000.0);
+        _k4(_v_CreateSampler, _dev, sci4, 0, cmdcell);
+        _sampler3 = _g64(cmdcell, 0);
+        // layout de descritores (1 amostrador no fragmento) e layout do pipeline
+        forge bind = _al(24);
+        _p32(bind, 4, 1);
+        _p32(bind, 8, 1);
+        _p32(bind, 12, 16);
+        forge dslci = _al(32);
+        _p32(dslci, 0, 32);
+        _p32(dslci, 20, 1);
+        _p64(dslci, 24, bind);
+        _k4(_v_CreateDescriptorSetLayout, _dev, dslci, 0, cmdcell);
+        _dsl = _g64(cmdcell, 0);
+        forge plci = _al(48);
+        _p32(plci, 0, 30);
+        _p32(plci, 20, 1);
+        _p64(plci, 24, cmdcell);
+        _k4(_v_CreatePipelineLayout, _dev, plci, 0, cmdcell);
+        _pl = _g64(cmdcell, 0);
+        forge pool_size = _al(8);
+        _p32(pool_size, 0, 1);
+        _p32(pool_size, 4, 4096);
+        forge dpci = _al(40);
+        _p32(dpci, 0, 33);
+        _p32(dpci, 20, 4096);
+        _p32(dpci, 24, 1);
+        _p64(dpci, 32, pool_size);
+        _k4(_v_CreateDescriptorPool, _dev, dpci, 0, cmdcell);
+        _dpool = _g64(cmdcell, 0);
+        // vertices: buffer de 65536 vertices (32 bytes) mapeado na memoria do host
+        _vcap = 65536;
+        _vbuf = _criar_buffer(_vcap * 32, 128, 6);
+        _vmem = _last_mem;
+        _k6(_v_MapMemory, _dev, _vmem, 0, _vcap * 32, 0, cmdcell);
+        _vptr = _g64(cmdcell, 0);
+        // offscreen w x h (render target), zerado uma vez
+        _img = _criar_imagem(_w, _h, 16 + 1 + 2);
+        _img_mem = _last_mem;
+        _img_view = _criar_visao(_img);
+        forge fbci = _al(64);
+        _p32(fbci, 0, 37);
+        _p64(fbci, 24, _rp);
+        _p32(fbci, 32, 1);
+        forge va = _al(8);
+        _p64(va, 0, _img_view);
+        _p64(fbci, 40, va);
+        _p32(fbci, 48, _w);
+        _p32(fbci, 52, _h);
+        _p32(fbci, 56, 1);
+        _k4(_v_CreateFramebuffer, _dev, fbci, 0, cmdcell);
+        _fb = _g64(cmdcell, 0);
+        _um_inicio();
+        _barreira(_ucmd, _img, 0, 7, 0, 4096, 1, 4096);
+        _zero(_scr + OFF_CLR, 16);
+        _zero(_scr + OFF_RNG, 20);
+        _p32(_scr + OFF_RNG, 0, 1);
+        _p32(_scr + OFF_RNG, 8, 1);
+        _p32(_scr + OFF_RNG, 16, 1);
+        _k6(_v_CmdClearColorImage, _ucmd, _img, 7, _scr + OFF_CLR, 1, _scr + OFF_RNG);
+        _barreira(_ucmd, _img, 7, 2, 4096, 256, 4096, 1024);
+        _um_fim();
+        return true;
+    }
+
+    // Modulo de shader a partir de codigo SPIR-V (bytes, em palavras de 32 bits)
+    abyss vein _modulo(codigo: stone, bytes: stone) -> stone {
+        forge ci = _al(40);
+        _p32(ci, 0, 16);
+        _p64(ci, 24, bytes);
+        _p64(ci, 32, codigo);
+        forge cell = _al(8);
+        if (_k4(_v_CreateShaderModule, _dev, ci, 0, cell) != 0) { return 0; }
+        return _g64(cell, 0);
+    }
+
+    // Vetor de palavras (Array<stone> do gpu_vulkan_spv) para memoria crua
+    abyss vein _palavras(lista: Array) -> stone {
+        forge n = ofs_array_len(lista);
+        forge m = _al(n * 4);
+        forge i: stone = 0;
+        while (i < n) {
+            _p32(m, i * 4, ofs_array_get(lista, i));
+            i = i + 1;
+        }
+        return m;
+    }
+
+    // Programa padrao (indice 0) a partir do SPIR-V embutido
+    abyss vein _programa_padrao() -> bool {
+        forge vs_words = _palavras(gpu_vulkan_spv.SPV_VS_SPRITE);
+        forge fs_words = _palavras(gpu_vulkan_spv.SPV_FS_SPRITE);
+        forge vs = _modulo(vs_words, ofs_array_len(gpu_vulkan_spv.SPV_VS_SPRITE) * 4);
+        forge fs = _modulo(fs_words, ofs_array_len(gpu_vulkan_spv.SPV_FS_SPRITE) * 4);
+        if (vs == 0 || fs == 0) {
+            _crack = "Vulkan: modulo de shader padrao falhou";
+            return false;
+        }
+        ofs_array_push(_pg_vs, vs);
+        ofs_array_push(_pg_fs, fs);
+        ofs_array_push(_pg_pipe, 0);
+        return true;
+    }
+
+    // Pipeline do programa (cria na primeira vez): triangulos, 32 bytes por vertice,
+    // alfa SRC_ALPHA / ONE_MINUS_SRC_ALPHA, sem cull, viewport (0,0,w,h)
+    abyss vein _pipeline_de(prog: stone) -> stone {
+        forge ja = ofs_array_get(_pg_pipe, prog);
+        if (ja != 0) { return ja; }
+        forge stages = _al(96);
+        forge nome: obsidian = "main";
+        _p32(stages, 0, 18);
+        _p32(stages, 20, 1);
+        _p64(stages, 24, ofs_array_get(_pg_vs, prog));
+        _p64(stages, 32, nome as stone);
+        _p32(stages, 48, 18);
+        _p32(stages, 68, 16);
+        _p64(stages, 72, ofs_array_get(_pg_fs, prog));
+        _p64(stages, 80, nome as stone);
+        forge vbind = _al(12);
+        _p32(vbind, 4, 32);
+        forge vattr = _al(48);
+        _p32(vattr, 4, 0);
+        _p32(vattr, 8, 103);
+        _p32(vattr, 16, 1);
+        _p32(vattr, 20, 0);
+        _p32(vattr, 24, 103);
+        _p32(vattr, 28, 8);
+        _p32(vattr, 32, 2);
+        _p32(vattr, 36, 0);
+        _p32(vattr, 40, 109);
+        _p32(vattr, 44, 16);
+        forge vin = _al(48);
+        _p32(vin, 0, 19);
+        _p32(vin, 20, 1);
+        _p64(vin, 24, vbind);
+        _p32(vin, 32, 3);
+        _p64(vin, 40, vattr);
+        forge ia = _al(32);
+        _p32(ia, 0, 20);
+        _p32(ia, 20, 3);
+        forge vp = _al(24);
+        _pf(vp, 8, _w as crystal);
+        _pf(vp, 12, _h as crystal);
+        _pf(vp, 20, 1.0);
+        forge sc = _al(16);
+        _p32(sc, 8, _w);
+        _p32(sc, 12, _h);
+        forge vpst = _al(48);
+        _p32(vpst, 0, 22);
+        _p32(vpst, 20, 1);
+        _p64(vpst, 24, vp);
+        _p32(vpst, 32, 1);
+        _p64(vpst, 40, sc);
+        forge rs = _al(64);
+        _p32(rs, 0, 23);
+        _pf(rs, 56, 1.0);
+        forge ms = _al(48);
+        _p32(ms, 0, 24);
+        _p32(ms, 20, 1);
+        forge cba = _al(32);
+        _p32(cba, 0, 1);
+        _p32(cba, 4, 6);
+        _p32(cba, 8, 7);
+        _p32(cba, 16, 6);
+        _p32(cba, 20, 7);
+        _p32(cba, 28, 15);
+        forge cb = _al(56);
+        _p32(cb, 0, 26);
+        _p32(cb, 28, 1);
+        _p64(cb, 32, cba);
+        forge gp = _al(144);
+        _p32(gp, 0, 28);
+        _p32(gp, 20, 2);
+        _p64(gp, 24, stages);
+        _p64(gp, 32, vin);
+        _p64(gp, 40, ia);
+        _p64(gp, 56, vpst);
+        _p64(gp, 64, rs);
+        _p64(gp, 72, ms);
+        _p64(gp, 88, cb);
+        _p64(gp, 104, _pl);
+        _p64(gp, 112, _rp);
+        _p32(gp, 136, 0 - 1);
+        forge cell = _al(8);
+        if (_k6(_v_CreateGraphicsPipelines, _dev, 0, 1, gp, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateGraphicsPipelines falhou";
+            return 0;
+        }
+        forge p = _g64(cell, 0);
+        // o Array nao aceita atribuicao por indice fora do tamanho: ajusta na posicao
+        ofs_array_set(_pg_pipe, prog, p);
+        return p;
+    }
+
+    // ------------------------------------------------------------------
+    // Quadro: inicio, lote, fim
+    // ------------------------------------------------------------------
+
+    // Comeca a gravar o quadro: render pass (LOAD) e vertices ligados
+    abyss vein _comecar_gravacao() -> void {
+        _zero(_scr + OFF_BI, 32);
+        _p32(_scr, OFF_BI, 42);
+        _p32(_scr, OFF_BI + 16, 1);
+        _k2(_v_BeginCommandBuffer, _cmd, _scr + OFF_BI);
+        forge rpb = _scr + OFF_RPB;
+        _zero(rpb, 64);
+        _p32(rpb, 0, 43);
+        _p64(rpb, 16, _rp);
+        _p64(rpb, 24, _fb);
+        _p32(rpb, 40, _w);
+        _p32(rpb, 44, _h);
+        _k3(_v_CmdBeginRenderPass, _cmd, rpb, 0);
+        _p64(_scr, OFF_VBCELL, _vbuf);
+        _p64(_scr, OFF_VBOFF, 0);
+        _k5(_v_CmdBindVertexBuffers, _cmd, 0, 1, _scr + OFF_VBCELL, _scr + OFF_VBOFF);
+    }
+
+    // Descarrega o lote pendente: uma vkCmdDraw com a textura atual
+    abyss vein flush() -> void {
+        if (!_ok) { return; }
+        forge n = _vcount - _bstart;
+        if (n <= 0) { return; }
+        forge tex = _cur_tex;
+        if (tex < 1) { tex = _white; }
+        forge conj = ofs_array_get(_tex_set, tex - 1);
+        if (ofs_array_get(_tex_filt, tex - 1) == 1) { conj = ofs_array_get(_tex_set_lin, tex - 1); }
+        _k3(_v_CmdBindPipeline, _cmd, 0, _pipeline_de(_cur_prog));
+        _p64(_scr, OFF_DSCELL, conj);
+        _k8(_v_CmdBindDescriptorSets, _cmd, 0, _pl, 0, 1, _scr + OFF_DSCELL, 0, 0);
+        _k5(_v_CmdDraw, _cmd, n, 1, _bstart, 0);
+        _draws = _draws + 1;
+        _bstart = _vcount;
+    }
+
+    // Lote cheio no meio do quadro: envia o que ja foi gravado e recomeca o render pass
+    abyss vein _dividir() -> void {
+        _k1(_v_CmdEndRenderPass, _cmd);
+        _k1(_v_EndCommandBuffer, _cmd);
+        _submeter(_cmd, _fence, 0, 0, 0);
+        _k2(_v_ResetCommandBuffer, _cmd, 0);
+        _comecar_gravacao();
+        _vcount = 0;
+        _bstart = 0;
+    }
+
+    // Espaco para n vertices na textura tex (descarrega ao trocar de textura ou se encher)
+    vein _reservar(tex: stone, n: stone) -> void {
+        if (_in3d) { end3d(); }      // 2D depois do 3D: a passagem 3D fecha antes
+        if (tex != _cur_tex) {
+            flush();
+            _cur_tex = tex;
+        }
+        if (_vcount + n > _vcap) {
+            flush();
+            _dividir();
+        }
+    }
+
+    // Um vertice: posicao em pixels (origem no topo), uv e cor (0..1); NDC do Vulkan (y para baixo)
+    vein _vert(x: crystal, y: crystal, u: crystal, v: crystal, r: crystal, g: crystal, b: crystal, a: crystal) -> void {
+        forge nx = (x * 2.0 / (_w as crystal)) - 1.0;
+        forge ny = (y * 2.0 / (_h as crystal)) - 1.0;
+        abyss {
+            forge base = _vptr + _vcount * 32;
+            _pf(base, 0, nx);
+            _pf(base, 4, ny);
+            _pf(base, 8, u);
+            _pf(base, 12, v);
+            _pf(base, 16, r);
+            _pf(base, 20, g);
+            _pf(base, 24, b);
+            _pf(base, 28, a);
+        }
+        _vcount = _vcount + 1;
+    }
+
+    vein _quad(tex: stone, x0: crystal, y0: crystal, x1: crystal, y1: crystal, x2: crystal, y2: crystal, x3: crystal, y3: crystal, u0: crystal, v0: crystal, u1: crystal, v1: crystal, col: stone) -> void {
+        _reservar(tex, 6);
+        forge r = ((col >> 16) & 255) as crystal / 255.0;
+        forge g = ((col >> 8) & 255) as crystal / 255.0;
+        forge b = (col & 255) as crystal / 255.0;
+        _vert(x0, y0, u0, v0, r, g, b, 1.0);
+        _vert(x1, y1, u1, v0, r, g, b, 1.0);
+        _vert(x2, y2, u1, v1, r, g, b, 1.0);
+        _vert(x0, y0, u0, v0, r, g, b, 1.0);
+        _vert(x2, y2, u1, v1, r, g, b, 1.0);
+        _vert(x3, y3, u0, v1, r, g, b, 1.0);
+    }
+
+    // ------------------------------------------------------------------
+    // API (mesma de gpu_gles)
+    // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // 3D (gpu3d_vulkan): a passagem 3D fecha o render pass 2D e abre outro, com
+    // profundidade, sobre o mesmo offscreen. begin3d limpa cor e profundidade (como o
+    // FBO do GLES); end3d fecha e volta ao 2D (LOAD). Malhas: buffers do host.
+    // ------------------------------------------------------------------
+
+    // Imagem de profundidade D32_SFLOAT (126) do tamanho do offscreen
+    abyss vein _criar_profundidade() -> bool {
+        forge ci = _al(88);
+        _p32(ci, 0, 14);
+        _p32(ci, 20, 1);
+        _p32(ci, 24, 126);
+        _p32(ci, 28, _w);
+        _p32(ci, 32, _h);
+        _p32(ci, 36, 1);
+        _p32(ci, 40, 1);
+        _p32(ci, 44, 1);
+        _p32(ci, 48, 1);
+        _p32(ci, 56, 32);
+        forge cell = _al(8);
+        if (_k4(_v_CreateImage, _dev, ci, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateImage (profundidade) falhou";
+            return false;
+        }
+        _dimg = _g64(cell, 0);
+        if (!_alocar_para(_dimg, true, 1)) { return false; }
+        forge vi = _al(80);
+        _p32(vi, 0, 15);
+        _p64(vi, 24, _dimg);
+        _p32(vi, 32, 1);
+        _p32(vi, 36, 126);
+        _p32(vi, 56, 2);
+        _p32(vi, 64, 1);
+        _p32(vi, 72, 1);
+        _k4(_v_CreateImageView, _dev, vi, 0, cell);
+        _dview = _g64(cell, 0);
+        return true;
+    }
+
+    abyss vein _programa3d() -> bool {
+        if (_pg3_vs != 0) { return true; }
+        forge vs = _modulo(_palavras(gpu_vulkan_spv.SPV_VS_MESH3D), ofs_array_len(gpu_vulkan_spv.SPV_VS_MESH3D) * 4);
+        forge fs = _modulo(_palavras(gpu_vulkan_spv.SPV_FS_MESH3D), ofs_array_len(gpu_vulkan_spv.SPV_FS_MESH3D) * 4);
+        if (vs == 0 || fs == 0) {
+            _crack = "Vulkan: modulo de shader 3D falhou";
+            return false;
+        }
+        _pg3_vs = vs;
+        _pg3_fs = fs;
+        return true;
+    }
+
+    // Render pass 3D: cor (CLEAR, STORE, COLOR_ATTACHMENT) e profundidade (CLEAR, sem guardar)
+    abyss vein _criar_rp3() -> bool {
+        forge att = _al(72);
+        _p32(att, 4, 44);
+        _p32(att, 8, 1);
+        _p32(att, 12, 1);
+        _p32(att, 16, 0);
+        _p32(att, 20, 2);
+        _p32(att, 24, 2);
+        _p32(att, 28, 2);
+        _p32(att, 32, 2);
+        _p32(att, 40, 126);
+        _p32(att, 44, 1);
+        _p32(att, 48, 1);
+        _p32(att, 52, 1);
+        _p32(att, 56, 2);
+        _p32(att, 60, 2);
+        _p32(att, 64, 0);
+        _p32(att, 68, 3);
+        forge refs = _al(16);
+        _p32(refs, 0, 0);
+        _p32(refs, 4, 2);
+        _p32(refs, 8, 1);
+        _p32(refs, 12, 3);
+        forge sub = _al(72);
+        _p32(sub, 24, 1);
+        _p64(sub, 32, refs);
+        _p64(sub, 48, refs + 8);
+        forge dep = _al(28);
+        _p32(dep, 0, 4294967295);
+        _p32(dep, 4, 0);
+        _p32(dep, 8, 1280);
+        _p32(dep, 12, 1280);
+        _p32(dep, 16, 1280);
+        _p32(dep, 20, 1280);
+        forge ci = _al(64);
+        _p32(ci, 0, 38);
+        _p32(ci, 20, 2);
+        _p64(ci, 24, att);
+        _p32(ci, 32, 1);
+        _p64(ci, 40, sub);
+        _p32(ci, 48, 1);
+        _p64(ci, 56, dep);
+        forge cell = _al(8);
+        if (_k4(_v_CreateRenderPass, _dev, ci, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateRenderPass (3D) falhou";
+            return false;
+        }
+        _rp3 = _g64(cell, 0);
+        return true;
+    }
+
+    // Prepara tudo da passagem 3D (na primeira vez): profundidade, render pass, framebuffer,
+    // layout com push de 128 bytes e pipeline da malha
+    abyss vein _preparar3d() -> bool {
+        if (_pipe3 != 0) { return true; }
+        if (!_programa3d()) { return false; }
+        if (_dimg == 0 && !_criar_profundidade()) { return false; }
+        if (_rp3 == 0 && !_criar_rp3()) { return false; }
+        forge fbci = _al(64);
+        _p32(fbci, 0, 37);
+        _p64(fbci, 24, _rp3);
+        _p32(fbci, 32, 2);
+        forge va = _al(16);
+        _p64(va, 0, _img_view);
+        _p64(va, 8, _dview);
+        _p64(fbci, 40, va);
+        _p32(fbci, 48, _w);
+        _p32(fbci, 52, _h);
+        _p32(fbci, 56, 1);
+        forge cell = _al(8);
+        if (_k4(_v_CreateFramebuffer, _dev, fbci, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateFramebuffer (3D) falhou";
+            return false;
+        }
+        _fb3 = _g64(cell, 0);
+        forge plci = _al(48);
+        _p32(plci, 0, 30);
+        _p32(plci, 20, 1);
+        _p64(plci, 24, _dsl_cell());
+        _p32(plci, 32, 1);
+        forge range = _al(12);
+        _p32(range, 0, 17);
+        _p32(range, 8, 128);
+        _p64(plci, 40, range);
+        if (_k4(_v_CreatePipelineLayout, _dev, plci, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreatePipelineLayout (3D) falhou";
+            return false;
+        }
+        _pl3 = _g64(cell, 0);
+        return _pipeline3d();
+    }
+
+    // Celula com o layout de descritores (para o layout do pipeline 3D)
+    abyss vein _dsl_cell() -> stone {
+        forge c = _al(8);
+        _p64(c, 0, _dsl);
+        return c;
+    }
+
+    // Pipeline da malha: triangulos, vertice 32 bytes (pos vec3, nrm vec3, uv vec2), depth test
+    // LESS com escrita, sem mistura e sem corte (como o GLES do gpu3d)
+    abyss vein _pipeline3d() -> bool {
+        forge stages = _al(96);
+        forge nome: obsidian = "main";
+        _p32(stages, 0, 18);
+        _p32(stages, 20, 1);
+        _p64(stages, 24, _pg3_vs);
+        _p64(stages, 32, nome as stone);
+        _p32(stages, 48, 18);
+        _p32(stages, 68, 16);
+        _p64(stages, 72, _pg3_fs);
+        _p64(stages, 80, nome as stone);
+        forge vbind = _al(12);
+        _p32(vbind, 4, 32);
+        forge vattr = _al(48);
+        _p32(vattr, 8, 106);
+        _p32(vattr, 12, 0);
+        _p32(vattr, 16, 1);
+        _p32(vattr, 24, 106);
+        _p32(vattr, 28, 12);
+        _p32(vattr, 32, 2);
+        _p32(vattr, 40, 103);
+        _p32(vattr, 44, 24);
+        forge vin = _al(48);
+        _p32(vin, 0, 19);
+        _p32(vin, 20, 1);
+        _p64(vin, 24, vbind);
+        _p32(vin, 32, 3);
+        _p64(vin, 40, vattr);
+        forge ia = _al(32);
+        _p32(ia, 0, 20);
+        _p32(ia, 20, 3);
+        forge vp = _al(24);
+        _pf(vp, 8, _w as crystal);
+        _pf(vp, 12, _h as crystal);
+        _pf(vp, 20, 1.0);
+        forge sc = _al(16);
+        _p32(sc, 8, _w);
+        _p32(sc, 12, _h);
+        forge vpst = _al(48);
+        _p32(vpst, 0, 22);
+        _p32(vpst, 20, 1);
+        _p64(vpst, 24, vp);
+        _p32(vpst, 32, 1);
+        _p64(vpst, 40, sc);
+        forge rs = _al(64);
+        _p32(rs, 0, 23);
+        _pf(rs, 56, 1.0);
+        forge ms = _al(48);
+        _p32(ms, 0, 24);
+        _p32(ms, 20, 1);
+        forge dss = _al(104);
+        _p32(dss, 0, 25);
+        _p32(dss, 20, 1);
+        _p32(dss, 24, 1);
+        _p32(dss, 28, 1);
+        forge cba = _al(32);
+        _p32(cba, 28, 15);
+        forge cb = _al(56);
+        _p32(cb, 0, 26);
+        _p32(cb, 28, 1);
+        _p64(cb, 32, cba);
+        forge gp = _al(144);
+        _p32(gp, 0, 28);
+        _p32(gp, 20, 2);
+        _p64(gp, 24, stages);
+        _p64(gp, 32, vin);
+        _p64(gp, 40, ia);
+        _p64(gp, 56, vpst);
+        _p64(gp, 64, rs);
+        _p64(gp, 72, ms);
+        _p64(gp, 80, dss);
+        _p64(gp, 88, cb);
+        _p64(gp, 104, _pl3);
+        _p64(gp, 112, _rp3);
+        _p32(gp, 136, 0 - 1);
+        forge cell = _al(8);
+        if (_k6(_v_CreateGraphicsPipelines, _dev, 0, 1, gp, 0, cell) != 0) {
+            _crack = "Vulkan: vkCreateGraphicsPipelines (3D) falhou";
+            return false;
+        }
+        _pipe3 = _g64(cell, 0);
+        return true;
+    }
+
+    // Inicia a passagem 3D no quadro atual (entre gpu.frame_begin e gpu.frame_end).
+    // false = sem contexto, fora de um quadro ou com tamanho diferente do contexto.
+    vein begin3d(w: stone, h: stone) -> bool {
+        if (!_ok || !_frame_on) {
+            _crack = "gpu3d: o 3D precisa estar entre gpu.frame_begin e gpu.frame_end";
+            return false;
+        }
+        if (_in3d) { return true; }
+        if (w != _w || h != _h) {
+            _crack = "Vulkan: 3D com tamanho diferente do contexto";
+            return false;
+        }
+        forge pronto = false;
+        abyss { pronto = _preparar3d(); }
+        if (!pronto) { return false; }
+        flush();
+        abyss {
+            _k1(_v_CmdEndRenderPass, _cmd);
+            forge pcl = _scr + OFF_PCLR;
+            _zero(pcl, 32);
+            _pf(pcl, 16, 1.0);
+            forge rpb = _scr + OFF_RPB;
+            _zero(rpb, 64);
+            _p32(rpb, 0, 43);
+            _p64(rpb, 16, _rp3);
+            _p64(rpb, 24, _fb3);
+            _p32(rpb, 40, _w);
+            _p32(rpb, 44, _h);
+            _p32(rpb, 48, 2);
+            _p64(rpb, 56, pcl);
+            _k3(_v_CmdBeginRenderPass, _cmd, rpb, 0);
+        }
+        _in3d = true;
+        return true;
+    }
+
+    // Fecha a passagem 3D e volta ao render pass 2D (com o vertice do 2D ligado de novo)
+    vein end3d() -> void {
+        if (!_in3d) { return; }
+        _in3d = false;
+        abyss {
+            _k1(_v_CmdEndRenderPass, _cmd);
+            forge rpb = _scr + OFF_RPB;
+            _zero(rpb, 64);
+            _p32(rpb, 0, 43);
+            _p64(rpb, 16, _rp);
+            _p64(rpb, 24, _fb);
+            _p32(rpb, 40, _w);
+            _p32(rpb, 44, _h);
+            _k3(_v_CmdBeginRenderPass, _cmd, rpb, 0);
+            _p64(_scr, OFF_VBCELL, _vbuf);
+            _p64(_scr, OFF_VBOFF, 0);
+            _k5(_v_CmdBindVertexBuffers, _cmd, 0, 1, _scr + OFF_VBCELL, _scr + OFF_VBOFF);
+        }
+    }
+
+    // Limpa a cor (0..1) e a profundidade da passagem 3D
+    vein clear3d(r: crystal, g: crystal, b: crystal) -> void {
+        if (!_in3d) { return; }
+        abyss {
+            forge ca = _scr + OFF_CATT3;
+            _zero(ca, 48);
+            _p32(ca, 0, 1);
+            _pf(ca, 8, r);
+            _pf(ca, 12, g);
+            _pf(ca, 16, b);
+            _pf(ca, 20, 1.0);
+            _p32(ca + 24, 0, 2);
+            _pf(ca + 24, 8, 1.0);
+            forge rect = _scr + OFF_RECT3;
+            _zero(rect, 24);
+            _p32(rect, 8, _w);
+            _p32(rect, 12, _h);
+            _p32(rect, 20, 1);
+            _k5(_v_CmdClearAttachments, _cmd, 2, ca, 1, rect);
+        }
+    }
+
+    // Malha na memoria do host (vertices nv*32 bytes, indices ni u32). Devolve o handle
+    // (>= 1) ou 0 com erro. Os buffers ficam no contexto (um contexto por processo).
+    vein mesh3d_upload(vaddr: stone, nv: stone, iaddr: stone, ni: stone) -> stone {
+        forge vb: stone = 0;
+        forge vm: stone = 0;
+        forge ib: stone = 0;
+        forge im: stone = 0;
+        forge cell: stone = 0;
+        abyss {
+            vb = _criar_buffer(nv * 32, 128, 6);
+            vm = _last_mem;
+            ib = _criar_buffer(ni * 4, 64, 6);
+            im = _last_mem;
+            cell = _al(8);
+            _k6(_v_MapMemory, _dev, vm, 0, nv * 32, 0, cell);
+            memcpy(_g64(cell, 0) as *stone, vaddr as *stone, nv * 32);
+            _k2(_v_UnmapMemory, _dev, vm);
+            _k6(_v_MapMemory, _dev, im, 0, ni * 4, 0, cell);
+            memcpy(_g64(cell, 0) as *stone, iaddr as *stone, ni * 4);
+            _k2(_v_UnmapMemory, _dev, im);
+        }
+        if (vb == 0 || ib == 0) { return 0; }
+        ofs_array_push(_m3_vb, vb);
+        ofs_array_push(_m3_vm, vm);
+        ofs_array_push(_m3_ib, ib);
+        ofs_array_push(_m3_im, im);
+        ofs_array_push(_m3_n, ni);
+        return ofs_array_len(_m3_vb);
+    }
+
+    // Desenha a malha h (handle de mesh3d_upload) com ni indices. mvp e nm: 16 floats
+    // (coluna-maior), mvp ja corrigido para o Vulkan. tex: handle de textura (0 = branca).
+    // luz: direcao PARA a luz (normalizada); amb e dif: ambiente e difusa.
+    vein draw3d(h: stone, tex: stone, mvp: Array<crystal>, nm: Array<crystal>, luz: Array<crystal>, amb: crystal, dif: crystal, rgb: stone) -> void {
+        if (!_in3d || h < 1 || h > ofs_array_len(_m3_vb)) { return; }
+        forge m = h - 1;
+        forge t = tex;
+        if (t < 1) { t = _white; }
+        abyss {
+            forge conj = ofs_array_get(_tex_set3, t - 1);
+            if (conj == 0) {
+                conj = _criar_conjunto(ofs_array_get(_tex_view, t - 1), _sampler3);
+                ofs_array_set(_tex_set3, t - 1, conj);
+            }
+            forge pc = _scr + OFF_PC;
+            forge i: stone = 0;
+            while (i < 16) {
+                _pf(pc, i * 4, mvp[i]);
+                i = i + 1;
+            }
+            forge c: stone = 0;
+            while (c < 3) {
+                forge r: stone = 0;
+                while (r < 3) {
+                    _pf(pc, 64 + c * 16 + r * 4, nm[c * 4 + r]);
+                    r = r + 1;
+                }
+                c = c + 1;
+            }
+            _pf(pc, 76, ((rgb >> 16) & 255) as crystal / 255.0);
+            _pf(pc, 92, ((rgb >> 8) & 255) as crystal / 255.0);
+            _pf(pc, 108, (rgb & 255) as crystal / 255.0);
+            _pf(pc, 112, luz[0] * dif);
+            _pf(pc, 116, luz[1] * dif);
+            _pf(pc, 120, luz[2] * dif);
+            _pf(pc, 124, amb);
+            _k3(_v_CmdBindPipeline, _cmd, 0, _pipe3);
+            _p64(_scr, OFF_DSCELL, conj);
+            _k8(_v_CmdBindDescriptorSets, _cmd, 0, _pl3, 0, 1, _scr + OFF_DSCELL, 0, 0);
+            _p64(_scr, OFF_VBCELL, ofs_array_get(_m3_vb, m));
+            _p64(_scr, OFF_VBOFF, 0);
+            _k5(_v_CmdBindVertexBuffers, _cmd, 0, 1, _scr + OFF_VBCELL, _scr + OFF_VBOFF);
+            _k4(_v_CmdBindIndexBuffer, _cmd, ofs_array_get(_m3_ib, m), 0, 1);
+            _k6(_v_CmdPushConstants, _cmd, _pl3, 17, 0, 128, pc);
+            _k6(_v_CmdDrawIndexed, _cmd, ofs_array_get(_m3_n, m), 1, 0, 0, 0);
+        }
+        _draws = _draws + 1;
+    }
+
+    // Handle da textura branca (textura 0 do gpu3d)
+    vein white_tex() -> stone { return _white; }
+
+    vein crack() -> obsidian { return _crack; }
+
+    // Nome do dispositivo escolhido (vazio sem dispositivo)
+    vein device_name() -> obsidian { return _devname; }
+
+    vein ok() -> bool { return _ok; }
+    vein width() -> stone { return _w; }
+    vein height() -> stone { return _h; }
+    vein is_window() -> bool { return _window; }
+
+    // Abre um contexto sem tela: instancia, dispositivo e offscreen w x h
+    vein open_headless(w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        _crack = "";
+        if (!_abrir(0, 0, 0, 0, w, h, false)) { return false; }
+        return true;
+    }
+
+    // Janela X11 criada aqui (precisa de DISPLAY). Sem X11 ou tela, devolve false.
+    vein open_window(titulo: obsidian, w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        _crack = "";
+        if (!_carregar_x11()) { return false; }
+        abyss {
+            _xdpy = _x_open(0);
+        }
+        if (_xdpy == 0) {
+            _crack = "X11: sem DISPLAY";
+            return false;
+        }
+        abyss {
+            forge scr = _x_default_screen(_xdpy);
+            _xwin = _x_create_window(_xdpy, _x_root(_xdpy, scr), 0, 0, w, h, 0, 0, 0);
+            _x_store_name(_xdpy, _xwin, titulo);
+            _x_map(_xdpy, _xwin);
+            _x_flush(_xdpy);
+            _xdel = _x_intern_atom(_xdpy, "WM_DELETE_WINDOW", 0);
+            forge cell = _al(8);
+            _p64(cell, 0, _xdel);
+            _x_set_wm_protocols(_xdpy, _xwin, cell, 1);
+        }
+        if (!_abrir(1, _xdpy, _xwin, 0, w, h, true)) { return false; }
+        return true;
+    }
+
+    // Janela nativa ja existente (Display* e Window do X11; mesma forma do gpu_gles)
+    vein open_native(native_disp: stone, native_win: stone, w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        _crack = "";
+        if (!_abrir(1, native_disp, native_win, 0, w, h, true)) { return false; }
+        return true;
+    }
+
+    // Extras: superficie Wayland (wl_display*, wl_surface*) e Android (ANativeWindow*)
+    vein open_wayland(disp: stone, surf: stone, w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        _crack = "";
+        if (!_abrir(2, disp, surf, 0, w, h, true)) { return false; }
+        return true;
+    }
+
+    vein open_android(anw: stone, w: stone, h: stone) -> bool {
+        if (_ok) { return true; }
+        _crack = "";
+        if (!_abrir(3, anw, 0, 0, w, h, true)) { return false; }
+        return true;
+    }
+
+    // Sequencia comum de abertura. kind: 0 headless, 1 xlib, 2 wayland, 3 android.
+    // Abre tudo; se algum passo falha, desfaz o que foi criado e zera o estado
+    abyss vein _abrir(kind: stone, a: stone, b: stone, c: stone, w: stone, h: stone, janela: bool) -> bool {
+        _limpar();
+        _inst_kind = kind;
+        if (!_abrir_passos(kind, a, b, c, w, h, janela)) {
+            _desfazer();
+            return false;
+        }
+        _ok = true;
+        return true;
+    }
+
+    abyss vein _abrir_passos(kind: stone, a: stone, b: stone, c: stone, w: stone, h: stone, janela: bool) -> bool {
+        if (_scr == 0) { _scr = _al(4096); }
+        _w = w;
+        _h = h;
+        _window = janela;
+        _closed = false;
+        if (!_carregar_lib()) { return false; }
+        if (!_criar_instancia(kind)) { return false; }
+        if (janela) {
+            if (!_criar_superficie(kind, a, b)) { return false; }
+        }
+        forge precisa: stone = 0;
+        if (janela) { precisa = 1; }
+        if (!_escolher_dispositivo(precisa)) { return false; }
+        if (!_criar_dispositivo(janela)) { return false; }
+        _tex_w = [];
+        _tex_h = [];
+        _tex_img = [];
+        _tex_view = [];
+        _tex_set = [];
+        _tex_swz = [];
+        _tex_set3 = [];
+        _pg_vs = [];
+        _pg_fs = [];
+        _pg_pipe = [];
+        _swap_imgs = [];
+        _vcount = 0;
+        _bstart = 0;
+        _cur_tex = 0;
+        _cur_prog = 0;
+        _draws = 0;
+        if (!_criar_render_pass()) { return false; }
+        if (!_criar_recursos_comuns()) { return false; }
+        if (janela) {
+            if (!_criar_swapchain(w, h)) { return false; }
+        }
+        if (!_programa_padrao()) { return false; }
+        _white = _nova_textura(1, 1, _branco(), true);
+        if (_white == 0) {
+            _crack = "Vulkan: textura branca falhou";
+            return false;
+        }
+        return true;
+    }
+
+    // Zera o estado do contexto (nao toca no loader, na janela X11 nem na memoria de trabalho)
+    vein _limpar() -> void {
+        _ok = false;
+        _window = false;
+        _closed = false;
+        _phys = 0;
+        _fam = 0;
+        _dev = 0;
+        _inst = 0;
+        _surf = 0;
+        _swap = 0;
+        _queue = 0;
+        _pool = 0;
+        _cmd = 0;
+        _ucmd = 0;
+        _fence = 0;
+        _ufence = 0;
+        _sem_acq = 0;
+        _sem_done = 0;
+        _memprops = 0;
+        _sampler = 0;
+        _sampler_lin = 0;
+        _sampler3 = 0;
+        _dsl = 0;
+        _dpool = 0;
+        _pl = 0;
+        _rp = 0;
+        _img = 0;
+        _img_mem = 0;
+        _img_view = 0;
+        _fb = 0;
+        _vbuf = 0;
+        _vmem = 0;
+        _vptr = 0;
+        _vcap = 0;
+        _stg = 0;
+        _stg_mem = 0;
+        _stg_ptr = 0;
+        _stg_cap = 0;
+        _swap_imgs = [];
+        _swap_idx = 0;
+        _draws = 0;
+        _vcount = 0;
+        _bstart = 0;
+        _cur_tex = 0;
+        _cur_prog = 0;
+        _white = 0;
+        _swap_ok = true;
+        _inst_kind = 0;
+        _devname = "";
+        _tex_w = [];
+        _tex_h = [];
+        _tex_img = [];
+        _tex_view = [];
+        _tex_set = [];
+        _tex_set_lin = [];
+        _tex_filt = [];
+        _tex_swz = [];
+        _tex_set3 = [];
+        _pg_vs = [];
+        _pg_fs = [];
+        _pg_pipe = [];
+        _frame_on = false;
+        _in3d = false;
+        _dimg = 0;
+        _dview = 0;
+        _rp3 = 0;
+        _fb3 = 0;
+        _pl3 = 0;
+        _pipe3 = 0;
+        _pg3_vs = 0;
+        _pg3_fs = 0;
+        _m3_vb = [];
+        _m3_vm = [];
+        _m3_ib = [];
+        _m3_im = [];
+        _m3_n = [];
+    }
+
+    // Destroi o que a abertura criou (abertura que falhou ou close): o dispositivo, a superficie,
+    // a instancia e a janela X11. Depois zera o estado.
+    abyss vein _desfazer() -> void {
+        if (_dev != 0) {
+            _k1(_v_DeviceWaitIdle, _dev);
+            if (_swap != 0) { _k3(_v_DestroySwapchainKHR, _dev, _swap, 0); }
+            _k2(_v_DestroyDevice, _dev, 0);
+        }
+        if (_surf != 0) { _k3(_v_DestroySurfaceKHR, _inst, _surf, 0); }
+        if (_inst != 0) { _k2(_v_DestroyInstance, _inst, 0); }
+        if (_xdpy != 0) {
+            _x_destroy_window(_xdpy, _xwin);
+            _x_close(_xdpy);
+        }
+        _xdpy = 0;
+        _xwin = 0;
+        _limpar();
+    }
+
+    // Pixel branco (0xFFFFFFFF) para o triangulo (a textura branca multiplica a cor)
+    abyss vein _branco() -> stone {
+        forge p = _al(8);
+        _p32(p, 0, 4294967295);
+        return p;
+    }
+
+    // Inicia o quadro. false = janela fechada (ou sem contexto): pare o laco.
+    vein begin() -> bool {
+        if (!_ok) { return false; }
+        forge r: i32 = 0;
+        abyss {
+            _esperar_fence(_fence);
+            if (_window) {
+                _poll();
+                if (!_closed && _swap != 0) {
+                    r = _k6(_v_AcquireNextImageKHR, _dev, _swap, 0 - 1, _sem_acq, 0, _scr + OFF_IDX);
+                    _swap_idx = _g32(_scr, OFF_IDX);
+                }
+            }
+        }
+        if (_window && _closed) { return false; }
+        if (r != 0 && r != 1000001003) {
+            _crack = "Vulkan: vkAcquireNextImageKHR falhou";
+            return false;
+        }
+        _draws = 0;
+        _vcount = 0;
+        _bstart = 0;
+        _cur_tex = 0;
+        _in3d = false;
+        abyss {
+            _k2(_v_ResetCommandBuffer, _cmd, 0);
+            _comecar_gravacao();
+        }
+        _frame_on = true;
+        return true;
+    }
+
+    // Limpa com 0xRRGGBB (descarrega o lote antes)
+    vein clear(rgb: stone) -> void {
+        if (!_ok) { return; }
+        if (_in3d) { end3d(); }
+        flush();
+        _bstart = _vcount;
+        forge r = ((rgb >> 16) & 255) as crystal / 255.0;
+        forge g = ((rgb >> 8) & 255) as crystal / 255.0;
+        forge b = (rgb & 255) as crystal / 255.0;
+        abyss {
+            forge ca = _scr + OFF_CATT;
+            _zero(ca, 24);
+            _p32(ca, 0, 1);
+            _pf(ca, 8, r);
+            _pf(ca, 12, g);
+            _pf(ca, 16, b);
+            _pf(ca, 20, 1.0);
+            forge rect = _scr + OFF_RECT;
+            _zero(rect, 24);
+            _p32(rect, 8, _w);
+            _p32(rect, 12, _h);
+            _p32(rect, 20, 1);
+            _k5(_v_CmdClearAttachments, _cmd, 1, ca, 1, rect);
+        }
+    }
+
+    // Triangulo colorido (pixels, cor 0xRRGGBB)
+    vein triangle(x0: crystal, y0: crystal, x1: crystal, y1: crystal, x2: crystal, y2: crystal, rgb: stone) -> void {
+        if (!_ok) { return; }
+        _reservar(_white, 3);
+        forge r = ((rgb >> 16) & 255) as crystal / 255.0;
+        forge g = ((rgb >> 8) & 255) as crystal / 255.0;
+        forge b = (rgb & 255) as crystal / 255.0;
+        _vert(x0, y0, 0.0, 0.0, r, g, b, 1.0);
+        _vert(x1, y1, 0.0, 0.0, r, g, b, 1.0);
+        _vert(x2, y2, 0.0, 0.0, r, g, b, 1.0);
+    }
+
+    // Sprite: canto superior-esquerdo (x, y) antes da escala; gira em torno do centro (graus)
+    vein sprite(tex: stone, x: crystal, y: crystal, escala: crystal, graus: crystal) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        forge tw = (ofs_array_get(_tex_w, tex - 1) as crystal) * escala;
+        forge th = (ofs_array_get(_tex_h, tex - 1) as crystal) * escala;
+        forge hw = tw / 2.0;
+        forge hh = th / 2.0;
+        forge cx = x + hw;
+        forge cy = y + hh;
+        forge rad = graus * 3.14159265358979 / 180.0;
+        forge s = 0.0;
+        forge c = 1.0;
+        abyss {
+            s = sinf(rad as f32) as crystal;
+            c = cosf(rad as f32) as crystal;
+        }
+        forge ax = (0.0 - hw) * c - (0.0 - hh) * s;
+        forge ay = (0.0 - hw) * s + (0.0 - hh) * c;
+        forge bx = hw * c - (0.0 - hh) * s;
+        forge by = hw * s + (0.0 - hh) * c;
+        forge dx = hw * c - hh * s;
+        forge dy = hw * s + hh * c;
+        forge ex = (0.0 - hw) * c - hh * s;
+        forge ey = (0.0 - hw) * s + hh * c;
+        _quad(tex, cx + ax, cy + ay, cx + bx, cy + by, cx + dx, cy + dy, cx + ex, cy + ey, 0.0, 0.0, 1.0, 1.0, 16777215);
+    }
+
+    // Descarrega o lote, grava o fim do quadro, copia para a janela (se houver) e espera a GPU.
+    // Devolve o numero de chamadas de desenho do quadro.
+    vein end() -> stone {
+        if (!_ok) { return 0; }
+        if (_in3d) { end3d(); }
+        _frame_on = false;
+        abyss {
+            flush();
+            _k1(_v_CmdEndRenderPass, _cmd);
+            if (_window && _swap != 0) {
+                _barreira(_cmd, _img, 2, 6, 256, 2048, 1024, 4096);
+                forge idx = ofs_array_get(_swap_imgs, _swap_idx);
+                _barreira(_cmd, idx, 0, 7, 0, 4096, 1, 4096);
+                _zero(_scr + OFF_BLIT, 80);
+                _p32(_scr, OFF_BLIT, 1);
+                _p32(_scr, OFF_BLIT + 12, 1);
+                _p32(_scr, OFF_BLIT + 28, _w);
+                _p32(_scr, OFF_BLIT + 32, _h);
+                _p32(_scr, OFF_BLIT + 36, 1);
+                _p32(_scr, OFF_BLIT + 40, 1);
+                _p32(_scr, OFF_BLIT + 52, 1);
+                _p32(_scr, OFF_BLIT + 68, _w);
+                _p32(_scr, OFF_BLIT + 72, _h);
+                _p32(_scr, OFF_BLIT + 76, 1);
+                _k8(_v_CmdBlitImage, _cmd, _img, 6, idx, 7, 1, _scr + OFF_BLIT, 0);
+                _barreira(_cmd, idx, 7, 1000001002, 4096, 0, 4096, 8192);
+                _barreira(_cmd, _img, 6, 2, 2048, 256, 4096, 1024);
+                _k1(_v_EndCommandBuffer, _cmd);
+                _submeter_sem_espera(_cmd, _fence, _sem_acq, _sem_done, 4096);
+                _p64(_scr, OFF_PSEM, _sem_done);
+                _p64(_scr, OFF_PSWAP, _swap);
+                _p32(_scr, OFF_PIDX, _swap_idx);
+                _zero(_scr + OFF_PRES, 64);
+                _p32(_scr, OFF_PRES, 1000001001);
+                _p32(_scr, OFF_PRES + 16, 1);
+                _p64(_scr, OFF_PRES + 24, _scr + OFF_PSEM);
+                _p32(_scr, OFF_PRES + 32, 1);
+                _p64(_scr, OFF_PRES + 40, _scr + OFF_PSWAP);
+                _p64(_scr, OFF_PRES + 48, _scr + OFF_PIDX);
+                forge pr = _k2(_v_QueuePresentKHR, _queue, _scr + OFF_PRES);
+                _swap_ok = (pr == 0 || pr == 1000001003);
+            } else {
+                if (_window) { _swap_ok = false; }
+                _k1(_v_EndCommandBuffer, _cmd);
+                _submeter_sem_espera(_cmd, _fence, 0, 0, 0);
+            }
+        }
+        _alterna();
+        return _draws;
+    }
+
+    vein draws() -> stone { return _draws; }
+
+    // Le o render target: w*h*4 bytes RGBA, linha 0 = base (como o GL). Depois do end().
+    vein read_rgba(buf: stone) -> void {
+        if (!_ok) { return; }
+        if (_in3d) { end3d(); }
+        flush();
+        abyss {
+            _garantir_stg(_w * _h * 4);
+            _um_inicio();
+            _barreira(_ucmd, _img, 2, 6, 256, 2048, 1024, 4096);
+            _k6(_v_CmdCopyImageToBuffer, _ucmd, _img, 6, _stg, 1, _regiao_copia(_w, _h));
+            _barreira(_ucmd, _img, 6, 2, 2048, 256, 4096, 1024);
+            _um_fim();
+            forge w = _w;
+            forge h = _h;
+            forge y: stone = 0;
+            while (y < h) {
+                forge yi = h - 1 - y;
+                forge x: stone = 0;
+                while (x < w) {
+                    forge src = (yi * w + x) * 4;
+                    forge dst = (y * w + x) * 4;
+                    _pb(buf, dst, _gb(_stg_ptr, src + 2));
+                    _pb(buf, dst + 1, _gb(_stg_ptr, src + 1));
+                    _pb(buf, dst + 2, _gb(_stg_ptr, src));
+                    _pb(buf, dst + 3, _gb(_stg_ptr, src + 3));
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+        }
+    }
+
+    // Textura a partir de pixels 0xAARRGGBB (u32, linha 0 = topo). 0 = erro.
+    vein texture_pixels(w: stone, h: stone, pixels: stone) -> stone {
+        if (!_ok) { return 0; }
+        flush();
+        forge t: stone = 0;
+        abyss { t = _nova_textura(w, h, pixels, true); }
+        return t;
+    }
+
+    // Textura nova a partir de um canvas (buffer, largura, altura, ordem RGBA do canvas)
+    vein texture_canvas(w: stone, h: stone, pixels: stone, rgba_order: bool) -> stone {
+        if (!_ok) { return 0; }
+        flush();
+        forge t: stone = 0;
+        abyss { t = _nova_textura(w, h, pixels, !rgba_order); }
+        return t;
+    }
+
+    // Atualiza uma textura existente com o mesmo tamanho
+    vein texture_update(tex: stone, pixels: stone) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        flush();
+        abyss {
+            _enviar(ofs_array_get(_tex_img, tex - 1), ofs_array_get(_tex_w, tex - 1), ofs_array_get(_tex_h, tex - 1), pixels, ofs_array_get(_tex_swz, tex - 1) == 1, false);
+        }
+    }
+
+    // Refaz a textura tex (mesmo handle) com outro tamanho e pixels (como gpu_gles.texture_respec)
+    vein texture_respec(tex: stone, w: stone, h: stone, pixels: stone, rgba_order: bool) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        flush();
+        abyss {
+            forge idx = tex - 1;
+            forge img = _criar_imagem(w, h, 6);
+            forge visao = _criar_visao(img);
+            forge conj = _criar_conjunto(visao, _sampler);
+            forge conj_l = _criar_conjunto(visao, _sampler_lin);
+            if (img != 0 && conj != 0 && conj_l != 0) {
+                _enviar(img, w, h, pixels, !rgba_order, true);
+                ofs_array_set(_tex_w, idx, w);
+                ofs_array_set(_tex_h, idx, h);
+                ofs_array_set(_tex_img, idx, img);
+                ofs_array_set(_tex_view, idx, visao);
+                ofs_array_set(_tex_set, idx, conj);
+                ofs_array_set(_tex_set_lin, idx, conj_l);
+                if (rgba_order) { ofs_array_set(_tex_swz, idx, 0); } else { ofs_array_set(_tex_swz, idx, 1); }
+            }
+        }
+    }
+
+    // Filtro de ampliacao da textura: true = linear, false = nearest (padrao)
+    vein texture_filter(tex: stone, linear: bool) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        flush();
+        if (linear) { ofs_array_set(_tex_filt, tex - 1, 1); } else { ofs_array_set(_tex_filt, tex - 1, 0); }
+    }
+
+    // Estica a textura inteira no retangulo (x, y, w, h), em pixels
+    vein sprite_rect(tex: stone, x: crystal, y: crystal, w: crystal, h: crystal) -> void {
+        if (!_ok || tex < 1 || tex > ofs_array_len(_tex_w)) { return; }
+        _quad(tex, x, y, x + w, y, x + w, y + h, x, y + h, 0.0, 0.0, 1.0, 1.0, 16777215);
+    }
+
+    vein has_surface() -> bool { return _surf != 0; }
+
+    // false se a ultima apresentacao falhou (ex.: superficie perdida)
+    vein swap_ok() -> bool { return _swap_ok; }
+
+    // Solta a superficie e o swapchain (mantem o dispositivo e as texturas)
+    vein surface_drop() -> void {
+        if (_surf == 0 || _dev == 0) { return; }
+        flush();
+        abyss {
+            _k1(_v_DeviceWaitIdle, _dev);
+            if (_swap != 0) { _k3(_v_DestroySwapchainKHR, _dev, _swap, 0); }
+            _k3(_v_DestroySurfaceKHR, _inst, _surf, 0);
+        }
+        _swap = 0;
+        _surf = 0;
+        _swap_imgs = [];
+    }
+
+    // Nova superficie Android (ANativeWindow) no mesmo dispositivo. So com open_android
+    // (a instancia precisa de VK_KHR_android_surface) e com o tamanho do contexto.
+    vein surface_attach(native_win: stone, w: stone, h: stone) -> bool {
+        if (!_ok || native_win == 0) { return false; }
+        if (_inst_kind != 3) {
+            _crack = "gpu_vulkan: surface_attach so com open_android";
+            return false;
+        }
+        if (w != _w || h != _h) {
+            _crack = "gpu_vulkan: surface_attach: tamanho diferente do contexto (nao suportado)";
+            return false;
+        }
+        surface_drop();
+        forge ok = false;
+        abyss {
+            if (_criar_superficie(3, native_win, 0)) {
+                ok = _criar_swapchain(w, h);
+            }
+        }
+        if (!ok) { return false; }
+        _window = true;
+        _closed = false;
+        _swap_ok = true;
+        return true;
+    }
+
+    vein tex_width(tex: stone) -> stone {
+        if (tex < 1 || tex > ofs_array_len(_tex_w)) { return 0; }
+        return ofs_array_get(_tex_w, tex - 1);
+    }
+
+    vein tex_height(tex: stone) -> stone {
+        if (tex < 1 || tex > ofs_array_len(_tex_h)) { return 0; }
+        return ofs_array_get(_tex_h, tex - 1);
+    }
+
+    // Programa a partir de GLSL ES 3.00 (vs, fs), compilado com libshaderc. 0 = erro (crack()).
+    vein shader(vs: obsidian, fs: obsidian) -> stone {
+        if (!_ok) {
+            _crack = "gpu: sem contexto Vulkan";
+            return 0;
+        }
+        forge a = _glsl(vs, 0);
+        if (a == 0) { return 0; }
+        forge b = _glsl(fs, 1);
+        if (b == 0) { return 0; }
+        ofs_array_push(_pg_vs, a);
+        ofs_array_push(_pg_fs, b);
+        ofs_array_push(_pg_pipe, 0);
+        return ofs_array_len(_pg_vs) - 1;
+    }
+
+    // Programa usado nas proximas chamadas de desenho (0 = o padrao)
+    vein use_shader(p: stone) -> void {
+        flush();
+        _cur_prog = p;
+    }
+
+    // Encerra o contexto e a janela (a biblioteca fica aberta)
+    vein close() -> void {
+        if (!_ok) { return; }
+        abyss {
+            flush();
+            _desfazer();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // GLSL -> SPIR-V em tempo de execucao (libshaderc, opcional)
+    // ------------------------------------------------------------------
+
+    // Compila a fonte GLSL (kind 0 = vertice, 1 = fragmento) e devolve o modulo (0 = erro)
+    abyss vein _glsl(fonte: obsidian, kind: stone) -> stone {
+        if (!_carregar_shaderc()) {
+            _crack = "gpu_vulkan: shader GLSL precisa de libshaderc (use os SPIR-V embutidos)";
+            return 0;
+        }
+        forge res = _shc_compilar(fonte, kind);
+        if (_shc_status(res) != 0) {
+            _crack = "gpu.shader: " + _shc_erro(res) + "";
+            _shc_liberar(res);
+            return 0;
+        }
+        forge modulo = _modulo(_shc_bytes(res), _shc_tamanho(res));
+        if (modulo == 0) { _crack = "Vulkan: modulo do shader falhou"; }
+        _shc_liberar(res);
+        return modulo;
+    }
+
+    abyss vein _carregar_shaderc() -> bool {
+        if (_shc_lib != 0) { return true; }
+        _shc_lib = dlopen("libshaderc_shared.so.1", 258);
+        if (_shc_lib == 0) { return false; }
+        forge ini = _gpuvk_dl(_shc_lib, "shaderc_compiler_initialize");
+        forge oini = _gpuvk_dl(_shc_lib, "shaderc_compile_options_initialize");
+        if (ini == null || oini == null) { return false; }
+        _shc_comp = _shc_chamar0(ini);
+        _shc_opts = _shc_chamar0(oini);
+        forge ab = _gpuvk_dl(_shc_lib, "shaderc_compile_options_set_auto_bind_uniforms");
+        forge am = _gpuvk_dl(_shc_lib, "shaderc_compile_options_set_auto_map_locations");
+        forge fv = _gpuvk_dl(_shc_lib, "shaderc_compile_options_set_forced_version_profile");
+        _shc_opcao(ab, _shc_opts, 1);
+        _shc_opcao(am, _shc_opts, 1);
+        _shc_versao(fv, _shc_opts, 450, 1);
+        return true;
+    }
+
+    abyss vein _shc_chamar0(f: stone) -> stone {
+        forge fn = f as vein() -> stone;
+        return fn();
+    }
+
+    abyss vein _shc_opcao(f: stone, opts: stone, v: stone) -> void {
+        if (f == 0) { return; }
+        forge fn = f as vein(stone, stone) -> stone;
+        fn(opts, v);
+    }
+
+    abyss vein _shc_versao(f: stone, opts: stone, versao: stone, perfil: stone) -> void {
+        if (f == 0) { return; }
+        forge fn = f as vein(stone, stone, stone) -> stone;
+        fn(opts, versao, perfil);
+    }
+
+    abyss vein _shc_compilar(fonte: obsidian, kind: stone) -> stone {
+        forge f = _gpuvk_dl(_shc_lib, "shaderc_compile_into_spv");
+        forge fn = f as vein(stone, obsidian, stone, stone, obsidian, obsidian, stone) -> stone;
+        forge nome: obsidian = "shader.glsl";
+        return fn(_shc_comp, fonte, ofs_str_len(fonte), kind, nome, "main", _shc_opts);
+    }
+
+    abyss vein _shc_status(res: stone) -> i32 {
+        forge fn = _gpuvk_dl(_shc_lib, "shaderc_result_get_compilation_status") as vein(stone) -> i32;
+        return fn(res);
+    }
+
+    abyss vein _shc_bytes(res: stone) -> stone {
+        forge fn = _gpuvk_dl(_shc_lib, "shaderc_result_get_bytes") as vein(stone) -> stone;
+        return fn(res);
+    }
+
+    abyss vein _shc_tamanho(res: stone) -> stone {
+        forge fn = _gpuvk_dl(_shc_lib, "shaderc_result_get_length") as vein(stone) -> stone;
+        return fn(res);
+    }
+
+    abyss vein _shc_erro(res: stone) -> obsidian {
+        forge fn = _gpuvk_dl(_shc_lib, "shaderc_result_get_error_message") as vein(stone) -> stone;
+        forge p = fn(res);
+        return (p as *u8) as obsidian;
+    }
+
+    abyss vein _shc_liberar(res: stone) -> void {
+        forge fn = _gpuvk_dl(_shc_lib, "shaderc_result_release") as vein(stone) -> stone;
+        fn(res);
+    }
+
+    // ------------------------------------------------------------------
+    // Janela X11 (sem libX11 no link; dlopen, como o gpu_gles)
+    // ------------------------------------------------------------------
+
+    abyss vein _carregar_x11() -> bool {
+        if (_x11 == 0) { _x11 = dlopen("libX11.so.6", 258); }
+        if (_x11 == 0) {
+            _crack = "X11: libX11 nao encontrada";
+            return false;
+        }
+        return true;
+    }
+
+    abyss vein _x_open(nome: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XOpenDisplay") as vein(stone) -> stone;
+        return f(nome);
+    }
+
+    abyss vein _x_default_screen(d: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XDefaultScreen") as vein(stone) -> stone;
+        return f(d);
+    }
+
+    abyss vein _x_root(d: stone, s: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XRootWindow") as vein(stone, stone) -> stone;
+        return f(d, s);
+    }
+
+    abyss vein _x_create_window(d: stone, pai: stone, x: stone, y: stone, w: stone, h: stone, bw: stone, borda: stone, fundo: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XCreateSimpleWindow") as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone) -> stone;
+        return f(d, pai, x, y, w, h, bw, borda, fundo);
+    }
+
+    abyss vein _x_store_name(d: stone, win: stone, titulo: obsidian) -> stone {
+        forge f = _gpuvk_dl(_x11, "XStoreName") as vein(stone, stone, obsidian) -> stone;
+        return f(d, win, titulo);
+    }
+
+    abyss vein _x_map(d: stone, win: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XMapWindow") as vein(stone, stone) -> stone;
+        return f(d, win);
+    }
+
+    abyss vein _x_flush(d: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XFlush") as vein(stone) -> stone;
+        return f(d);
+    }
+
+    abyss vein _x_pending(d: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XPending") as vein(stone) -> stone;
+        return f(d);
+    }
+
+    abyss vein _x_next_event(d: stone, ev: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XNextEvent") as vein(stone, stone) -> stone;
+        return f(d, ev);
+    }
+
+    abyss vein _x_intern_atom(d: stone, nome: obsidian, so_existe: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XInternAtom") as vein(stone, obsidian, stone) -> stone;
+        return f(d, nome, so_existe);
+    }
+
+    abyss vein _x_set_wm_protocols(d: stone, win: stone, protos: stone, n: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XSetWMProtocols") as vein(stone, stone, stone, stone) -> stone;
+        return f(d, win, protos, n);
+    }
+
+    abyss vein _x_destroy_window(d: stone, win: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XDestroyWindow") as vein(stone, stone) -> stone;
+        return f(d, win);
+    }
+
+    abyss vein _x_close(d: stone) -> stone {
+        forge f = _gpuvk_dl(_x11, "XCloseDisplay") as vein(stone) -> stone;
+        return f(d);
+    }
+
+    // Le os eventos da janela (fechar). Sem janela, nada.
+    abyss vein _poll() -> void {
+        if (!_window || _xdpy == 0) { return; }
+        if (_xev == 0) { _xev = _al(256); }
+        forge n = _x_pending(_xdpy);
+        while (n > 0) {
+            _x_next_event(_xdpy, _xev);
+            if (_g32(_xev, 0) == 33) {
+                if (_g64(_xev, 56) == _xdel) { _closed = true; }
+            }
+            n = _x_pending(_xdpy);
+        }
+    }
+}

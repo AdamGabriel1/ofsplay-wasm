@@ -1,0 +1,18 @@
+target/
+node_modules/
+*.o
+*.wasm
+*.core
+# pastas de pesquisa: fora do repositorio publicado (os relatorios ficam no disco)
+investigacao/
+spike-min/
+relatorios/
+viabilidade/*
+# saidas de build (regeneraveis a partir de .ll, .c e build.sh)
+interp/build/saida/
+gate-exemplos/ir/
+*.ll
+*.log
+# fixtures lidas pelos testes (ver README-GITIGNORE.md)
+!cliente/teste/ofs_run_mock.wasm
+!viabilidade/hello.wasm

@@ -1,0 +1,859 @@
+// OFS Standard Library — zip: ler e criar arquivos .zip, 100% OFS
+//
+// Leitura (inflate do png.ofs; metodos 0 = guardado e 8 = deflate):
+//   attach {F:zip.ofs}
+//   if (zp.open("/caminho/pacote.zip")) {
+//       forge i = 0
+//       while (i < zp.count()) { println(zp.name(i)); i++ }
+//       zp.extract_all("/destino")            // recusa nomes com ".." ou absolutos
+//       forge txt = zp.read_text("plugin.json")   // "" se nao existir / falhar
+//       zp.close()
+//   }
+//   zp.find("a/b.txt") -> indice ou -1;  zp.size(i);  zp.is_dir(i)
+//   zp.extract(i, "/destino/arq")             // cria as pastas do caminho; confere o CRC
+//
+// Extracao em blocos (nao trava a interface: o inflate retoma de onde parou):
+//   if (zp.xbegin(i, "/destino/arq", true)) {          // true = tambem calcula o sha256
+//       forge r = 0
+//       while (r == 0) { r = zp.xstep_ms(8) }          // ~8 ms por chamada (ou zp.xstep(bytes))
+//       // r == 1: gravado e CRC conferido, zp.x_sha = sha256 hex; r == -1: zp.last_error
+//   }
+//   zp.xabort()                                         // cancela e apaga o parcial
+//   zp.xpct() -> 0..100
+//
+// Escrita (metodo 0, sem compressao; basta para saves e pacotes pequenos):
+//   zp.create("/sdcard/MOON/export/x.zip")
+//   zp.add_file("pasta/nome.txt", "/origem/nome.txt")
+//   zp.add_text("plugin.json", "{...}")
+//   zp.finish()
+//
+// Limites: sem zip64 (4 GB), sem criptografia, sem multi-volume. O arquivo
+// aberto para leitura fica inteiro na memoria. Um zip por vez em cada modo.
+
+claim rift
+
+attach {F:png.ofs}
+attach {F:sha256.ofs}
+attach {F:chrono.ofs}
+
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fclose(f: *stone) -> i32
+extern vein fread(buf: *stone, sz: stone, n: stone, f: *stone) -> stone
+extern vein fwrite(buf: *stone, sz: stone, n: stone, f: *stone) -> stone
+extern vein fseek(f: *stone, offset: stone, whence: i32) -> i32
+extern vein ftell(f: *stone) -> stone
+extern vein mkdir(path: obsidian, mode: i32) -> i32
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein time(t: *stone) -> stone
+extern vein clock_gettime(clk: i32, ts: *stone) -> i32
+extern vein remove(path: obsidian) -> i32
+
+namespace zip {
+    forge last_error: obsidian = "";
+    forge data_ptr: stone = 0;        // resultado de read(): libere com free_data()
+    forge data_len: stone = 0;
+
+    // arquivo aberto (leitura)
+    forge _mem: stone = 0;
+    forge _size: stone = 0;
+    forge _names: Array<obsidian> = [];
+    forge _method: Array<stone> = [];
+    forge _csize: Array<stone> = [];
+    forge _usize: Array<stone> = [];
+    forge _crc: Array<stone> = [];
+    forge _off: Array<stone> = [];
+
+    // extracao em blocos
+    forge x_sha: obsidian = "";           // sha256 do arquivo extraido (se pedido em xbegin)
+    forge _x_on: bool = false;
+    forge _x_hash: bool = false;
+    forge _x_method: stone = 0;
+    forge _x_phase: stone = 0;            // 0 descomprimindo/lendo, 1 gravando
+    forge _x_src: stone = 0;              // dados prontos para gravar (ponteiro)
+    forge _x_owned: bool = false;         // _x_src e nosso (libere)
+    forge _x_total: stone = 0;
+    forge _x_crc: stone = 0;
+    forge _x_crc_to: stone = 0;           // ate onde o CRC/sha ja olhou
+    forge _x_w: stone = 0;                // bytes ja gravados
+    forge _x_want_crc: stone = 0;
+    forge _x_start: stone = 0;            // inicio dos dados no zip (metodo 0)
+    forge _x_f: *stone = null;
+    forge _x_dest: obsidian = "";
+    forge _ts: *stone = null;
+
+    // escrita
+    forge _wf: *stone = null;
+    forge _w_pos: stone = 0;
+    forge _w_names: Array<obsidian> = [];
+    forge _w_crc: Array<stone> = [];
+    forge _w_size: Array<stone> = [];
+    forge _w_comp: Array<stone> = [];
+    forge _w_meth: Array<stone> = [];
+    forge _w_off: Array<stone> = [];
+    forge _w_dos: stone = 0;
+    forge _w_compress: bool = true;
+
+    // deflate (LZ77 + Huffman fixo, portado do Moon core/image.ofs)
+    forge _d_lbase: Array<stone> = [];
+    forge _d_lext: Array<stone> = [];
+    forge _d_dbase: Array<stone> = [];
+    forge _d_dext: Array<stone> = [];
+    forge _d_lcode: Array<stone> = [];
+    forge _d_bb: stone = 0;
+    forge _d_bc: stone = 0;
+    forge _d_out: stone = 0;
+    forge _d_cap: stone = 0;
+    forge _d_len: stone = 0;
+
+    vein _gb(base: stone, i: stone) -> stone {
+        fracture {
+            forge p: *u8 = (base + i) as *u8;
+            forge v: u8 = 0 as u8;
+            fracture {
+                v = *p;
+            }
+            return (v as stone) & 255;
+        }
+    }
+    vein _pb(base: stone, i: stone, v: stone) -> void {
+        fracture {
+            forge p: *u8 = (base + i) as *u8;
+            forge b: u8 = (v & 255) as u8;
+            fracture {
+                *p = b;
+            }
+        }
+    }
+    vein _u16(base: stone, i: stone) -> stone { return _gb(base, i) | (_gb(base, i + 1) << 8); }
+    vein _u32(base: stone, i: stone) -> stone { return _u16(base, i) | (_u16(base, i + 2) << 16); }
+    vein _p16(base: stone, i: stone, v: stone) -> void {
+        _pb(base, i, v);
+        _pb(base, i + 1, v >> 8);
+    }
+    vein _p32(base: stone, i: stone, v: stone) -> void {
+        _p16(base, i, v);
+        _p16(base, i + 2, v >> 16);
+    }
+
+    vein _text(base: stone, i: stone, n: stone) -> obsidian {
+        fracture {
+            forge b: *stone = ofs_alloc(n + 8);
+            memcpy(b, (base + i) as *stone, n);
+            _pb(b as stone, n, 0);
+            forge out = ofs_str_substr(b as obsidian, 0, n);
+            ofs_free(b);
+            return out;
+        }
+    }
+
+    vein _mkdir_p(path: obsidian) -> void {
+        forge n = ofs_str_len(path);
+        forge i = 1;
+        while (i <= n) {
+            if (i == n || ofs_str_char_at(path, i) == 47) {
+                mkdir(ofs_str_substr(path, 0, i), 511);
+            }
+            i++;
+        }
+    }
+
+    vein _parent(path: obsidian) -> obsidian {
+        forge i = ofs_str_len(path) - 1;
+        while (i > 0) {
+            if (ofs_str_char_at(path, i) == 47) { return ofs_str_substr(path, 0, i); }
+            i--;
+        }
+        return "";
+    }
+
+    // ── leitura ──────────────────────────────────────────────────────────
+    vein close() -> void {
+        fracture {
+            xabort();
+            if (_mem != 0) { ofs_free(_mem as *stone); }
+            _mem = 0;
+            _size = 0;
+            _names = [];
+            _method = [];
+            _csize = [];
+            _usize = [];
+            _crc = [];
+            _off = [];
+        }
+    }
+
+    vein free_data() -> void {
+        fracture {
+            if (data_ptr != 0) { ofs_free(data_ptr as *stone); }
+            data_ptr = 0;
+            data_len = 0;
+        }
+    }
+
+    vein open(path: obsidian) -> bool {
+        fracture {
+            close();
+            last_error = "";
+            forge f = fopen(path, "rb");
+            if (f == null) { last_error = "nao abriu"; return false; }
+            fseek(f, 0, 2);
+            _size = ftell(f);
+            fseek(f, 0, 0);
+            if (_size < 22) { fclose(f); last_error = "zip pequeno demais"; return false; }
+            forge m: *stone = ofs_alloc(_size + 16);
+            forge got = fread(m, 1, _size, f);
+            fclose(f);
+            _mem = m as stone;
+            if (got != _size) { close(); last_error = "leitura incompleta"; return false; }
+            // EOCD (assinatura 0x06054b50) procurado de tras para frente
+            forge e = _size - 22;
+            forge lim = _size - 22 - 65535;
+            if (lim < 0) { lim = 0; }
+            while (e >= lim && _u32(_mem, e) != 101010256) { e--; }
+            if (e < lim) { close(); last_error = "nao e um zip"; return false; }
+            forge n = _u16(_mem, e + 10);
+            forge cd = _u32(_mem, e + 16);
+            if (cd + 46 > _size) { close(); last_error = "zip corrompido"; return false; }
+            forge p = cd;
+            forge k = 0;
+            while (k < n) {
+                if (p + 46 > _size || _u32(_mem, p) != 33639248) { close(); last_error = "diretorio central invalido"; return false; }
+                forge nl = _u16(_mem, p + 28);
+                forge xl = _u16(_mem, p + 30);
+                forge cl = _u16(_mem, p + 32);
+                ofs_array_push(_method, _u16(_mem, p + 10));
+                ofs_array_push(_crc, _u32(_mem, p + 16));
+                ofs_array_push(_csize, _u32(_mem, p + 20));
+                ofs_array_push(_usize, _u32(_mem, p + 24));
+                ofs_array_push(_off, _u32(_mem, p + 42));
+                ofs_array_push(_names, _text(_mem, p + 46, nl));
+                p = p + 46 + nl + xl + cl;
+                k++;
+            }
+            return true;
+        }
+    }
+
+    vein last() -> obsidian { return last_error; }
+    vein count() -> stone { return ofs_array_len(_names); }
+    vein name(i: stone) -> obsidian { return ofs_array_get(_names, i); }
+    vein size(i: stone) -> stone { return ofs_array_get(_usize, i); }
+    vein comp_size(i: stone) -> stone { return ofs_array_get(_csize, i); }
+    vein method(i: stone) -> stone { return ofs_array_get(_method, i); }
+    vein is_dir(i: stone) -> bool {
+        forge s: obsidian = ofs_array_get(_names, i);
+        forge n = ofs_str_len(s);
+        return n > 0 && ofs_str_char_at(s, n - 1) == 47;
+    }
+    vein find(nm: obsidian) -> stone {
+        forge i = 0;
+        while (i < ofs_array_len(_names)) {
+            forge s: obsidian = ofs_array_get(_names, i);
+            if (ofs_str_eq(s, nm)) { return i; }
+            i++;
+        }
+        return -1;
+    }
+
+    // Extrai a entrada i para data_ptr/data_len (libere com free_data()).
+    vein read(i: stone) -> bool {
+        fracture {
+            free_data();
+            last_error = "";
+            if (i < 0 || i >= ofs_array_len(_names)) { last_error = "indice"; return false; }
+            forge off: stone = ofs_array_get(_off, i);
+            if (off + 30 > _size || _u32(_mem, off) != 67324752) { last_error = "cabecalho local invalido"; return false; }
+            forge start = off + 30 + _u16(_mem, off + 26) + _u16(_mem, off + 28);
+            forge cs: stone = ofs_array_get(_csize, i);
+            forge us: stone = ofs_array_get(_usize, i);
+            forge method: stone = ofs_array_get(_method, i);
+            if (start + cs > _size) { last_error = "dados alem do arquivo"; return false; }
+            if (method == 0) {
+                forge b: *stone = ofs_alloc(cs + 8);
+                memcpy(b, (_mem + start) as *stone, cs);
+                data_ptr = b as stone;
+                data_len = cs;
+            } else if (method == 8) {
+                if (cs == 0) {
+                    data_ptr = ofs_alloc(8) as stone;
+                    data_len = 0;
+                } else {
+                    if (!png.inflate_raw(_mem + start, cs)) { last_error = "deflate invalido"; return false; }
+                    data_ptr = png.out_ptr();
+                    data_len = png.out_len();
+                }
+            } else {
+                last_error = "metodo de compressao nao suportado";
+                return false;
+            }
+            if (data_len != us) { free_data(); last_error = "tamanho nao confere"; return false; }
+            forge c = sha256.crc32_update(0, data_ptr, data_len);
+            forge want: stone = ofs_array_get(_crc, i);
+            if (c != want) { free_data(); last_error = "CRC nao confere"; return false; }
+            return true;
+        }
+    }
+
+    // ── extracao em blocos ───────────────────────────────────────────────
+    vein _now_ms() -> stone {
+        fracture {
+            if (_ts == null) { _ts = ofs_alloc(16); }
+            clock_gettime(1, _ts);
+            forge ps: *stone = _ts;
+            forge pn: *stone = fault_step(_ts, 1);
+            forge sec = 0;
+            forge nsec = 0;
+            fracture {
+                sec = *ps;
+                nsec = *pn;
+            }
+            return sec * 1000 + nsec / 1000000;
+        }
+    }
+
+    vein xabort() -> void {
+        fracture {
+            if (_x_on && _x_method == 8 && _x_phase == 0) { png.inflate_abort(); }
+            if (_x_on && _x_owned && _x_src != 0) { ofs_free(_x_src as *stone); }
+            if (_x_f != null) {
+                fclose(_x_f);
+                _x_f = null;
+                remove(_x_dest);
+            }
+            _x_src = 0;
+            _x_owned = false;
+            _x_on = false;
+        }
+    }
+
+    // Prepara a extracao da entrada i para dest. hash = calcula tambem o sha256 (x_sha).
+    vein xbegin(i: stone, dest: obsidian, hash: bool) -> bool {
+        xabort();
+        free_data();
+        last_error = "";
+        if (i < 0 || i >= ofs_array_len(_names)) { last_error = "indice"; return false; }
+        forge off: stone = ofs_array_get(_off, i);
+        if (off + 30 > _size || _u32(_mem, off) != 67324752) { last_error = "cabecalho local invalido"; return false; }
+        _x_start = off + 30 + _u16(_mem, off + 26) + _u16(_mem, off + 28);
+        forge cs: stone = ofs_array_get(_csize, i);
+        _x_total = ofs_array_get(_usize, i);
+        _x_method = ofs_array_get(_method, i);
+        _x_want_crc = ofs_array_get(_crc, i);
+        if (_x_start + cs > _size) { last_error = "dados alem do arquivo"; return false; }
+        _x_hash = hash;
+        _x_dest = dest;
+        _x_crc = 0;
+        _x_crc_to = 0;
+        _x_w = 0;
+        x_sha = "";
+        if (hash) { sha256.init(); }
+        if (_x_method == 0) {
+            if (cs != _x_total) { last_error = "tamanho nao confere"; return false; }
+            _x_src = _mem + _x_start;
+            _x_owned = false;
+            _x_phase = 0;
+        } else if (_x_method == 8) {
+            if (cs == 0) {
+                if (_x_total != 0) { last_error = "tamanho nao confere"; return false; }
+                _x_src = 0;
+                _x_method = 0;
+            } else {
+                png.inflate_begin(_mem + _x_start - 2, cs + 2, _x_total);   // deflate cru: o inflate pula 2 bytes de cabecalho zlib
+                _x_phase = 0;
+            }
+        } else {
+            last_error = "metodo de compressao nao suportado";
+            return false;
+        }
+        _mkdir_p(_parent(dest));
+        _x_f = fopen(dest, "wb");
+        if (_x_f == null) {
+            if (_x_method == 8) { png.inflate_abort(); }
+            last_error = "nao gravou " + dest;
+            return false;
+        }
+        _x_on = true;
+        return true;
+    }
+
+    // 0..100
+    vein xpct() -> stone {
+        if (!_x_on || _x_total <= 0) { return 0; }
+        // metade descomprimindo, metade gravando
+        forge a = _x_crc_to;
+        if (_x_phase == 1) { return 50 + (_x_w * 50) / _x_total; }
+        return (a * 50) / _x_total;
+    }
+
+    // CRC e sha256 do trecho novo [ _x_crc_to, to ) de base
+    vein _x_digest(base: stone, to: stone) -> void {
+        if (to <= _x_crc_to) { return; }
+        _x_crc = sha256.crc32_update(_x_crc, base + _x_crc_to, to - _x_crc_to);
+        if (_x_hash) { sha256.update(base + _x_crc_to, to - _x_crc_to); }
+        _x_crc_to = to;
+    }
+
+    vein _x_fail(msg: obsidian) -> stone {
+        xabort();
+        last_error = msg;
+        return -1;
+    }
+
+    // Um passo de ~n bytes. 0 = continua, 1 = pronto, -1 = erro (last_error; o parcial e apagado).
+    vein xstep(n: stone) -> stone {
+        fracture {
+            if (!_x_on) { return -1; }
+            if (n < 4096) { n = 4096; }
+            if (_x_phase == 0) {
+                if (_x_method == 8) {
+                    forge r = png.inflate_step(n);
+                    if (r < 0) { return _x_fail("deflate invalido"); }
+                    forge got = png.inc_len();
+                    if (got > _x_total) { return _x_fail("tamanho nao confere"); }
+                    _x_digest(png.inc_ptr(), got);
+                    if (r == 0) { return 0; }
+                    if (got != _x_total) { return _x_fail("tamanho nao confere"); }
+                    _x_src = png.inflate_take();
+                    _x_owned = true;
+                } else {
+                    // guardado: digere um trecho por passo
+                    forge to = _x_crc_to + n;
+                    if (to > _x_total) { to = _x_total; }
+                    _x_digest(_x_src, to);
+                    if (to < _x_total) { return 0; }
+                }
+                if (_x_crc != _x_want_crc) { return _x_fail("CRC nao confere"); }
+                if (_x_hash) { x_sha = sha256.final(); }
+                _x_phase = 1;
+                return 0;
+            }
+            forge left = _x_total - _x_w;
+            forge c = n;
+            if (c > left) { c = left; }
+            if (c > 0) {
+                if (fwrite((_x_src + _x_w) as *stone, 1, c, _x_f) != c) { return _x_fail("escrita incompleta"); }
+                _x_w = _x_w + c;
+            }
+            if (_x_w < _x_total) { return 0; }
+            fclose(_x_f);
+            _x_f = null;
+            if (_x_owned) { ofs_free(_x_src as *stone); }
+            _x_src = 0;
+            _x_owned = false;
+            _x_on = false;
+            return 1;
+        }
+    }
+
+    // Passos de 64 KB ate gastar ms milissegundos (sempre faz pelo menos um).
+    vein xstep_ms(ms: stone) -> stone {
+        forge t0 = _now_ms();
+        while (true) {
+            forge r = xstep(65536);
+            if (r != 0) { return r; }
+            if (_now_ms() - t0 >= ms) { return 0; }
+        }
+        return 0;
+    }
+
+    vein read_text(nm: obsidian) -> obsidian {
+        fracture {
+            forge i = find(nm);
+            if (i < 0) { last_error = "nao existe: " + nm; return ""; }
+            if (!read(i)) { return ""; }
+            forge b: *stone = ofs_alloc(data_len + 8);
+            memcpy(b, data_ptr as *stone, data_len);
+            _pb(b as stone, data_len, 0);
+            forge out = ofs_str_substr(b as obsidian, 0, data_len);
+            ofs_free(b);
+            free_data();
+            return out;
+        }
+    }
+
+    // Nome seguro para extrair: sem "..", sem barra inicial, sem "\".
+    vein safe_name(nm: obsidian) -> bool {
+        forge n = ofs_str_len(nm);
+        if (n == 0) { return false; }
+        if (ofs_str_char_at(nm, 0) == 47) { return false; }
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at(nm, i);
+            if (c == 92 || c == 0) { return false; }
+            if (c == 46 && i + 1 < n && ofs_str_char_at(nm, i + 1) == 46) {
+                if (i == 0 || ofs_str_char_at(nm, i - 1) == 47) { return false; }
+            }
+            i++;
+        }
+        return true;
+    }
+
+    vein extract(i: stone, dest: obsidian) -> bool {
+        fracture {
+            if (!read(i)) { return false; }
+            _mkdir_p(_parent(dest));
+            forge f = fopen(dest, "wb");
+            if (f == null) { free_data(); last_error = "nao gravou " + dest; return false; }
+            forge w = 0;
+            if (data_len > 0) { w = fwrite(data_ptr as *stone, 1, data_len, f); }
+            fclose(f);
+            forge ok = w == data_len;
+            free_data();
+            if (!ok) { last_error = "escrita incompleta"; }
+            return ok;
+        }
+    }
+
+    // Extrai tudo em dir. Devolve quantos arquivos foram gravados (-1 se algum nome for inseguro ou falhar).
+    vein extract_all(dir: obsidian) -> stone {
+        forge n = 0;
+        forge i = 0;
+        while (i < ofs_array_len(_names)) {
+            forge nm: obsidian = ofs_array_get(_names, i);
+            if (!safe_name(nm)) { last_error = "nome inseguro: " + nm; return -1; }
+            if (is_dir(i)) {
+                _mkdir_p(dir + "/" + nm);
+            } else {
+                if (!extract(i, dir + "/" + nm)) { return -1; }
+                n++;
+            }
+            i++;
+        }
+        return n;
+    }
+
+    // ── escrita ──────────────────────────────────────────────────────────
+    // data e hora locais do DOS; pelo chrono (localtime_r no POSIX, chrono_windows no Windows:
+    // o msvcrt nao tem localtime_r)
+    vein _dos_stamp() -> stone {
+        forge dt = chrono.local(chrono.unix());
+        forge yr = dt.year - 1980;
+        if (yr < 0) { yr = 0; }
+        return (((yr << 9) | (dt.month << 5) | dt.day) << 16) | (dt.hour << 11) | (dt.min << 5) | (dt.sec / 2);
+    }
+
+    vein set_compress(on: bool) -> void {
+        _w_compress = on;
+    }
+
+    vein _d_init() -> void {
+        if (ofs_array_len(_d_lbase) > 0) { return; }
+        forge i = 0;
+        forge base = 3;
+        while (i < 28) {
+            forge e = 0;
+            if (i >= 8) { e = (i - 4) / 4; }
+            ofs_array_push(_d_lbase, base);
+            ofs_array_push(_d_lext, e);
+            base = base + (1 << e);
+            i++;
+        }
+        ofs_array_push(_d_lbase, 258);
+        ofs_array_push(_d_lext, 0);
+        i = 0;
+        base = 1;
+        while (i < 30) {
+            forge e2 = 0;
+            if (i >= 4) { e2 = (i - 2) / 2; }
+            ofs_array_push(_d_dbase, base);
+            ofs_array_push(_d_dext, e2);
+            base = base + (1 << e2);
+            i++;
+        }
+        forge l = 0;
+        while (l < 259) {
+            if (l < 3) {
+                ofs_array_push(_d_lcode, 0);
+            } else {
+                forge ci = 28;
+                while (ci > 0 && ofs_array_get(_d_lbase, ci) > l) { ci--; }
+                ofs_array_push(_d_lcode, ci);
+            }
+            l++;
+        }
+    }
+
+    vein _d_push_byte(b: stone) -> void {
+        fracture {
+            if (_d_len >= _d_cap) {
+                forge ncap = _d_cap * 2;
+                forge nb: *stone = ofs_alloc(ncap);
+                memcpy(nb, _d_out as *stone, _d_len);
+                ofs_free(_d_out as *stone);
+                _d_out = nb as stone;
+                _d_cap = ncap;
+            }
+            _pb(_d_out, _d_len, b);
+            _d_len = _d_len + 1;
+        }
+    }
+
+    vein _d_bits(v: stone, n: stone) -> void {
+        _d_bb = _d_bb | (v << _d_bc);
+        _d_bc = _d_bc + n;
+        while (_d_bc >= 8) {
+            _d_push_byte(_d_bb & 255);
+            _d_bb = _d_bb >> 8;
+            _d_bc = _d_bc - 8;
+        }
+    }
+
+    vein _d_huff(code: stone, n: stone) -> void {
+        forge r = 0;
+        forge i = 0;
+        while (i < n) {
+            r = (r << 1) | ((code >> i) & 1);
+            i++;
+        }
+        _d_bits(r, n);
+    }
+
+    vein _d_lit(v: stone) -> void {
+        if (v < 144) { _d_huff(48 + v, 8); }
+        else if (v < 256) { _d_huff(400 + v - 144, 9); }
+        else if (v < 280) { _d_huff(v - 256, 7); }
+        else { _d_huff(192 + v - 280, 8); }
+    }
+
+    vein _d_match(len: stone, dist: stone) -> void {
+        forge li: stone = ofs_array_get(_d_lcode, len);
+        _d_lit(257 + li);
+        forge le: stone = ofs_array_get(_d_lext, li);
+        if (le > 0) { _d_bits(len - ofs_array_get(_d_lbase, li), le); }
+        forge di = 29;
+        while (di > 0 && ofs_array_get(_d_dbase, di) > dist) { di--; }
+        _d_huff(di, 5);
+        forge de: stone = ofs_array_get(_d_dext, di);
+        if (de > 0) { _d_bits(dist - ofs_array_get(_d_dbase, di), de); }
+    }
+
+    // Deflate bruto (RFC 1951, metodo 8 do ZIP): BFINAL=1, BTYPE=01 (Huffman fixo)
+    vein _deflate_raw(data: stone, n: stone) -> void {
+        _d_init();
+        fracture {
+            forge cap = n + 64;
+            if (cap < 256) { cap = 256; }
+            _d_out = ofs_alloc(cap) as stone;
+            _d_cap = cap;
+            _d_len = 0;
+            _d_bb = 0;
+            _d_bc = 0;
+            _d_bits(1, 1);
+            _d_bits(1, 2);
+
+            forge hsize = 65536;
+            forge hb = ofs_alloc(hsize * 8) as stone;
+            forge k = 0;
+            while (k < hsize) {
+                forge hp: *stone = fault_step(hb as *stone, k);
+                *hp = -1;
+                k++;
+            }
+            forge i = 0;
+            while (i < n) {
+                forge best = 0;
+                forge bdist = 0;
+                if (i + 3 <= n) {
+                    forge hv = ((_gb(data, i) << 10) ^ (_gb(data, i + 1) << 5) ^ _gb(data, i + 2)) & 65535;
+                    forge sp: *stone = fault_step(hb as *stone, hv);
+                    forge cand = *sp;
+                    *sp = i;
+                    if (cand >= 0 && i - cand <= 32768) {
+                        forge maxl = n - i;
+                        if (maxl > 258) { maxl = 258; }
+                        forge l = 0;
+                        while (l < maxl && _gb(data, cand + l) == _gb(data, i + l)) { l++; }
+                        if (l >= 3) {
+                            best = l;
+                            bdist = i - cand;
+                        }
+                    }
+                }
+                if (best >= 3) {
+                    _d_match(best, bdist);
+                    forge j = 1;
+                    while (j < best && j < 8 && i + j + 3 <= n) {
+                        forge hv2 = ((_gb(data, i + j) << 10) ^ (_gb(data, i + j + 1) << 5) ^ _gb(data, i + j + 2)) & 65535;
+                        forge sp2: *stone = fault_step(hb as *stone, hv2);
+                        *sp2 = i + j;
+                        j++;
+                    }
+                    i = i + best;
+                } else {
+                    _d_lit(_gb(data, i));
+                    i++;
+                }
+            }
+            _d_lit(256);
+            if (_d_bc > 0) { _d_bits(0, 8 - _d_bc); }
+            ofs_free(hb as *stone);
+        }
+    }
+
+    vein create(path: obsidian) -> bool {
+        last_error = "";
+        _mkdir_p(_parent(path));
+        _wf = fopen(path, "wb");
+        if (_wf == null) { last_error = "nao criou " + path; return false; }
+        _w_pos = 0;
+        _w_names = [];
+        _w_crc = [];
+        _w_size = [];
+        _w_comp = [];
+        _w_meth = [];
+        _w_off = [];
+        _w_dos = _dos_stamp();
+        return true;
+    }
+
+    vein add_bytes(nm: obsidian, base: stone, n: stone) -> bool {
+        fracture {
+            if (_wf == null) { return false; }
+            forge nl = ofs_str_len(nm);
+            forge h: *stone = ofs_alloc(30 + nl + 8);
+            forge hb = h as stone;
+            forge crc = sha256.crc32_update(0, base, n);
+
+            forge meth = 0;
+            forge comp_sz = n;
+            forge w_ptr = base;
+            forge free_comp = false;
+            if (_w_compress && n >= 32) {
+                _deflate_raw(base, n);
+                if (_d_len > 0 && _d_len < n) {
+                    meth = 8;
+                    comp_sz = _d_len;
+                    w_ptr = _d_out;
+                    free_comp = true;
+                } else if (_d_out != 0) {
+                    ofs_free(_d_out as *stone);
+                    _d_out = 0;
+                }
+            }
+
+            _p32(hb, 0, 67324752);
+            _p16(hb, 4, 20);
+            _p16(hb, 6, 2048);                 // bit 11: nomes em UTF-8
+            _p16(hb, 8, meth);
+            _p16(hb, 10, _w_dos & 65535);
+            _p16(hb, 12, _w_dos >> 16);
+            _p32(hb, 14, crc);
+            _p32(hb, 18, comp_sz);
+            _p32(hb, 22, n);
+            _p16(hb, 26, nl);
+            _p16(hb, 28, 0);
+            forge k = 0;
+            while (k < nl) {
+                _pb(hb, 30 + k, ofs_str_char_at(nm, k));
+                k++;
+            }
+            ofs_array_push(_w_names, nm);
+            ofs_array_push(_w_crc, crc);
+            ofs_array_push(_w_size, n);
+            ofs_array_push(_w_comp, comp_sz);
+            ofs_array_push(_w_meth, meth);
+            ofs_array_push(_w_off, _w_pos);
+            fwrite(h, 1, 30 + nl, _wf);
+            ofs_free(h);
+            forge ok = true;
+            if (comp_sz > 0) { ok = fwrite(w_ptr as *stone, 1, comp_sz, _wf) == comp_sz; }
+            if (free_comp && _d_out != 0) { ofs_free(_d_out as *stone); _d_out = 0; }
+            _w_pos = _w_pos + 30 + nl + comp_sz;
+            return ok;
+        }
+    }
+
+    vein add_text(nm: obsidian, text: obsidian) -> bool {
+        fracture {
+            forge n = ofs_str_len(text);
+            forge b: *stone = ofs_alloc(n + 8);
+            forge k = 0;
+            while (k < n) {
+                _pb(b as stone, k, ofs_str_char_at(text, k));
+                k++;
+            }
+            forge ok = add_bytes(nm, b as stone, n);
+            ofs_free(b);
+            return ok;
+        }
+    }
+
+    vein add_file(nm: obsidian, src: obsidian) -> bool {
+        fracture {
+            forge f = fopen(src, "rb");
+            if (f == null) { last_error = "nao abriu " + src; return false; }
+            fseek(f, 0, 2);
+            forge n = ftell(f);
+            fseek(f, 0, 0);
+            forge b: *stone = ofs_alloc(n + 8);
+            forge got = 0;
+            if (n > 0) { got = fread(b, 1, n, f); }
+            fclose(f);
+            forge ok = got == n && add_bytes(nm, b as stone, n);
+            ofs_free(b);
+            if (!ok) { last_error = "falha ao adicionar " + src; }
+            return ok;
+        }
+    }
+
+    vein finish() -> bool {
+        fracture {
+            if (_wf == null) { return false; }
+            forge cd_start = _w_pos;
+            forge n: stone = ofs_array_len(_w_names);
+            forge i = 0;
+            while (i < n) {
+                forge nm: obsidian = ofs_array_get(_w_names, i);
+                forge nl = ofs_str_len(nm);
+                forge h: *stone = ofs_alloc(46 + nl + 8);
+                forge hb = h as stone;
+                _p32(hb, 0, 33639248);
+                _p16(hb, 4, 20);
+                _p16(hb, 6, 20);
+                _p16(hb, 8, 2048);
+                _p16(hb, 10, ofs_array_get(_w_meth, i));
+                _p16(hb, 12, _w_dos & 65535);
+                _p16(hb, 14, _w_dos >> 16);
+                _p32(hb, 16, ofs_array_get(_w_crc, i));
+                _p32(hb, 20, ofs_array_get(_w_comp, i));
+                _p32(hb, 24, ofs_array_get(_w_size, i));
+                _p16(hb, 28, nl);
+                _p16(hb, 30, 0);
+                _p16(hb, 32, 0);
+                _p16(hb, 34, 0);
+                _p16(hb, 36, 0);
+                _p32(hb, 38, 0);
+                _p32(hb, 42, ofs_array_get(_w_off, i));
+                forge k = 0;
+                while (k < nl) {
+                    _pb(hb, 46 + k, ofs_str_char_at(nm, k));
+                    k++;
+                }
+                fwrite(h, 1, 46 + nl, _wf);
+                _w_pos = _w_pos + 46 + nl;
+                ofs_free(h);
+                i++;
+            }
+            forge e: *stone = ofs_alloc(32);
+            forge eb = e as stone;
+            _p32(eb, 0, 101010256);
+            _p16(eb, 4, 0);
+            _p16(eb, 6, 0);
+            _p16(eb, 8, n);
+            _p16(eb, 10, n);
+            _p32(eb, 12, _w_pos - cd_start);
+            _p32(eb, 16, cd_start);
+            _p16(eb, 20, 0);
+            fwrite(e, 1, 22, _wf);
+            ofs_free(e);
+            fclose(_wf);
+            _wf = null;
+            return true;
+        }
+    }
+}

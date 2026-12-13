@@ -1,0 +1,142 @@
+claim rift
+
+// OFS sem libc, threads (roadmap secao 6, L3): pthread_create/join, mutex e condicao
+// sobre clone(2) + futex, sem pthread. Os nomes sao os C (pthread_*): plume.ofs e o
+// xen_sys (variante nolibc) chamam como chamariam a libc. Arquitetura: _nl_clone e
+// _nl_tls_at (arch_*.ofs).
+//  - pilha: mmap com 1 pagina de guarda (PROT_NONE) embaixo; o bloco TLS do programa
+//    fica no topo da mesma regiao e o registrador de thread vai pelo CLONE_SETTLS;
+//  - join: CLONE_CHILD_CLEARTID zera o tid ao sair e acorda o futex; o join espera e
+//    libera a regiao;
+//  - mutex (64 bytes, zerados = livres): 0 livre, 1 travado, 2 travado com espera;
+//  - condicao (64 bytes): contador de sinais; espera = futex sobre o contador;
+//  - atomicos: fault_atomic_* (seq_cst) sobre a celula de 64 bits; o futex le os 32 bits
+//    baixos (little-endian: x86-64 e aarch64);
+//  - o alocador e a saida ganham uma trava (__nl_hlock, alloc.ofs) na primeira thread.
+
+const NL_TH_STACK: stone = 8388608;
+const NL_TH_GUARD: stone = 4096;
+
+// trava de uma celula de 32 bits (0 livre, 1 travado, 2 travado com espera). Quem entra
+// pela espera toma o estado 2 (pode haver outros esperando): sem isso o ultimo a sair nao
+// acorda o resto (perda de acordar, visto no estresse com 400 plumes).
+vein _nl_mtx_lock(c: *stone) -> void {
+    forge ok: bool = false;
+    fracture { ok = fault_atomic_cas(c, 0, 1); }
+    if (ok) { return; }
+    while (true) {
+        fracture { ok = fault_atomic_cas(c, 0, 2); }
+        if (ok) { return; }
+        fracture { fault_atomic_cas(c, 1, 2); }
+        _sd_futex(c as stone, 0, 2, 0, 0, 0);
+    }
+}
+
+vein _nl_mtx_unlock(c: *stone) -> void {
+    forge ok: bool = false;
+    fracture { ok = fault_atomic_cas(c, 1, 0); }
+    if (ok) { return; }
+    fracture { fault_atomic_store(c, 0); }
+    _sd_futex(c as stone, 1, 1, 0, 0, 0);
+}
+
+vein pthread_mutex_init(m: *stone, attr: *stone) -> i32 {
+    _nl_put_u64(m as stone, 0);
+    return 0;
+}
+
+vein pthread_mutex_lock(m: *stone) -> i32 {
+    _nl_mtx_lock(m);
+    return 0;
+}
+
+vein pthread_mutex_unlock(m: *stone) -> i32 {
+    _nl_mtx_unlock(m);
+    return 0;
+}
+
+vein pthread_cond_init(c: *stone, attr: *stone) -> i32 {
+    _nl_put_u64(c as stone, 0);
+    return 0;
+}
+
+vein pthread_cond_broadcast(c: *stone) -> i32 {
+    fracture { fault_atomic_add(c, 1); }
+    _sd_futex(c as stone, 1, 2147483647, 0, 0, 0);
+    return 0;
+}
+
+// espera com m travado ate um sinal, ou ate o prazo ts (absoluto, CLOCK_REALTIME). Pode
+// acordar sem sinal (o chamador confere o estado): so espera o tempo que falta.
+vein pthread_cond_timedwait(c: *stone, m: *stone, ts: *stone) -> i32 {
+    forge seq: stone = 0;
+    fracture { seq = fault_atomic_load(c); }
+    pthread_mutex_unlock(m);
+    forge now: *stone = calloc(2, 8);
+    clock_gettime(0, now);
+    forge nw: stone = now as stone;
+    forge tsa: stone = ts as stone;
+    forge rs: stone = _nl_u64(tsa) - _nl_u64(nw);
+    forge rn: stone = _nl_u64(tsa + 8) - _nl_u64(nw + 8);
+    if (rn < 0) {
+        rn = rn + 1000000000;
+        rs = rs - 1;
+    }
+    if (rs >= 0) {
+        forge rel: stone = calloc(2, 8) as stone;
+        _nl_put_u64(rel, rs);
+        _nl_put_u64(rel + 8, rn);
+        _sd_futex(c as stone, 0, seq, rel, 0, 0);
+        free(rel as *stone);
+    }
+    free(now);
+    pthread_mutex_lock(m);
+    return 0;
+}
+
+// cria a thread: rotina start(arg), pilha e TLS proprios; *th recebe o identificador
+vein pthread_create(th: *stone, attr: *stone, start: *stone, arg: *stone) -> i32 {
+    if (__nl_hlock == 0) {
+        // a trava do alocador nasce aqui, com uma so thread (antes do primeiro clone)
+        __nl_hlock = calloc(1, 64) as stone;
+        __nl_flock = calloc(1, 64) as stone;
+    }
+    forge t: stone = calloc(1, 64) as stone;
+    forge need: stone = __ofs_nl_tls_m + __ofs_nl_tls_a + 64;
+    forge tot: stone = NL_TH_GUARD + NL_TH_STACK + ((need + 4095) / 4096) * 4096;
+    forge base: stone = _nl_map(tot);
+    if (base == 0) { return 11; }
+    _sd_sc6(SYS_mprotect, base, NL_TH_GUARD, 0, 0, 0, 0);
+    forge tlsb: stone = base + NL_TH_GUARD + NL_TH_STACK;
+    forge tp: stone = _nl_tls_at(tlsb, __ofs_nl_tls_v, __ofs_nl_tls_f, __ofs_nl_tls_m, __ofs_nl_tls_a);
+    forge stk: stone = tlsb - 16;
+    _nl_put_u64(stk, start as stone);
+    _nl_put_u64(stk + 8, arg as stone);
+    _nl_put_u64(t, 0);
+    _nl_put_u64(t + 8, base);
+    _nl_put_u64(t + 16, tot);
+    forge rc: stone = _nl_clone(stk, tp, t);
+    if (rc <= 0) {
+        _sd_munmap(base, tot);
+        free(t as *stone);
+        return 11;
+    }
+    _nl_put_u64(th as stone, t);
+    return 0;
+}
+
+// espera a thread th terminar e libera a pilha; o valor de retorno nao e guardado (0)
+vein pthread_join(th: stone, ret: *stone) -> i32 {
+    forge t: stone = th;
+    while (_nl_u32(t) != 0) {
+        _sd_futex(t, 0, _nl_u32(t), 0, 0, 0);
+    }
+    if (ret != null) { _nl_put_u64(ret as stone, 0); }
+    _sd_munmap(_nl_u64(t + 8), _nl_u64(t + 16));
+    free(t as *stone);
+    return 0;
+}
+
+vein pthread_mutex_destroy(m: *stone) -> i32 {
+    return 0;
+}

@@ -1,0 +1,36 @@
+claim rift
+
+attach {F:reservoir.ofs}
+
+// usleep/time/clock_gettime: core.ofs (nolibc, por syscall)
+
+namespace pulse {
+    vein now_ms() -> stone {
+        forge ts: *stone = ofs_alloc(16);
+        forge res = clock_gettime(1, ts);
+        if (res != 0) {
+            forge s = time(null);
+            ofs_free(ts);
+            return s * 1000;
+        }
+        forge sec: stone = 0;
+        forge nsec: stone = 0;
+        fracture {
+            sec = *ts;
+            forge pnsec: *stone = fault_step(ts, 1);
+            nsec = *pnsec;
+        }
+        ofs_free(ts);
+        return (sec * 1000) + (nsec / 1000000);
+    }
+
+    vein sleep_ms(ms: stone) -> void {
+        if (ms > 0) {
+            usleep(ms * 1000);
+        }
+    }
+
+    vein wall_time() -> stone {
+        return time(null);
+    }
+}

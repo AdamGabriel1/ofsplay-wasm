@@ -1,0 +1,25 @@
+# Programas so-core (classe A do testes/README.md mais os nucleo_* locais).
+# Caminhos relativos a este arquivo. Esperado: testes-interp/esperados/<nome>.out e .code;
+# se nao existir, testes/esperados/<nome>.out (referencia do ofs nativo).
+exemplos/baremetal_minimal.ofs
+exemplos/calculator.ofs
+exemplos/collections.ofs
+exemplos/factorial.ofs
+exemplos/fizzbuzz.ofs
+exemplos/hello.ofs
+exemplos/monolith_advanced.ofs
+exemplos/pointers.ofs
+exemplos/recursion.ofs
+exemplos/small_ints.ofs
+exemplos/structs.ofs
+exemplos/type_cast.ofs
+exemplos/variables.ofs
+exemplos/while_loop.ofs
+programas/nucleo_laco_for.ofs
+programas/nucleo_if_else.ofs
+programas/nucleo_fib.ofs
+programas/nucleo_crystal.ofs
+programas/nucleo_obsidian.ofs
+programas/nucleo_bool.ofs
+programas/nucleo_mod.ofs
+programas/nucleo_monolith_update.ofs

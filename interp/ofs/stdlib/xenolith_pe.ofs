@@ -1,0 +1,205 @@
+// xenolith_pe (roadmap secao 6, L0 Windows): leitor de PE/COFF em OFS puro. Le a tabela de
+// exports (por nome e por ordinal), os forwarders (`DLL.Func`) e os stubs `Nt*` do ntdll
+// (`4C 8B D1 B8 <numero>` = mov r10, rcx; mov eax, N; ... 0F 05 = syscall), para extrair o
+// numero da syscall do proprio sistema em vez de tabela escrita a mao.
+//
+// Uma so porta de leitura: a imagem e um endereco com os bytes ja no lugar das RVAs (base + rva).
+// Em execucao no Windows a imagem ja esta mapeada (o PEB dá a base, ver xenolith_pe_win.ofs).
+// Num arquivo, a ferramenta ofs/tools/xenolith_pe.ofs copia cada secao para o RVA dela e
+// chama esta mesma biblioteca. Assim o leitor de arquivo e o de memoria sao o mesmo codigo.
+//
+// Sem libc: so ponteiros (fracture) e as funcoes ofs_str_* do runtime. Escopo: PE32+ (x86-64).
+
+// ------------------------------------------------------------ leitura de bytes por endereco
+vein xpe_u8(a: stone) -> stone {
+    fracture {
+        forge p: *u8 = a as *u8;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein xpe_u16(a: stone) -> stone {
+    fracture {
+        forge p: *u16 = a as *u16;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein xpe_u32(a: stone) -> stone {
+    fracture {
+        forge p: *u32 = a as *u32;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------ cabecalhos
+// Cabecalho DOS "MZ" (0x5A4D), e_lfanew em 0x3C, assinatura "PE\0\0" (0x00004550).
+vein xpe_valido(b: stone) -> bool {
+    if (xpe_u16(b) != 23117) { return false; }
+    forge nt = b + xpe_u32(b + 60);
+    if (xpe_u32(nt) != 17744) { return false; }
+    return true;
+}
+
+// Cabecalho NT (assinatura). O optional header vem 24 bytes depois dele.
+vein xpe_nt(b: stone) -> stone {
+    return b + xpe_u32(b + 60);
+}
+
+// Optional header PE32+ (magic 0x20B). Devolve 0 se nao for PE32+.
+vein xpe_opt(b: stone) -> stone {
+    forge opt = xpe_nt(b) + 24;
+    if (xpe_u16(opt) != 523) { return 0; }
+    return opt;
+}
+
+// Diretorio de exports: RVA e tamanho (entrada 0 do DataDirectory, offset 112 do optional).
+vein xpe_exp_rva(b: stone) -> stone {
+    forge opt = xpe_opt(b);
+    if (opt == 0) { return 0; }
+    return xpe_u32(opt + 112);
+}
+
+vein xpe_exp_tam(b: stone) -> stone {
+    forge opt = xpe_opt(b);
+    if (opt == 0) { return 0; }
+    return xpe_u32(opt + 116);
+}
+
+// Tamanho da imagem na memoria (SizeOfImage, optional + 56).
+vein xpe_tam_imagem(b: stone) -> stone {
+    forge opt = xpe_opt(b);
+    if (opt == 0) { return 0; }
+    return xpe_u32(opt + 56);
+}
+
+// Numero de secoes e a primeira secao (NumberOfSections em nt+6; secoes em nt+24+tam_opt).
+vein xpe_num_secoes(b: stone) -> stone {
+    return xpe_u16(xpe_nt(b) + 6);
+}
+
+vein xpe_secoes(b: stone) -> stone {
+    forge nt = xpe_nt(b);
+    return nt + 24 + xpe_u16(nt + 20);
+}
+
+// ------------------------------------------------------------ exports
+// Diretorio de exports: Base (+16), NumberOfFunctions (+20), NumberOfNames (+24),
+// AddressOfFunctions (+28), AddressOfNames (+32), AddressOfNameOrdinals (+36).
+vein xpe_exp_base(b: stone) -> stone {
+    forge e = b + xpe_exp_rva(b);
+    return xpe_u32(e + 16);
+}
+
+vein xpe_num_funcoes(b: stone) -> stone {
+    return xpe_u32(b + xpe_exp_rva(b) + 20);
+}
+
+vein xpe_num_nomes(b: stone) -> stone {
+    return xpe_u32(b + xpe_exp_rva(b) + 24);
+}
+
+// RVA da funcao de indice i (indice na tabela de funcoes, nao o ordinal).
+vein xpe_func_rva(b: stone, i: stone) -> stone {
+    forge tab = b + xpe_u32(b + xpe_exp_rva(b) + 28);
+    return xpe_u32(tab + i * 4);
+}
+
+// Nome i (0 <= i < NumberOfNames): ponteiro para a string C dentro da imagem.
+vein xpe_nome_end(b: stone, i: stone) -> stone {
+    forge tab = b + xpe_u32(b + xpe_exp_rva(b) + 32);
+    return b + xpe_u32(tab + i * 4);
+}
+
+// Indice (na tabela de funcoes) do nome i.
+vein xpe_nome_indice(b: stone, i: stone) -> stone {
+    forge tab = b + xpe_u32(b + xpe_exp_rva(b) + 36);
+    return xpe_u16(tab + i * 2);
+}
+
+// Um endereco de string C dentro da imagem, como obsidian (sem copia).
+vein xpe_cstr(a: stone) -> obsidian {
+    fracture { return a as obsidian; }
+    return "";
+}
+
+// Compara a string C em `a` com `s` (ASCII). Igual = true.
+vein xpe_streq(a: stone, s: obsidian) -> bool {
+    forge n = ofs_str_len(s);
+    forge i = 0;
+    while (i < n) {
+        if (xpe_u8(a + i) != ofs_str_char_at(s, i)) { return false; }
+        i++;
+    }
+    return xpe_u8(a + n) == 0;
+}
+
+// Indice (0-based) do nome `nome` na tabela de nomes, ou -1.
+vein xpe_busca_nome(b: stone, nome: obsidian) -> stone {
+    forge n = xpe_num_nomes(b);
+    forge i = 0;
+    while (i < n) {
+        if (xpe_streq(xpe_nome_end(b, i), nome)) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+// Endereco da funcao exportada `nome` (0 se nao existe). Um forwarder devolve o endereco da
+// RVA do forwarder (dentro do diretorio): use xpe_e_forwarder e xpe_forwarder para ele.
+vein xpe_export_addr(b: stone, nome: obsidian) -> stone {
+    forge i = xpe_busca_nome(b, nome);
+    if (i < 0) { return 0; }
+    return b + xpe_func_rva(b, xpe_nome_indice(b, i));
+}
+
+// Endereco pelo ordinal (Base + indice): 0 se fora da tabela.
+vein xpe_export_ordinal(b: stone, ordinal: stone) -> stone {
+    forge idx = ordinal - xpe_exp_base(b);
+    if (idx < 0 || idx >= xpe_num_funcoes(b)) { return 0; }
+    return b + xpe_func_rva(b, idx);
+}
+
+// Um endereco de exports cai dentro do diretorio: e um forwarder (string "DLL.Func").
+vein xpe_e_forwarder(b: stone, addr: stone) -> bool {
+    forge rva = addr - b;
+    forge ini = xpe_exp_rva(b);
+    return rva >= ini && rva < ini + xpe_exp_tam(b);
+}
+
+// Texto do forwarder ("KERNELBASE.GetProcAddress"), ou "" se o endereco nao e forwarder.
+vein xpe_forwarder(b: stone, addr: stone) -> obsidian {
+    if (!xpe_e_forwarder(b, addr)) { return ""; }
+    return xpe_cstr(addr);
+}
+
+// Nome da funcao no indice i da tabela de nomes, como obsidian (sem copia).
+vein xpe_nome(b: stone, i: stone) -> obsidian {
+    return xpe_cstr(xpe_nome_end(b, i));
+}
+
+// ------------------------------------------------------------ stubs Nt* (syscalls)
+// Stub de syscall do ntdll: `4C 8B D1` (mov r10, rcx), `B8 <imm32>` (mov eax, N) e um
+// `0F 05` (syscall) logo depois, dentro de uma janela curta. Devolve N, ou -1 se a funcao
+// nao tem esse formato (um salto `E9` de hook, por exemplo): nunca chuta um numero.
+vein xpe_numero_stub(addr: stone) -> stone {
+    if (xpe_u8(addr) != 76 || xpe_u8(addr + 1) != 139 || xpe_u8(addr + 2) != 209) { return -1; }
+    if (xpe_u8(addr + 3) != 184) { return -1; }
+    forge n = xpe_u32(addr + 4);
+    forge k = 8;
+    while (k < 40) {
+        if (xpe_u8(addr + k) == 15 && xpe_u8(addr + k + 1) == 5) { return n; }
+        k++;
+    }
+    return -1;
+}
+
+// Prefixo "Nt" ou "Zw" do nome (as duas formas do mesmo stub).
+vein xpe_e_nt(nome: obsidian) -> bool {
+    if (ofs_str_len(nome) < 3) { return false; }
+    forge p = ofs_str_substr(nome, 0, 2);
+    return p == "Nt" || p == "Zw";
+}

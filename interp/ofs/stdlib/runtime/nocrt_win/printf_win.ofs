@@ -1,0 +1,775 @@
+// Variante Win64 de nolibc/printf.ofs (roadmap secao 6, L6): copia do printf sem libc com so as
+// funcoes de leitura dos variadicos trocadas. Win64 numera os argumentos variadicos por posicao
+// (rcx/xmm0 = posicao 0 ... r9/xmm3 = 3, depois a pilha), e o trampolim de win_arch.ofs ja
+// monta gp/fp/pilha nesse layout. O resto (formatacao, bignum, sscanf) e o do Linux, sem mudanca.
+claim rift
+
+// printf, snprintf, sprintf e sscanf sem libc (roadmap secao 6, L2). O formato e lido aqui; os
+// argumentos variadicos vem dos registradores que o trampolim de arch_*.ofs salvou (gp e fp,
+// NL_GP_N inteiros e 8 vetoriais) e da pilha quando eles acabam (AAPCS64 e SysV).
+//  - inteiros: d i u x X o c s p %, com largura, precisao, '-', '0', '+', ' ', '#', '*';
+//    modificadores hh h (curtos), l ll z j t (64 bits), L (ignorado);
+//  - f F e E g G: digitos exatos do double (bignum de fmt.ofs), metade-para-par sobre o valor
+//    binario exato, como a glibc; inf e nan;
+//  - sscanf: d i u x X o (com h hh l ll z), f e g (l = double, senao float), s, c, %%, '*',
+//    larguras; devolve as atribuicoes, ou -1 se a entrada acaba antes da primeira.
+// A trava de float (__nl_flock, criada na primeira thread) serializa o uso do bignum (scratch
+// compartilhado); o alocador e a saida tem as suas.
+
+const NL_FL_MINUS: stone = 1;
+const NL_FL_PLUS: stone = 2;
+const NL_FL_SPACE: stone = 4;
+const NL_FL_HASH: stone = 8;
+const NL_FL_ZERO: stone = 16;
+
+forge __nl_fp_P: stone = 0;
+forge __nl_flock: stone = 0;
+
+vein _nl_flk() -> void {
+    if (__nl_flock != 0) { _nl_mtx_lock(__nl_flock as *stone); }
+}
+
+vein _nl_ful() -> void {
+    if (__nl_flock != 0) { _nl_mtx_unlock(__nl_flock as *stone); }
+}
+
+// ---------------------------------------------------------------- argumentos variadicos
+// va: [0] gp (NL_GP_N slots), [8] fp (8 slots de 16 bytes), [16] pilha, [24] gi, [32] fi, [40] si
+vein _va_new(gp: stone, fp: stone, st: stone, gi: stone) -> stone {
+    forge va: stone = calloc(1, 48) as stone;
+    _nl_put_u64(va, gp);
+    _nl_put_u64(va + 8, fp);
+    _nl_put_u64(va + 16, st);
+    _nl_put_u64(va + 24, gi);
+    return va;
+}
+
+// Win64: os variadicos sao posicionais. O argumento de posicao p (contando os fixos, como em
+// gi) vem de gp[p] (inteiro) ou de fp[p] (double) para p < NL_GP_N, e da pilha (p - NL_GP_N)
+// depois. Um contador so (gi, em [24]) serve aos dois; fi nao e usado.
+vein _va_int(va: stone) -> stone {
+    forge p: stone = _nl_u64(va + 24);
+    _nl_put_u64(va + 24, p + 1);
+    if (p < NL_GP_N) {
+        return _nl_u64(_nl_u64(va) + p * 8);
+    }
+    return _nl_u64(_nl_u64(va + 16) + (p - NL_GP_N) * 8);
+}
+
+vein _va_dbl(va: stone) -> crystal {
+    forge p: stone = _nl_u64(va + 24);
+    _nl_put_u64(va + 24, p + 1);
+    if (p < NL_GP_N) {
+        return _nl_bits_f(_nl_u64(_nl_u64(va + 8) + p * 16));
+    }
+    return _nl_bits_f(_nl_u64(_nl_u64(va + 16) + (p - NL_GP_N) * 8));
+}
+
+// ---------------------------------------------------------------- construtor de texto
+// sb: [0] bytes, [8] tamanho, [16] capacidade
+vein _sb_new() -> stone {
+    forge sb: stone = calloc(1, 32) as stone;
+    _nl_put_u64(sb, calloc(1, 128) as stone);
+    _nl_put_u64(sb + 16, 128);
+    return sb;
+}
+
+vein _sb_need(sb: stone, n: stone) -> void {
+    forge len: stone = _nl_u64(sb + 8);
+    forge cap: stone = _nl_u64(sb + 16);
+    if (len + n + 1 <= cap) { return; }
+    forge nc: stone = cap * 2;
+    if (nc < len + n + 64) { nc = len + n + 64; }
+    forge nb: stone = calloc(1, nc) as stone;
+    memcpy(nb as *stone, _nl_u64(sb) as *stone, len);
+    free(_nl_u64(sb) as *stone);
+    _nl_put_u64(sb, nb);
+    _nl_put_u64(sb + 16, nc);
+}
+
+vein _sb_bytes(sb: stone, p: stone, n: stone) -> void {
+    if (n <= 0) { return; }
+    _sb_need(sb, n);
+    forge len: stone = _nl_u64(sb + 8);
+    memcpy((_nl_u64(sb) + len) as *stone, p as *stone, n);
+    _nl_put_u64(sb + 8, len + n);
+}
+
+vein _sb_ch(sb: stone, c: stone) -> void {
+    _sb_need(sb, 1);
+    forge len: stone = _nl_u64(sb + 8);
+    _nl_setbyte(_nl_u64(sb), len, c);
+    _nl_put_u64(sb + 8, len + 1);
+}
+
+vein _sb_pad(sb: stone, c: stone, n: stone) -> void {
+    while (n > 0) {
+        _sb_ch(sb, c);
+        n = n - 1;
+    }
+}
+
+vein _sb_free(sb: stone) -> void {
+    free(_nl_u64(sb) as *stone);
+    free(sb as *stone);
+}
+
+// ---------------------------------------------------------------- inteiros
+// digitos de mag na base (sem zeros a esquerda) em buf[0..len); devolve len
+vein _ufmt(mag: u64, base: u64, upper: bool, buf: stone) -> stone {
+    forge tmp: stone = calloc(1, 80) as stone;
+    forge i: stone = 79;
+    forge m: u64 = mag;
+    while (true) {
+        forge d: stone = (m % base) as stone;
+        m = m / base;
+        if (d < 10) {
+            _nl_setbyte(tmp, i, 48 + d);
+        } else {
+            if (upper) { _nl_setbyte(tmp, i, 55 + d); } else { _nl_setbyte(tmp, i, 87 + d); }
+        }
+        i = i - 1;
+        if (m == 0) { break; }
+    }
+    forge len: stone = 79 - i;
+    memcpy(buf as *stone, (tmp + i + 1) as *stone, len);
+    free(tmp as *stone);
+    return len;
+}
+
+// monta [prefixo][zeros ou espacos][corpo] com a largura pedida
+vein _emit(sb: stone, pre: stone, prelen: stone, body: stone, bodylen: stone, width: stone, fl: stone, zero_ok: bool) -> void {
+    forge sp: stone = width - prelen - bodylen;
+    if (sp < 0) { sp = 0; }
+    if ((fl & NL_FL_MINUS) != 0) {
+        _sb_bytes(sb, pre, prelen);
+        _sb_bytes(sb, body, bodylen);
+        _sb_pad(sb, 32, sp);
+        return;
+    }
+    if (zero_ok && (fl & NL_FL_ZERO) != 0) {
+        _sb_bytes(sb, pre, prelen);
+        _sb_pad(sb, 48, sp);
+        _sb_bytes(sb, body, bodylen);
+        return;
+    }
+    _sb_pad(sb, 32, sp);
+    _sb_bytes(sb, pre, prelen);
+    _sb_bytes(sb, body, bodylen);
+}
+
+// inteiro: sinal (ou o prefixo 0x/0 de '#'), precisao minima de digitos, largura
+vein _fmt_int(sb: stone, neg: bool, mag: u64, base: u64, upper: bool, prec: stone, width: stone, fl: stone) -> void {
+    forge dig: stone = calloc(1, 96) as stone;
+    forge n: stone = _ufmt(mag, base, upper, dig);
+    forge body: stone = _sb_new();
+    if (prec == 0 && mag == 0) { n = 0; }
+    if (prec > n) { _sb_pad(body, 48, prec - n); }
+    _sb_bytes(body, dig, n);
+    forge pre: stone = calloc(1, 8) as stone;
+    forge pl: stone = 0;
+    if (neg) {
+        _nl_setbyte(pre, 0, 45); pl = 1;
+    } else {
+        if ((fl & NL_FL_PLUS) != 0) { _nl_setbyte(pre, 0, 43); pl = 1; }
+        else { if ((fl & NL_FL_SPACE) != 0) { _nl_setbyte(pre, 0, 32); pl = 1; } }
+    }
+    if ((fl & NL_FL_HASH) != 0 && mag != 0) {
+        if (base == 16) {
+            if (upper) { _nl_setbyte(pre, pl, 48); _nl_setbyte(pre, pl + 1, 88); }
+            else { _nl_setbyte(pre, pl, 48); _nl_setbyte(pre, pl + 1, 120); }
+            pl = pl + 2;
+        }
+        if (base == 8 && _nl_byte(_nl_u64(body), 0) != 48) {
+            _sb_ch(body, 48);
+        }
+    }
+    forge bl: stone = _nl_u64(body + 8);
+    _emit(sb, pre, pl, _nl_u64(body), bl, width, fl, prec < 0);
+    _sb_free(body);
+    free(pre as *stone);
+    free(dig as *stone);
+}
+
+// ---------------------------------------------------------------- floats (digitos exatos)
+// digitos decimais exatos de v (finito, > 0) em out; valor = 0.D x 10^P, P em __nl_fp_P.
+// Devolve o numero de digitos (sem zeros a esquerda).
+vein _fl_exact(v: crystal, out: stone) -> stone {
+    forge bits: stone = _nl_f_bits(v);
+    forge ex: stone = (bits >> 52) & 2047;
+    forge m: stone = bits & 4503599627370495;
+    forge e: stone = -1074;
+    if (ex != 0) {
+        m = m + 4503599627370496;
+        e = ex - 1075;
+    }
+    forge nb: stone = _bn_slot(0);
+    _nl_put_u64(nb, m & BN_MASK);
+    _nl_put_u64(nb + 8, m >> 32);
+    forge n: stone = 2;
+    while (n > 1 && _bn_get(nb, n - 1) == 0) { n = n - 1; }
+    forge dec: stone = 0;
+    if (e >= 0) {
+        n = _bn_shl(nb, n, e);
+    } else {
+        forge k: stone = -e;
+        n = _bn_pow5(nb, n, k);
+        dec = -k;
+    }
+    forge nd: stone = _bn_digits(nb, n, out);
+    __nl_fp_P = nd + dec;
+    return nd;
+}
+
+// arredonda d[0..len) para k digitos, metade-para-par sobre o valor exato. Devolve o novo len;
+// vai-um muda __nl_fp_P. k < 0: tudo some (len 0).
+vein _fl_round(d: stone, len: stone, k: stone) -> stone {
+    if (k >= len) { return len; }
+    if (k < 0) { return 0; }
+    forge rd: stone = _nl_byte(d, k) - 48;
+    forge sticky: bool = false;
+    forge j: stone = k + 1;
+    while (j < len) {
+        if (_nl_byte(d, j) != 48) { sticky = true; break; }
+        j = j + 1;
+    }
+    forge up: bool = false;
+    if (rd > 5) {
+        up = true;
+    } else {
+        if (rd == 5) {
+            if (sticky) {
+                up = true;
+            } else {
+                forge prev: stone = 0;
+                if (k > 0) { prev = _nl_byte(d, k - 1) - 48; }
+                if (prev % 2 == 1) { up = true; }
+            }
+        }
+    }
+    if (!up) { return k; }
+    if (k == 0) {
+        _nl_setbyte(d, 0, 49);
+        __nl_fp_P = __nl_fp_P + 1;
+        return 1;
+    }
+    forge i: stone = k - 1;
+    while (i >= 0) {
+        forge c: stone = _nl_byte(d, i);
+        if (c == 57) {
+            _nl_setbyte(d, i, 48);
+            i = i - 1;
+        } else {
+            _nl_setbyte(d, i, c + 1);
+            return k;
+        }
+    }
+    _nl_setbyte(d, 0, 49);
+    j = 1;
+    while (j < k) {
+        _nl_setbyte(d, j, 48);
+        j = j + 1;
+    }
+    __nl_fp_P = __nl_fp_P + 1;
+    return k;
+}
+
+// digito i de d (n digitos); fora do intervalo, zero
+vein _fl_dig(d: stone, n: stone, i: stone) -> stone {
+    if (i >= 0 && i < n) { return _nl_byte(d, i); }
+    return 48;
+}
+
+// %f sem sinal com prec casas
+vein _fl_f(sb: stone, v: crystal, prec: stone, alt: bool, dbuf: stone) -> void {
+    forge n: stone = 0;
+    forge P: stone = 0;
+    if (v != 0.0) {
+        n = _fl_exact(v, dbuf);
+        forge p0: stone = __nl_fp_P;
+        n = _fl_round(dbuf, n, p0 + prec);
+        P = __nl_fp_P;
+    }
+    if (P <= 0) {
+        _sb_ch(sb, 48);
+    } else {
+        forge i: stone = 0;
+        while (i < P) {
+            _sb_ch(sb, _fl_dig(dbuf, n, i));
+            i = i + 1;
+        }
+    }
+    if (prec > 0 || alt) { _sb_ch(sb, 46); }
+    forge j: stone = 0;
+    while (j < prec) {
+        _sb_ch(sb, _fl_dig(dbuf, n, P + j));
+        j = j + 1;
+    }
+}
+
+// %e sem sinal com prec casas
+vein _fl_e(sb: stone, v: crystal, prec: stone, alt: bool, upper: bool, dbuf: stone) -> void {
+    forge n: stone = 0;
+    forge P: stone = 1;
+    if (v != 0.0) {
+        n = _fl_exact(v, dbuf);
+        n = _fl_round(dbuf, n, prec + 1);
+        P = __nl_fp_P;
+    }
+    forge X: stone = P - 1;
+    _sb_ch(sb, _fl_dig(dbuf, n, 0));
+    if (prec > 0 || alt) { _sb_ch(sb, 46); }
+    forge j: stone = 1;
+    while (j <= prec) {
+        _sb_ch(sb, _fl_dig(dbuf, n, j));
+        j = j + 1;
+    }
+    if (upper) { _sb_ch(sb, 69); } else { _sb_ch(sb, 101); }
+    if (X < 0) {
+        _sb_ch(sb, 45);
+        X = -X;
+    } else {
+        _sb_ch(sb, 43);
+    }
+    if (X < 10) { _sb_ch(sb, 48); }
+    _fmt_int_plain(sb, X);
+}
+
+vein _fmt_int_plain(sb: stone, x: stone) -> void {
+    forge dig: stone = calloc(1, 96) as stone;
+    forge n: stone = _ufmt(x as u64, 10 as u64, false, dig);
+    _sb_bytes(sb, dig, n);
+    free(dig as *stone);
+}
+
+// tira os zeros finais da fracao (antes de um 'e' ou no fim), e o ponto se sobrar nada
+vein _fl_strip(sb: stone, start: stone) -> void {
+    forge len: stone = _nl_u64(sb + 8);
+    forge end: stone = len;
+    forge i: stone = start;
+    while (i < len) {
+        if (_nl_byte(_nl_u64(sb), i) == 101 || _nl_byte(_nl_u64(sb), i) == 69) {
+            end = i;
+            break;
+        }
+        i = i + 1;
+    }
+    // so na parte antes de end: sem ponto, nada a tirar
+    forge dot: stone = -1;
+    i = start;
+    while (i < end) {
+        if (_nl_byte(_nl_u64(sb), i) == 46) { dot = i; }
+        i = i + 1;
+    }
+    if (dot < 0) { return; }
+    forge k: stone = end;
+    while (k > dot + 1 && _nl_byte(_nl_u64(sb), k - 1) == 48) { k = k - 1; }
+    if (k == dot + 1) { k = dot; }
+    // move o resto (expoente) para k
+    forge tail: stone = len - end;
+    memcpy((_nl_u64(sb) + k) as *stone, (_nl_u64(sb) + end) as *stone, tail);
+    _nl_put_u64(sb + 8, k + tail);
+}
+
+// %g: p digitos significativos; estilo f ou e pelo expoente (como a glibc)
+vein _fl_g(sb: stone, v: crystal, prec: stone, alt: bool, upper: bool, dbuf: stone) -> void {
+    forge p: stone = prec;
+    if (p == 0) { p = 1; }
+    forge X: stone = 0;
+    if (v != 0.0) {
+        forge n: stone = _fl_exact(v, dbuf);
+        n = _fl_round(dbuf, n, p);
+        X = __nl_fp_P - 1;
+    }
+    forge start: stone = _nl_u64(sb + 8);
+    if (X < -4 || X >= p) {
+        _fl_e(sb, v, p - 1, alt, upper, dbuf);
+    } else {
+        _fl_f(sb, v, p - 1 - X, alt, dbuf);
+    }
+    if (!alt) { _fl_strip(sb, start); }
+}
+
+// float: sinal, inf/nan, corpo f/e/g, largura
+vein _fmt_float(sb: stone, v: crystal, conv: stone, width: stone, prec: stone, fl: stone) -> void {
+    forge bits: stone = _nl_f_bits(v);
+    forge neg: bool = bits < 0;
+    forge ex: stone = (bits >> 52) & 2047;
+    forge mant: stone = bits & 4503599627370495;
+    forge upper: bool = conv == 69 || conv == 70 || conv == 71;
+    forge pre: stone = calloc(1, 8) as stone;
+    forge pl: stone = 0;
+    if (neg) { _nl_setbyte(pre, 0, 45); pl = 1; }
+    else {
+        if ((fl & NL_FL_PLUS) != 0) { _nl_setbyte(pre, 0, 43); pl = 1; }
+        else { if ((fl & NL_FL_SPACE) != 0) { _nl_setbyte(pre, 0, 32); pl = 1; } }
+    }
+    forge body: stone = _sb_new();
+    forge zero_ok: bool = true;
+    if (ex == 2047) {
+        zero_ok = false;
+        forge word: stone = 0;
+        if (mant != 0) {
+            _sb_bytes(body, "nan" as *stone, 3);
+        } else {
+            _sb_bytes(body, "inf" as *stone, 3);
+        }
+        if (upper) {
+            forge q: stone = 0;
+            while (q < 3) {
+                forge cu: stone = _nl_byte(_nl_u64(body), q);
+                _nl_setbyte(_nl_u64(body), q, cu - 32);
+                q = q + 1;
+            }
+        }
+        if (mant != 0) { pl = pl; }
+    } else {
+        forge a: crystal = v;
+        if (neg) { a = -v; }
+        forge dbuf: stone = calloc(1, 1024) as stone;
+        forge pr: stone = prec;
+        if (pr < 0) { pr = 6; }
+        if (conv == 102 || conv == 70) { _fl_f(body, a, pr, (fl & NL_FL_HASH) != 0, dbuf); }
+        else {
+            if (conv == 101 || conv == 69) { _fl_e(body, a, pr, (fl & NL_FL_HASH) != 0, upper, dbuf); }
+            else { _fl_g(body, a, pr, (fl & NL_FL_HASH) != 0, upper, dbuf); }
+        }
+        free(dbuf as *stone);
+    }
+    _emit(sb, pre, pl, _nl_u64(body), _nl_u64(body + 8), width, fl, zero_ok);
+    _sb_free(body);
+    free(pre as *stone);
+}
+
+// ---------------------------------------------------------------- printf
+// kind: 0 printf (fmt = gp[0]), 1 snprintf (buf, n, fmt = gp[0..2]), 2 sprintf (buf, fmt),
+// 3 sscanf (str, fmt). Devolve o que a funcao C devolve.
+vein _nl_vfmt(kind: stone, gp: stone, fp: stone, st: stone) -> stone {
+    _nl_flk();
+    if (kind == 3) {
+        forge rs: stone = _nl_vsscanf(_nl_u64(gp), _nl_u64(gp + 8), _va_new(gp, fp, st, 2));
+        _nl_ful();
+        return rs;
+    }
+    forge fmtidx: stone = 0;
+    forge gi: stone = 1;
+    if (kind == 1) { fmtidx = 2; gi = 3; }
+    if (kind == 2) { fmtidx = 1; gi = 2; }
+    forge fmt: stone = _nl_u64(gp + fmtidx * 8);
+    forge va: stone = _va_new(gp, fp, st, gi);
+    forge sb: stone = _sb_new();
+    forge i: stone = 0;
+    while (true) {
+        forge c: stone = _nl_byte(fmt, i);
+        if (c == 0) { break; }
+        if (c != 37) {
+            _sb_ch(sb, c);
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        forge fl: stone = 0;
+        while (true) {
+            c = _nl_byte(fmt, i);
+            if (c == 45) { fl = fl | NL_FL_MINUS; }
+            else {
+                if (c == 43) { fl = fl | NL_FL_PLUS; }
+                else {
+                    if (c == 32) { fl = fl | NL_FL_SPACE; }
+                    else {
+                        if (c == 35) { fl = fl | NL_FL_HASH; }
+                        else {
+                            if (c == 48) { fl = fl | NL_FL_ZERO; }
+                            else { break; }
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        forge width: stone = 0;
+        if (c == 42) {
+            width = (_va_int(va) << 32) >> 32;
+            if (width < 0) { width = -width; fl = fl | NL_FL_MINUS; }
+            i = i + 1;
+        } else {
+            while (_nl_byte(fmt, i) >= 48 && _nl_byte(fmt, i) <= 57) {
+                width = width * 10 + _nl_byte(fmt, i) - 48;
+                i = i + 1;
+            }
+        }
+        forge prec: stone = -1;
+        if (_nl_byte(fmt, i) == 46) {
+            i = i + 1;
+            prec = 0;
+            if (_nl_byte(fmt, i) == 42) {
+                prec = (_va_int(va) << 32) >> 32;
+                if (prec < 0) { prec = -1; }
+                i = i + 1;
+            } else {
+                while (_nl_byte(fmt, i) >= 48 && _nl_byte(fmt, i) <= 57) {
+                    prec = prec * 10 + _nl_byte(fmt, i) - 48;
+                    i = i + 1;
+                }
+            }
+        }
+        // modificador de tamanho: 0 int, 1 hh, 2 h, 3 64 bits
+        forge lm: stone = 0;
+        while (true) {
+            c = _nl_byte(fmt, i);
+            if (c == 104) {
+                if (lm == 2) { lm = 1; } else { lm = 2; }
+            } else {
+                if (c == 108 || c == 122 || c == 106 || c == 116 || c == 113 || c == 76) { lm = 3; }
+                else { break; }
+            }
+            i = i + 1;
+        }
+        c = _nl_byte(fmt, i);
+        i = i + 1;
+        if (c == 0) { break; }
+        if (c == 37) {
+            _sb_ch(sb, 37);
+        } else {
+            if (c == 100 || c == 105) {
+                forge raw: stone = _va_int(va);
+                forge v: stone = raw;
+                if (lm == 0) { v = (raw << 32) >> 32; }
+                if (lm == 1) { v = (raw << 56) >> 56; }
+                if (lm == 2) { v = (raw << 48) >> 48; }
+                forge neg: bool = v < 0;
+                forge mag: u64 = v as u64;
+                if (neg) { mag = (0 as u64) - (v as u64); }
+                _fmt_int(sb, neg, mag, 10 as u64, false, prec, width, fl);
+            } else {
+                if (c == 117 || c == 120 || c == 88 || c == 111) {
+                    forge rawu: stone = _va_int(va);
+                    if (lm == 0) { rawu = rawu & 4294967295; }
+                    if (lm == 1) { rawu = rawu & 255; }
+                    if (lm == 2) { rawu = rawu & 65535; }
+                    forge base: u64 = 10 as u64;
+                    if (c == 120 || c == 88) { base = 16 as u64; }
+                    if (c == 111) { base = 8 as u64; }
+                    _fmt_int(sb, false, rawu as u64, base, c == 88, prec, width, fl);
+                } else {
+                    if (c == 99) {
+                        forge ch: stone = _va_int(va) & 255;
+                        forge one: stone = calloc(1, 8) as stone;
+                        _nl_setbyte(one, 0, ch);
+                        _emit(sb, one, 0, one, 1, width, fl, false);
+                        free(one as *stone);
+                    } else {
+                        if (c == 115) {
+                            forge sp: stone = _va_int(va);
+                            if (sp == 0) { sp = "(null)" as stone; }
+                            forge sl: stone = 0;
+                            while ((prec < 0 || sl < prec) && _nl_byte(sp, sl) != 0) { sl = sl + 1; }
+                            _emit(sb, sp, 0, sp, sl, width, fl, false);
+                        } else {
+                            if (c == 112) {
+                                forge pv: stone = _va_int(va);
+                                if (pv == 0) {
+                                    _emit(sb, "" as stone, 0, "(nil)" as stone, 5, width, fl, false);
+                                } else {
+                                    _fmt_int(sb, false, pv as u64, 16 as u64, false, -1, width, fl | NL_FL_HASH);
+                                }
+                            } else {
+                                if (c == 102 || c == 70 || c == 101 || c == 69 || c == 103 || c == 71 || c == 97 || c == 65) {
+                                    forge dv: crystal = _va_dbl(va);
+                                    _fmt_float(sb, dv, c, width, prec, fl);
+                                } else {
+                                    if (c == 110) {
+                                        _va_int(va);
+                                    } else {
+                                        _sb_ch(sb, 37);
+                                        _sb_ch(sb, c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    forge n: stone = _nl_u64(sb + 8);
+    forge buf: stone = _nl_u64(sb);
+    if (kind == 0) {
+        _ofs_out_put(buf, n);
+    } else {
+        forge dst: stone = _nl_u64(gp);
+        forge cap: stone = 0;
+        if (kind == 1) { cap = _nl_u64(gp + 8); }
+        else { cap = n + 1; }
+        if (cap > 0 && dst != 0) {
+            forge w: stone = n;
+            if (w > cap - 1) { w = cap - 1; }
+            memcpy(dst as *stone, buf as *stone, w);
+            _nl_setbyte(dst, w, 0);
+        }
+    }
+    _sb_free(sb);
+    free(va as *stone);
+    _nl_ful();
+    return n;
+}
+
+// ---------------------------------------------------------------- sscanf
+vein _scn_store(p: stone, size: stone, v: stone) -> void {
+    fracture {
+        if (size == 1) { forge p8: *u8 = p as *u8; *p8 = v as u8; }
+        if (size == 2) { forge p16: *u16 = p as *u16; *p16 = v as u16; }
+        if (size == 4) { forge p32: *u32 = p as *u32; *p32 = v as u32; }
+        if (size == 8) { forge p64: *stone = p as *stone; *p64 = v; }
+    }
+}
+
+vein _scn_dv(c: stone) -> stone {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 122) { return c - 87; }
+    if (c >= 65 && c <= 90) { return c - 55; }
+    return 99;
+}
+
+vein _nl_vsscanf(s: stone, fmt: stone, va: stone) -> stone {
+    forge si: stone = 0;
+    forge fi: stone = 0;
+    forge count: stone = 0;
+    forge c: stone = _nl_byte(fmt, 0);
+    while (c != 0) {
+        if (_nl_isspace(c)) {
+            while (_nl_isspace(_nl_byte(s, si))) { si = si + 1; }
+            fi = fi + 1;
+            c = _nl_byte(fmt, fi);
+            continue;
+        }
+        if (c != 37) {
+            if (_nl_byte(s, si) == 0) {
+                if (count == 0) { return -1; }
+                break;
+            }
+            if (_nl_byte(s, si) != c) { break; }
+            si = si + 1;
+            fi = fi + 1;
+            c = _nl_byte(fmt, fi);
+            continue;
+        }
+        fi = fi + 1;
+        forge sup: bool = false;
+        if (_nl_byte(fmt, fi) == 42) {
+            sup = true;
+            fi = fi + 1;
+        }
+        forge width: stone = 0;
+        while (_nl_byte(fmt, fi) >= 48 && _nl_byte(fmt, fi) <= 57) {
+            width = width * 10 + _nl_byte(fmt, fi) - 48;
+            fi = fi + 1;
+        }
+        forge lm: stone = 0;
+        while (true) {
+            c = _nl_byte(fmt, fi);
+            if (c == 104) {
+                if (lm == 2) { lm = 1; } else { lm = 2; }
+            } else {
+                if (c == 108 || c == 122 || c == 106 || c == 116 || c == 113 || c == 76) { lm = 3; }
+                else { break; }
+            }
+            fi = fi + 1;
+        }
+        forge conv: stone = _nl_byte(fmt, fi);
+        fi = fi + 1;
+        if (conv == 0) { break; }
+        if (conv == 37) {
+            while (_nl_isspace(_nl_byte(s, si))) { si = si + 1; }
+            if (_nl_byte(s, si) != 37) { break; }
+            si = si + 1;
+            c = _nl_byte(fmt, fi);
+            continue;
+        }
+        if (conv != 99 && conv != 91) {
+            while (_nl_isspace(_nl_byte(s, si))) { si = si + 1; }
+        }
+        if (_nl_byte(s, si) == 0) {
+            if (count == 0) { return -1; }
+            break;
+        }
+        if (conv == 100 || conv == 105 || conv == 117 || conv == 120 || conv == 88 || conv == 111) {
+            forge base: stone = 10;
+            if (conv == 120 || conv == 88) { base = 16; }
+            if (conv == 111) { base = 8; }
+            forge k: stone = si;
+            forge neg: bool = false;
+            if (_nl_byte(s, k) == 43) { k = k + 1; }
+            else { if (_nl_byte(s, k) == 45) { neg = true; k = k + 1; } }
+            forge val: stone = 0;
+            forge nd: stone = 0;
+            while (width == 0 || k - si < width) {
+                forge dv: stone = _scn_dv(_nl_byte(s, k));
+                if (dv >= base) { break; }
+                val = val * base + dv;
+                k = k + 1;
+                nd = nd + 1;
+            }
+            if (nd == 0) { break; }
+            si = k;
+            if (neg) { val = -val; }
+            if (!sup) {
+                forge size: stone = 4;
+                if (lm == 1) { size = 1; }
+                if (lm == 2) { size = 2; }
+                if (lm == 3) { size = 8; }
+                _scn_store(_va_int(va), size, val);
+                count = count + 1;
+            }
+        } else {
+            if (conv == 102 || conv == 101 || conv == 103 || conv == 69 || conv == 70 || conv == 71) {
+                forge endc: *stone = calloc(1, 8);
+                forge ptr: stone = s + si;
+                forge dv2: crystal = _ofs_nl_strtod(ptr as obsidian, endc);
+                forge adv: stone = _nl_u64(endc as stone) - ptr;
+                free(endc);
+                if (adv <= 0) { break; }
+                si = si + adv;
+                if (!sup) {
+                    forge pd: stone = _va_int(va);
+                    if (lm == 3) {
+                        fracture { forge pdd: *crystal = pd as *crystal; *pdd = dv2; }
+                    } else {
+                        fracture { forge pff: *f32 = pd as *f32; *pff = dv2 as f32; }
+                    }
+                    count = count + 1;
+                }
+            } else {
+                if (conv == 115) {
+                    forge sl: stone = 0;
+                    forge dst: stone = 0;
+                    if (!sup) { dst = _va_int(va); }
+                    while (_nl_byte(s, si) != 0 && !_nl_isspace(_nl_byte(s, si)) && (width == 0 || sl < width)) {
+                        if (dst != 0) { _nl_setbyte(dst, sl, _nl_byte(s, si)); }
+                        si = si + 1;
+                        sl = sl + 1;
+                    }
+                    if (dst != 0) { _nl_setbyte(dst, sl, 0); count = count + 1; }
+                } else {
+                    if (conv == 99) {
+                        forge cn: stone = 1;
+                        if (width > 0) { cn = width; }
+                        forge cdst: stone = 0;
+                        if (!sup) { cdst = _va_int(va); }
+                        forge ci: stone = 0;
+                        while (ci < cn && _nl_byte(s, si) != 0) {
+                            if (cdst != 0) { _nl_setbyte(cdst, ci, _nl_byte(s, si)); }
+                            si = si + 1;
+                            ci = ci + 1;
+                        }
+                        if (cdst != 0) { count = count + 1; }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        c = _nl_byte(fmt, fi);
+    }
+    return count;
+}

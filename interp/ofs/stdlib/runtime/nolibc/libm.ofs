@@ -1,0 +1,576 @@
+claim rift
+
+// Matematica sem libm (roadmap secao 6, L2): exp, log, pow, sin, cos, tan (e as variantes f32)
+// com aritmetica de dupla precisao (double-double, ~106 bits): cada funcao calcula o valor com
+// erro bem abaixo de 1 ulp e arredonda uma vez, como a glibc (que tambem e correta em quase todo
+// o dominio). Sem FMA: os produtos exatos saem do metodo de Dekker (split de 27 bits). Os
+// argumentos de reducao (ln2, pi/2) sao partidos em 3-4 doubles gerados com precisao de 120
+// digitos. Testado com |x| ate 1e5 (sin/cos/tan): acima disso a reducao em dupla-dupla perde
+// precisao (sem Payne-Hanek). Cobertura: tests/nolibc/math_diff (220 mil entradas por rodada).
+// Nada aqui chama a libc.
+
+const M_LN2_1: crystal = 0.6931471805599453;
+const M_LN2_2: crystal = 2.3190468138462996e-17;
+const M_LN2_3: crystal = 5.707708438416212e-34;
+const M_PIO2_1: crystal = 1.5707963267948966;
+const M_PIO2_2: crystal = 6.123233995736766e-17;
+const M_PIO2_3: crystal = -1.4973849048591698e-33;
+const M_INV_PIO2: crystal = 0.6366197723675814;
+const M_INV_LN2: crystal = 1.4426950408889634;
+const M_SPLIT: crystal = 134217729.0;
+
+// infinito e NaN sem dividir por zero (o OFS checa a divisao em tempo de execucao)
+vein _m_inf() -> crystal {
+    return 1.7976931348623157e308 * 2.0;
+}
+
+// NaN padrao do x86 (sinal ligado, como a libc devolve em log(-1), sin(inf)): montado pelos bits
+vein _m_nan() -> crystal {
+    forge d: crystal = 0.0;
+    forge pd: *stone = &d as *stone;
+    fracture { *pd = -2251799813685248; }
+    return d;
+}
+
+// sinal do double pelos bits (distingue -0.0)
+vein _m_signbit(x: crystal) -> bool {
+    forge d: crystal = x;
+    forge pd: *stone = &d as *stone;
+    forge b: stone = 0;
+    fracture { b = *pd; }
+    return b < 0;
+}
+
+// ---------------------------------------------------------------- double-double
+// (s, e) = a + b exatos (s = arredondado, e = erro)
+vein _m_two_sum(a: crystal, b: crystal, s: *crystal, e: *crystal) -> void {
+    forge ss: crystal = a + b;
+    forge bb: crystal = ss - a;
+    forge err: crystal = (a - (ss - bb)) + (b - bb);
+    fracture {
+        *s = ss;
+        *e = err;
+    }
+}
+
+// (s, e) = a + b com |a| >= |b| (um passo a menos)
+vein _m_quick_two_sum(a: crystal, b: crystal, s: *crystal, e: *crystal) -> void {
+    forge ss: crystal = a + b;
+    forge err: crystal = b - (ss - a);
+    fracture {
+        *s = ss;
+        *e = err;
+    }
+}
+
+// a = hi + lo com hi de 26 bits e lo de 27 bits (Dekker)
+vein _m_split(a: crystal, hi: *crystal, lo: *crystal) -> void {
+    forge c: crystal = M_SPLIT * a;
+    forge h: crystal = c - (c - a);
+    fracture {
+        *hi = h;
+        *lo = a - h;
+    }
+}
+
+// (p, e) = a * b exatos
+vein _m_two_prod(a: crystal, b: crystal, p: *crystal, e: *crystal) -> void {
+    forge pp: crystal = a * b;
+    forge ah: crystal = 0.0;
+    forge al: crystal = 0.0;
+    forge bh: crystal = 0.0;
+    forge bl: crystal = 0.0;
+    _m_split(a, &ah, &al);
+    _m_split(b, &bh, &bl);
+    forge err: crystal = ((ah * bh - pp) + ah * bl + al * bh) + al * bl;
+    fracture {
+        *p = pp;
+        *e = err;
+    }
+}
+
+// (rh, rl) = (ah, al) + (bh, bl)
+vein _m_dd_add(ah: crystal, al: crystal, bh: crystal, bl: crystal, rh: *crystal, rl: *crystal) -> void {
+    forge s: crystal = 0.0;
+    forge e: crystal = 0.0;
+    _m_two_sum(ah, bh, &s, &e);
+    e = e + (al + bl);
+    _m_quick_two_sum(s, e, rh, rl);
+}
+
+// (rh, rl) = (ah, al) * (bh, bl)
+vein _m_dd_mul(ah: crystal, al: crystal, bh: crystal, bl: crystal, rh: *crystal, rl: *crystal) -> void {
+    forge p: crystal = 0.0;
+    forge e: crystal = 0.0;
+    _m_two_prod(ah, bh, &p, &e);
+    e = e + (ah * bl + al * bh);
+    _m_quick_two_sum(p, e, rh, rl);
+}
+
+// (rh, rl) = (ah, al) / b (b double)
+vein _m_dd_div_d(ah: crystal, al: crystal, b: crystal, rh: *crystal, rl: *crystal) -> void {
+    forge q1: crystal = ah / b;
+    forge p: crystal = 0.0;
+    forge pe: crystal = 0.0;
+    _m_two_prod(q1, b, &p, &pe);
+    forge r: crystal = ((ah - p) - pe + al) / b;
+    _m_quick_two_sum(q1, r, rh, rl);
+}
+
+// (rh, rl) = (ah, al) / (bh, bl)
+vein _m_dd_div(ah: crystal, al: crystal, bh: crystal, bl: crystal, rh: *crystal, rl: *crystal) -> void {
+    forge q1: crystal = ah / bh;
+    forge th: crystal = 0.0;
+    forge tl: crystal = 0.0;
+    _m_dd_mul(bh, bl, q1, 0.0, &th, &tl);
+    forge r1h: crystal = 0.0;
+    forge r1l: crystal = 0.0;
+    _m_dd_add(ah, al, -th, -tl, &r1h, &r1l);
+    forge q2: crystal = r1h / bh;
+    forge r2h: crystal = 0.0;
+    forge r2l: crystal = 0.0;
+    _m_dd_mul(bh, bl, q2, 0.0, &th, &tl);
+    _m_dd_add(r1h, r1l, -th, -tl, &r2h, &r2l);
+    forge q3: crystal = r2h / bh;
+    forge sh: crystal = 0.0;
+    forge sl: crystal = 0.0;
+    _m_quick_two_sum(q1, q2, &sh, &sl);
+    _m_dd_add(sh, sl, q3, 0.0, rh, rl);
+}
+
+// 2^n para n em [-1022, 1023] (bits montados direto)
+vein _m_pow2(n: stone) -> crystal {
+    forge d: crystal = 0.0;
+    forge pd: *stone = &d as *stone;
+    forge bits: stone = (n + 1023) << 52;
+    fracture { *pd = bits; }
+    return d;
+}
+
+// v * 2^k, com um unico arredondamento (inclusive na faixa subnormal)
+vein _m_scale(v: crystal, k: stone) -> crystal {
+    if (k > 1023) {
+        v = v * _m_pow2(1023);
+        k = k - 1023;
+        if (k > 1023) { return v * _m_pow2(1023) * _m_pow2(k - 1023); }
+    }
+    if (k < -1000) {
+        v = v * _m_pow2(-1000);
+        k = k + 1000;
+        if (k < -1000) { return v * _m_pow2(-1000) * _m_pow2(k + 1000); }
+    }
+    return v * _m_pow2(k);
+}
+
+// arredonda para o inteiro mais proximo (metade para longe de zero)
+vein _m_round(t: crystal) -> stone {
+    if (t >= 0.0) { return (t + 0.5) as stone; }
+    return -((0.5 - t) as stone);
+}
+
+// ---------------------------------------------------------------- exp
+// exp(x) = 2^k * (eh + el) com x = xh + xl (dd), |x| <= ~746
+vein _m_exp_parts(xh: crystal, xl: crystal, k: *stone, eh: *crystal, el: *crystal) -> void {
+    forge kf: crystal = (_m_round(xh * M_INV_LN2)) as crystal;
+    forge p1h: crystal = 0.0;
+    forge p1e: crystal = 0.0;
+    _m_two_prod(kf, M_LN2_1, &p1h, &p1e);
+    forge rh: crystal = 0.0;
+    forge rl: crystal = 0.0;
+    _m_dd_add(xh, xl, -p1h, -p1e, &rh, &rl);
+    forge p2h: crystal = 0.0;
+    forge p2e: crystal = 0.0;
+    _m_two_prod(kf, M_LN2_2, &p2h, &p2e);
+    _m_dd_add(rh, rl, -p2h, -p2e, &rh, &rl);
+    _m_dd_add(rh, rl, -(kf * M_LN2_3), 0.0, &rh, &rl);
+    // exp(r) por Horner: e = 1 + r*e/n, de n = N ate 1
+    forge ch: crystal = 1.0;
+    forge cl: crystal = 0.0;
+    forge n: stone = 27;
+    while (n >= 1) {
+        forge mh: crystal = 0.0;
+        forge ml: crystal = 0.0;
+        _m_dd_mul(rh, rl, ch, cl, &mh, &ml);
+        _m_dd_div_d(mh, ml, n as crystal, &mh, &ml);
+        _m_dd_add(1.0, 0.0, mh, ml, &ch, &cl);
+        n = n - 1;
+    }
+    fracture {
+        *k = kf as stone;
+        *eh = ch;
+        *el = cl;
+    }
+}
+
+vein exp(x: crystal) -> crystal {
+    if (x != x) { return x; }
+    if (x > 709.8) { return _m_inf(); }
+    if (x < -745.2) { return 0.0; }
+    if (x == 0.0) { return 1.0; }
+    forge k: stone = 0;
+    forge eh: crystal = 0.0;
+    forge el: crystal = 0.0;
+    _m_exp_parts(x, 0.0, &k, &eh, &el);
+    return _m_scale(eh, k);
+}
+
+// ---------------------------------------------------------------- log
+// log(m) em dd para m > 0 normal finito, com x = m * 2^e (e de saida). Entrada: x > 0.
+vein _m_log_dd(x: crystal, e: *stone, rh: *crystal, rl: *crystal) -> void {
+    forge xx: crystal = x;
+    forge off: stone = 0;
+    forge bits: stone = 0;
+    forge xb: *stone = &xx as *stone;
+    fracture { bits = *xb; }
+    if (((bits >> 52) & 2047) == 0) {
+        // subnormal: escala para normal
+        xx = xx * _m_pow2(64);
+        off = -64;
+    }
+    fracture { bits = *xb; }
+    forge ex: stone = ((bits >> 52) & 2047) - 1023;
+    // m = xx / 2^ex em [1, 2); depois, se m > sqrt(2), m/2 e e+1
+    forge m: crystal = _m_scale(xx, -ex);
+    if (m > 1.4142135623730951) {
+        m = m * 0.5;
+        ex = ex + 1;
+    }
+    // s = (m-1)/(m+1) em dd
+    forge mmh: crystal = 0.0;
+    forge mml: crystal = 0.0;
+    _m_two_sum(m, -1.0, &mmh, &mml);
+    forge mph: crystal = 0.0;
+    forge mpl: crystal = 0.0;
+    _m_two_sum(m, 1.0, &mph, &mpl);
+    forge sh: crystal = 0.0;
+    forge sl: crystal = 0.0;
+    _m_dd_div(mmh, mml, mph, mpl, &sh, &sl);
+    // log(m) = 2 * s * P(t), t = s^2, P = sum t^i/(2i+1)
+    forge th: crystal = 0.0;
+    forge tl: crystal = 0.0;
+    _m_dd_mul(sh, sl, sh, sl, &th, &tl);
+    forge ph: crystal = 0.0;
+    forge pl: crystal = 0.0;
+    forge i: stone = 23;
+    while (i >= 0) {
+        // P = P*t + 1/(2i+1)
+        forge qh: crystal = 0.0;
+        forge ql: crystal = 0.0;
+        _m_dd_mul(ph, pl, th, tl, &qh, &ql);
+        forge cdh: crystal = 0.0;
+        forge cdl: crystal = 0.0;
+        _m_dd_div_d(1.0, 0.0, (2 * i + 1) as crystal, &cdh, &cdl);
+        _m_dd_add(qh, ql, cdh, cdl, &ph, &pl);
+        i = i - 1;
+    }
+    forge lh: crystal = 0.0;
+    forge ll: crystal = 0.0;
+    _m_dd_mul(sh, sl, ph, pl, &lh, &ll);
+    lh = lh * 2.0;
+    ll = ll * 2.0;
+    // e * ln2 (dd): cada parte e exata
+    forge eh1: crystal = 0.0;
+    forge el1: crystal = 0.0;
+    _m_two_prod(ex as crystal, M_LN2_1, &eh1, &el1);
+    forge eh2: crystal = 0.0;
+    forge el2: crystal = 0.0;
+    _m_two_prod(ex as crystal, M_LN2_2, &eh2, &el2);
+    forge eh3: crystal = ex as crystal * M_LN2_3;
+    forge ah: crystal = 0.0;
+    forge al: crystal = 0.0;
+    _m_dd_add(eh1, el1, eh2, el2, &ah, &al);
+    _m_dd_add(ah, al, eh3, 0.0, &ah, &al);
+    _m_dd_add(ah, al, lh, ll, rh, rl);
+    fracture { *e = ex + off; }
+}
+
+vein log(x: crystal) -> crystal {
+    if (x != x) { return x; }
+    if (x < 0.0) { return _m_nan(); }
+    if (x == 0.0) { return -_m_inf(); }
+    if (x == 1.0) { return 0.0; }
+    if (x > 1.7976931348623157e308) { return x; }
+    forge e: stone = 0;
+    forge rh: crystal = 0.0;
+    forge rl: crystal = 0.0;
+    _m_log_dd(x, &e, &rh, &rl);
+    return rh + rl;
+}
+
+// ---------------------------------------------------------------- pow
+// x^y = exp(y * log x), com log em dd e o produto em dd
+vein pow(x: crystal, y: crystal) -> crystal {
+    if (y == 0.0) { return 1.0; }
+    if (x == 1.0) { return 1.0; }
+    if (x != x || y != y) { return x + y; }
+    forge neg: bool = false;
+    forge ax: crystal = x;
+    if (_m_signbit(x)) {
+        ax = -x;
+        // x negativo (ou -0.0): so vale com y inteiro; o sinal e o da paridade de y
+        if (y < 9007199254740992.0 && y > -9007199254740992.0) {
+            forge yi: stone = y as stone;
+            if ((yi as crystal) == y) {
+                if ((yi & 1) == 1) { neg = true; }
+            } else {
+                if (ax != 0.0) { return _m_nan(); }
+            }
+        } else {
+            if (ax != 0.0 && ax != 1.0) {
+                // |y| >= 2^53 e inteiro par: x^y e positivo
+            }
+        }
+    }
+    if (ax == 0.0) {
+        if (y < 0.0) {
+            if (neg) { return -_m_inf(); }
+            return _m_inf();
+        }
+        if (neg) { return -0.0; }
+        return 0.0;
+    }
+    if (ax == _m_inf()) {
+        if (y < 0.0) {
+            if (neg) { return -0.0; }
+            return 0.0;
+        }
+        if (neg) { return -_m_inf(); }
+        return _m_inf();
+    }
+    if (y == _m_inf() || y == -_m_inf()) {
+        if (ax == 1.0) { return 1.0; }
+        forge big: bool = ax > 1.0;
+        if ((y > 0.0) == big) { return _m_inf(); }
+        return 0.0;
+    }
+    forge e: stone = 0;
+    forge lh: crystal = 0.0;
+    forge ll: crystal = 0.0;
+    _m_log_dd(ax, &e, &lh, &ll);
+    // y * log(ax) em dd (o log ja traz o e*ln2)
+    forge th: crystal = 0.0;
+    forge tl: crystal = 0.0;
+    _m_dd_mul(lh, ll, y, 0.0, &th, &tl);
+    if (th > 709.9) {
+        if (neg) { return -_m_inf(); }
+        return _m_inf();
+    }
+    if (th < -745.3) {
+        if (neg) { return -0.0; }
+        return 0.0;
+    }
+    forge k: stone = 0;
+    forge eh: crystal = 0.0;
+    forge el: crystal = 0.0;
+    _m_exp_parts(th, tl, &k, &eh, &el);
+    forge r: crystal = _m_scale(eh, k);
+    if (neg) { return -r; }
+    return r;
+}
+
+// ---------------------------------------------------------------- seno, cosseno, tangente
+// x = q*(pi/2) + r (dd), q = k mod 4, com k = round(x * 2/pi)
+vein _m_trig_reduce(x: crystal, q: *stone, rh: *crystal, rl: *crystal) -> void {
+    forge kf: crystal = _m_round(x * M_INV_PIO2) as crystal;
+    forge p1h: crystal = 0.0;
+    forge p1e: crystal = 0.0;
+    _m_two_prod(kf, M_PIO2_1, &p1h, &p1e);
+    forge ah: crystal = 0.0;
+    forge al: crystal = 0.0;
+    _m_dd_add(x, 0.0, -p1h, -p1e, &ah, &al);
+    forge p2h: crystal = 0.0;
+    forge p2e: crystal = 0.0;
+    _m_two_prod(kf, M_PIO2_2, &p2h, &p2e);
+    _m_dd_add(ah, al, -p2h, -p2e, &ah, &al);
+    _m_dd_add(ah, al, -(kf * M_PIO2_3), 0.0, rh, rl);
+    forge k: stone = kf as stone;
+    fracture { *q = ((k % 4) + 4) % 4; }
+}
+
+// sin(r) e cos(r) em dd para |r| <= pi/4 (series de Taylor aninhada, 14 termos)
+vein _m_sincos_dd(rh: crystal, rl: crystal, sh: *crystal, sl: *crystal, ch: *crystal, cl: *crystal) -> void {
+    forge r2h: crystal = 0.0;
+    forge r2l: crystal = 0.0;
+    _m_dd_mul(rh, rl, rh, rl, &r2h, &r2l);
+    // seno: S = 1 - r2/((2n)(2n+1)) * S, de n = 14 ate 1; sin = r * S
+    forge shh: crystal = 1.0;
+    forge shl: crystal = 0.0;
+    forge chh: crystal = 1.0;
+    forge chl: crystal = 0.0;
+    forge n: stone = 14;
+    while (n >= 1) {
+        forge ah: crystal = 0.0;
+        forge al: crystal = 0.0;
+        forge qh: crystal = 0.0;
+        forge ql: crystal = 0.0;
+        _m_dd_div_d(r2h, r2l, ((2 * n) * (2 * n + 1)) as crystal, &ah, &al);
+        _m_dd_mul(ah, al, shh, shl, &qh, &ql);
+        _m_dd_add(1.0, 0.0, -qh, -ql, &shh, &shl);
+        // cosseno: C = 1 - r2/((2n-1)(2n)) * C
+        forge bh: crystal = 0.0;
+        forge bl: crystal = 0.0;
+        forge q2h: crystal = 0.0;
+        forge q2l: crystal = 0.0;
+        _m_dd_div_d(r2h, r2l, ((2 * n - 1) * (2 * n)) as crystal, &bh, &bl);
+        _m_dd_mul(bh, bl, chh, chl, &q2h, &q2l);
+        _m_dd_add(1.0, 0.0, -q2h, -q2l, &chh, &chl);
+        n = n - 1;
+    }
+    _m_dd_mul(rh, rl, shh, shl, sh, sl);
+    fracture {
+        *ch = chh;
+        *cl = chl;
+    }
+}
+
+// seno (sel 0) ou cosseno (sel 1) de x: sin = [s, c, -s, -c][q], cos = [c, -s, -c, s][q]
+vein _m_sin_q(x: crystal, sel: stone) -> crystal {
+    forge q: stone = 0;
+    forge rh: crystal = 0.0;
+    forge rl: crystal = 0.0;
+    _m_trig_reduce(x, &q, &rh, &rl);
+    forge sh: crystal = 0.0;
+    forge sl: crystal = 0.0;
+    forge ch: crystal = 0.0;
+    forge cl: crystal = 0.0;
+    _m_sincos_dd(rh, rl, &sh, &sl, &ch, &cl);
+    forge usa_s: bool = (sel == 0 && (q & 1) == 0) || (sel == 1 && (q & 1) == 1);
+    forge neg: bool = (sel == 0 && q >= 2) || (sel == 1 && q >= 1 && q <= 2);
+    forge vh: crystal = ch;
+    forge vl: crystal = cl;
+    if (usa_s) {
+        vh = sh;
+        vl = sl;
+    }
+    if (neg) { return -(vh + vl); }
+    return vh + vl;
+}
+
+vein sin(x: crystal) -> crystal {
+    if (x != x || x == _m_inf() || x == -_m_inf()) { return _m_nan(); }
+    if (x == 0.0) { return x; }
+    return _m_sin_q(x, 0);
+}
+
+vein cos(x: crystal) -> crystal {
+    if (x != x || x == _m_inf() || x == -_m_inf()) { return _m_nan(); }
+    return _m_sin_q(x, 1);
+}
+
+vein tan(x: crystal) -> crystal {
+    if (x != x || x == _m_inf() || x == -_m_inf()) { return _m_nan(); }
+    if (x == 0.0) { return x; }
+    forge q: stone = 0;
+    forge rh: crystal = 0.0;
+    forge rl: crystal = 0.0;
+    _m_trig_reduce(x, &q, &rh, &rl);
+    forge sh: crystal = 0.0;
+    forge sl: crystal = 0.0;
+    forge ch: crystal = 0.0;
+    forge cl: crystal = 0.0;
+    _m_sincos_dd(rh, rl, &sh, &sl, &ch, &cl);
+    // tan(x) = s/c para q par; -c/s para q impar
+    forge nh: crystal = sh;
+    forge nl: crystal = sl;
+    forge dh: crystal = ch;
+    forge dl: crystal = cl;
+    if ((q & 1) == 1) {
+        nh = ch; nl = cl; dh = -sh; dl = -sl;
+    }
+    forge qh: crystal = 0.0;
+    forge ql: crystal = 0.0;
+    _m_dd_div(nh, nl, dh, dl, &qh, &ql);
+    return qh + ql;
+}
+
+// ---------------------------------------------------------------- exp2, exp10, log2, log10, sincos
+// (o LLVM troca pow(2, x), pow(10, x), log(x)/log(2) etc. por estas chamadas)
+const M_LN10_1: crystal = 2.302585092994046;
+const M_LN10_2: crystal = -2.1707562233822494e-16;
+const M_LN10_3: crystal = -9.984262454465777e-33;
+
+// exp(x * c) com c = ln2 ou ln10 em dd (x * c exato com two_prod)
+vein _m_exp_scaled(x: crystal, c1: crystal, c2: crystal, c3: crystal, bound: crystal) -> crystal {
+    if (x != x) { return x; }
+    if (x > bound) { return _m_inf(); }
+    if (x < -bound - 90.0) { return 0.0; }
+    forge ph: crystal = 0.0;
+    forge pl: crystal = 0.0;
+    _m_two_prod(x, c1, &ph, &pl);
+    forge ql: crystal = pl + x * c2 + x * c3;
+    forge k: stone = 0;
+    forge eh: crystal = 0.0;
+    forge el: crystal = 0.0;
+    _m_exp_parts(ph, ql, &k, &eh, &el);
+    return _m_scale(eh, k);
+}
+
+vein exp2(x: crystal) -> crystal {
+    return _m_exp_scaled(x, M_LN2_1, M_LN2_2, M_LN2_3, 1024.0);
+}
+
+vein exp10(x: crystal) -> crystal {
+    return _m_exp_scaled(x, M_LN10_1, M_LN10_2, M_LN10_3, 309.0);
+}
+
+// log(x) / c em dd (c = ln2 ou ln10 dado em dd), arredondado uma vez
+vein _m_log_over(x: crystal, c1: crystal, c2: crystal, c3: crystal) -> crystal {
+    if (x != x) { return x; }
+    if (x < 0.0) { return _m_nan(); }
+    if (x == 0.0) { return -_m_inf(); }
+    if (x > 1.7976931348623157e308) { return x; }
+    if (x == 1.0) { return 0.0; }
+    forge e: stone = 0;
+    forge lh: crystal = 0.0;
+    forge ll: crystal = 0.0;
+    _m_log_dd(x, &e, &lh, &ll);
+    forge qh: crystal = 0.0;
+    forge ql: crystal = 0.0;
+    forge ch: crystal = c1;
+    forge cl: crystal = c2 + c3;
+    _m_dd_div(lh, ll, ch, cl, &qh, &ql);
+    return qh + ql;
+}
+
+vein log2(x: crystal) -> crystal {
+    return _m_log_over(x, M_LN2_1, M_LN2_2, M_LN2_3);
+}
+
+vein log10(x: crystal) -> crystal {
+    return _m_log_over(x, M_LN10_1, M_LN10_2, M_LN10_3);
+}
+
+// seno e cosseno juntos (o C: void sincos(x, *s, *c))
+vein sincos(x: crystal, s: *crystal, c: *crystal) -> void {
+    fracture {
+        *s = sin(x);
+        *c = cos(x);
+    }
+}
+
+// ---------------------------------------------------------------- variantes f32 e auxiliares
+vein expf(x: f32) -> f32 { return exp(x as crystal) as f32; }
+vein logf(x: f32) -> f32 { return log(x as crystal) as f32; }
+vein powf(x: f32, y: f32) -> f32 { return pow(x as crystal, y as crystal) as f32; }
+vein sinf(x: f32) -> f32 { return sin(x as crystal) as f32; }
+vein cosf(x: f32) -> f32 { return cos(x as crystal) as f32; }
+vein tanf(x: f32) -> f32 { return tan(x as crystal) as f32; }
+
+vein fabs(x: crystal) -> crystal {
+    if (x < 0.0 || x == 0.0) { return 0.0 - x; }
+    return x;
+}
+
+vein fmax(a: crystal, b: crystal) -> crystal {
+    if (a != a) { return b; }
+    if (b != b) { return a; }
+    if (a >= b) { return a; }
+    return b;
+}
+
+vein fmin(a: crystal, b: crystal) -> crystal {
+    if (a != a) { return b; }
+    if (b != b) { return a; }
+    if (a <= b) { return a; }
+    return b;
+}

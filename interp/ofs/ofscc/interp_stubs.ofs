@@ -1,0 +1,190 @@
+// Stubs do interpretador OFS para wasm32 (corte de llvmgen, FFI e quartz).
+// Anexado por interpreter.ofs. Nao usa llvmgen, clang nem dlopen/dlsym.
+//
+// Dois grupos:
+//   - ilay_*: layout C de monolith (puro OFS: offsets, tamanho, align). Copiado
+//     do llvmgen.ofs porque compute_layouts() roda em todo programa com
+//     monolith; cortar aqui quebraria OFS puro.
+//   - ilg_*: funcoes de geracao de codigo nativo, FFI e cristalizacao do
+//     llvmgen.ofs. Corpo = erro claro "nao suportado em wasm". Os caminhos que
+//     as chamam estao desligados por WASM_BUILD em interpreter.ofs.
+//   - wasm_dlsym / wasm_dlopen: nao ha dlopen/dlsym em wasm32; devolvem 0
+//     (simbolo ausente), e o registro de extern vein falha com a linha.
+
+// ── Layout de monolith (ilay_) ────────────────────────────────────────────
+
+forge _ilay_names: Array<obsidian> = [];
+forge _ilay_packed: Array<bool> = [];
+forge _ilay_align: Array<stone> = [];
+forge _ilay_ready: bool = false;
+
+vein ilay_type_storage_size(type_str: obsidian) -> stone {
+    if (ofs_str_char_at(type_str, 0) == 42) { return 8; }
+    if (ofs_str_eq(type_str, "u8") || ofs_str_eq(type_str, "i8")) { return 1; }
+    if (ofs_str_eq(type_str, "u16") || ofs_str_eq(type_str, "i16")) { return 2; }
+    if (ofs_str_eq(type_str, "u32") || ofs_str_eq(type_str, "i32") ||
+        ofs_str_eq(type_str, "bool") || ofs_str_eq(type_str, "bool1") ||
+        ofs_str_eq(type_str, "f32")) { return 4; }
+    return 8;
+}
+
+vein ilay_type_storage_align(type_str: obsidian) -> stone {
+    forge size = ilay_type_storage_size(type_str);
+    if (size > 8) { return 8; }
+    return size;
+}
+
+vein ilay_align_storage(offset: stone, align: stone) -> stone {
+    forge remainder = offset % align;
+    if (remainder == 0) { return offset; }
+    return offset + align - remainder;
+}
+
+vein ilay_struct_layout(field_types: Array<obsidian>, offsets: Array<stone>) -> stone {
+    forge offset = 0;
+    forge max_align = 1;
+    forge i = 0;
+    while (i < ofs_array_len(field_types)) {
+        forge field_t: obsidian = ofs_array_get(field_types, i);
+        forge field_align = ilay_type_storage_align(field_t);
+        offset = ilay_align_storage(offset, field_align);
+        ofs_array_push(offsets, offset);
+        offset = offset + ilay_type_storage_size(field_t);
+        if (field_align > max_align) { max_align = field_align; }
+        i++;
+    }
+    offset = ilay_align_storage(offset, max_align);
+    if (offset < 1) { return 1; }
+    return offset;
+}
+
+vein ilay_mono_layout_reset() -> void {
+    _ilay_names = [];
+    _ilay_packed = [];
+    _ilay_align = [];
+    _ilay_ready = false;
+}
+
+vein ilay_parse_int(s: obsidian) -> stone {
+    forge n = ofs_str_len(s);
+    forge v = 0;
+    forge i = 0;
+    while (i < n) {
+        forge c = ofs_str_char_at(s, i);
+        if (c >= 48 && c <= 57) { v = v * 10 + (c - 48); }
+        i++;
+    }
+    return v;
+}
+
+// layout explicito de monolith (`packed`, `align N`) a partir do AST
+vein ilay_ensure() -> void {
+    if (_ilay_ready) { return; }
+    _ilay_ready = true;
+    forge pi = 0;
+    while (pi < node_pool_len()) {
+        if (node_kind_of(pi) == NK_MONOLITH) {
+            forge pc3 = node_child(pi, 3);
+            if (pc3 >= 0) {
+                forge lv: obsidian = node_val_of(pc3);
+                if (ofs_str_eq(lv, "packed")) {
+                    ofs_array_push(_ilay_names, node_val_of(pi));
+                    ofs_array_push(_ilay_packed, true);
+                    ofs_array_push(_ilay_align, 1);
+                } else if (ofs_str_len(lv) > 6 && ofs_str_eq(ofs_str_substr(lv, 0, 6), "align:")) {
+                    forge av = ilay_parse_int(ofs_str_substr(lv, 6, ofs_str_len(lv) - 6));
+                    ofs_array_push(_ilay_names, node_val_of(pi));
+                    ofs_array_push(_ilay_packed, false);
+                    ofs_array_push(_ilay_align, av);
+                }
+            }
+        }
+        pi++;
+    }
+}
+
+vein ilay_mono_packed(name: obsidian) -> bool {
+    ilay_ensure();
+    forge k = 0;
+    while (k < ofs_array_len(_ilay_names)) {
+        if (ofs_str_eq(ofs_array_get(_ilay_names, k), name)) { return ofs_array_get(_ilay_packed, k); }
+        k++;
+    }
+    return false;
+}
+
+vein ilay_mono_align_req(name: obsidian) -> stone {
+    ilay_ensure();
+    forge k = 0;
+    while (k < ofs_array_len(_ilay_names)) {
+        if (ofs_str_eq(ofs_array_get(_ilay_names, k), name)) { return ofs_array_get(_ilay_align, k); }
+        k++;
+    }
+    return 0;
+}
+
+vein ilay_struct_layout_mono(owner: obsidian, field_types: Array<obsidian>, offsets: Array<stone>) -> stone {
+    if (ilay_mono_packed(owner)) {
+        forge poff = 0;
+        forge pj = 0;
+        while (pj < ofs_array_len(field_types)) {
+            forge pft: obsidian = ofs_array_get(field_types, pj);
+            ofs_array_push(offsets, poff);
+            poff = poff + ilay_type_storage_size(pft);
+            pj++;
+        }
+        if (poff < 1) { return 1; }
+        return poff;
+    }
+    forge req_al = ilay_mono_align_req(owner);
+    if (req_al <= 0) { return ilay_struct_layout(field_types, offsets); }
+    forge offset = 0;
+    forge max_align = 1;
+    forge i = 0;
+    while (i < ofs_array_len(field_types)) {
+        forge field_t: obsidian = ofs_array_get(field_types, i);
+        forge field_align = ilay_type_storage_align(field_t);
+        offset = ilay_align_storage(offset, field_align);
+        ofs_array_push(offsets, offset);
+        offset = offset + ilay_type_storage_size(field_t);
+        if (field_align > max_align) { max_align = field_align; }
+        i++;
+    }
+    if (req_al > max_align) { max_align = req_al; }
+    offset = ilay_align_storage(offset, max_align);
+    if (offset < 1) { return 1; }
+    return offset;
+}
+
+// ── Stubs do llvmgen (ilg_) ───────────────────────────────────────────────
+
+vein ilg_nao_suportado(nome: obsidian) -> void {
+    forge m = "ofs run: erro: " + nome + " nao suportado em wasm (sem geracao de codigo nativo, FFI nem cristalizacao)\n";
+    write(2, m, ofs_str_len(m));
+    exit(1);
+}
+
+vein ilg_cabi_arm() -> bool { ilg_nao_suportado("llvmgen.cabi_arm"); return false; }
+vein ilg_cabi_has_c(decl: stone) -> bool { ilg_nao_suportado("llvmgen.cabi_has_c"); return false; }
+vein ilg_cabi_parts(owner: obsidian) -> Array<obsidian> { ilg_nao_suportado("llvmgen.cabi_parts"); forge r: Array<obsidian> = []; return r; }
+vein ilg_cabi_plan(decl: stone) -> obsidian { ilg_nao_suportado("llvmgen.cabi_plan"); return ""; }
+vein ilg_cabi_ptype(decl: stone, j: stone) -> obsidian { ilg_nao_suportado("llvmgen.cabi_ptype"); return ""; }
+vein ilg_ffi_sig(nargs: stone, fmask: stone, retf: stone, vfixed: stone) -> stone { ilg_nao_suportado("llvmgen.ffi_sig"); return 0; }
+vein ilg_ffi_sig_supported(nargs: stone, fmask: stone, retf: stone, vfixed: stone) -> bool { ilg_nao_suportado("llvmgen.ffi_sig_supported"); return false; }
+vein ilg_variadic_fixed_count(name: obsidian) -> stone { ilg_nao_suportado("llvmgen.variadic_fixed_count"); return 0; }
+vein ilg_hy_fn_count() -> stone { ilg_nao_suportado("llvmgen.hy_fn_count"); return 0; }
+vein ilg_hy_fn_name(i: stone) -> obsidian { ilg_nao_suportado("llvmgen.hy_fn_name"); return ""; }
+vein ilg_hy_fn_node(i: stone) -> stone { ilg_nao_suportado("llvmgen.hy_fn_node"); return 0; }
+vein ilg_hy_glob_count() -> stone { ilg_nao_suportado("llvmgen.hy_glob_count"); return 0; }
+vein ilg_hy_glob_name(i: stone) -> obsidian { ilg_nao_suportado("llvmgen.hy_glob_name"); return ""; }
+vein ilg_hy_glob_type(i: stone) -> obsidian { ilg_nao_suportado("llvmgen.hy_glob_type"); return ""; }
+vein ilg_hy_generate(root_id: stone, roots: Array<obsidian>) -> void { ilg_nao_suportado("llvmgen.hy_generate"); }
+vein ilg_hy_osr_add(loop: stone, fid: stone, decls: Array<stone>) -> void { ilg_nao_suportado("llvmgen.hy_osr_add"); }
+vein ilg_hy_osr_reset(poll: bool) -> void { ilg_nao_suportado("llvmgen.hy_osr_reset"); }
+vein ilg_osr_decl_type(did: stone) -> obsidian { ilg_nao_suportado("llvmgen.osr_decl_type"); return ""; }
+vein ilg_set_target(target: obsidian) -> void { ilg_nao_suportado("llvmgen.set_target"); }
+
+// ── dlopen/dlsym (wasm32 nao tem carregamento dinamico) ───────────────────
+
+vein wasm_dlsym(h: stone, name: obsidian) -> stone { return 0; }
+vein wasm_dlopen(path: obsidian, flags: stone) -> stone { return 0; }

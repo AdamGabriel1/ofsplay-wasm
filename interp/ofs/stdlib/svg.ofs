@@ -1,0 +1,1215 @@
+// OFS Standard Library — SVG (icones simples)
+// Le SVG de icone (um desenho monocromatico: viewBox, path, rect, circle, ellipse, line,
+// polyline, polygon, g) e o rasteriza com o raster.ofs. Como os icones do icons.ofs, a cor
+// do desenho e a do pedido: o SVG so dita a forma e a opacidade (fill/stroke, fill-opacity,
+// stroke-opacity, opacity). Cada forma e rasterizada com antialiasing e unida por cobertura
+// maxima. Mascaras ficam em cache por (icone, tamanho).
+//
+// Suporte: path com M L H V C S Q T A Z (absolutos e relativos, comando implicito, numeros
+// colados); traco com cantos e pontas arredondados (capsulas); transform (translate, scale,
+// matrix, rotate); style="fill:...;stroke:..."; fill="none" e stroke="none"; herança de
+// <svg> e <g>. Ignorados: cores (tudo vira a cor pedida), gradientes, clip/mask, texto,
+// imagens e os blocos defs, metadata, title, desc, style e editores (Inkscape).
+//
+//   forge ic = svg.load(texto_do_svg)       // -1 se nao for SVG
+//   svg.draw(cv, ic, x, y, 24, 13421772)
+
+claim rift
+
+attach {F:raster.ofs}
+attach {F:hashmap.ofs}
+
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memset(dst: *stone, val: i32, size: stone) -> *stone
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_array_set(a: Array, index: stone, value: stone) -> void
+extern vein ofs_array_pop(a: Array) -> stone
+extern vein ofs_sqrt(v: crystal) -> crystal
+extern vein sin(x: crystal) -> crystal
+extern vein cos(x: crystal) -> crystal
+extern vein acos(x: crystal) -> crystal
+extern vein atan2(y: crystal, x: crystal) -> crystal
+
+namespace svg {
+    // Pontos e coordenadas: inteiros x1000 (stone). Subcaminhos: intervalo de pontos.
+    // Formas: um elemento = um intervalo de subcaminhos, com fill/stroke e opacidades.
+    // Icones: viewBox e intervalo de formas. Tudo em arrays paralelos (ver _ic_* e _sh_*).
+    forge _pt_x: Array<stone> = [];
+    forge _pt_y: Array<stone> = [];
+    forge _sp_p0: Array<stone> = [];
+    forge _sp_np: Array<stone> = [];
+    forge _sp_closed: Array<stone> = [];
+    forge _sh_sub0: Array<stone> = [];
+    forge _sh_nsub: Array<stone> = [];
+    forge _sh_fill: Array<stone> = [];     // 1 = preenche
+    forge _sh_fop: Array<stone> = [];      // opacidade do preenchimento (0..255)
+    forge _sh_stroke: Array<stone> = [];   // 1 = traca
+    forge _sh_sop: Array<stone> = [];      // opacidade do traco (0..255)
+    forge _sh_sw: Array<stone> = [];       // espessura x1000 (unidades do viewBox)
+    forge _ic_vx: Array<stone> = [];       // viewBox x1000
+    forge _ic_vy: Array<stone> = [];
+    forge _ic_vw: Array<stone> = [];
+    forge _ic_vh: Array<stone> = [];
+    forge _ic_sh0: Array<stone> = [];
+    forge _ic_nsh: Array<stone> = [];
+
+    // Fonte sendo lida (SVG ou o valor de um atributo) e cursor
+    forge _src: obsidian = "";
+    forge _n: stone = 0;
+    forge _p: stone = 0;
+
+    // Pilha de estado grafico por profundidade do XML
+    forge _st_fill: Array<stone> = [];
+    forge _st_fop: Array<stone> = [];
+    forge _st_stroke: Array<stone> = [];
+    forge _st_sop: Array<stone> = [];
+    forge _st_sw: Array<stone> = [];       // x1000
+    forge _st_gop: Array<stone> = [];      // opacidade do grupo x1000
+    forge _st_m: Array<stone> = [];        // matriz: 6 valores x1000 por nivel
+    // atributos do elemento corrente
+    forge _an: Array<obsidian> = [];
+    forge _av: Array<obsidian> = [];
+    // cabeca da path (cur. point e inicio do subcaminho, locais, crystal)
+    forge _cx: crystal = 0.0;
+    forge _cy: crystal = 0.0;
+    forge _sx: crystal = 0.0;
+    forge _sy: crystal = 0.0;
+    forge _sub_open: bool = false;
+    forge _lastc_x: crystal = 0.0;         // ponto de controle do ultimo C/S (reflexao)
+    forge _lastc_y: crystal = 0.0;
+    forge _lastq_x: crystal = 0.0;         // ponto de controle do ultimo Q/T
+    forge _lastq_y: crystal = 0.0;
+    forge _last_kind: stone = 0;           // 1 = C/S, 2 = Q/T, 0 = outro
+
+    // ── cache de mascaras ─────────────────────────────────────────────────
+    forge _cache: stone = -1;
+    forge _pool: *stone = null;
+    forge _pool_cap: stone = 0;
+    forge _pool_len: stone = 0;
+    forge _e_off: Array<stone> = [];
+    forge _e_size: Array<stone> = [];
+    forge _mask: *stone = null;
+    forge _tmp: *stone = null;
+    forge _buf_cap: stone = 0;
+
+    vein _r(v: crystal) -> stone {
+        if (v >= 0.0) { return (v + 0.5) as stone; }
+        return (v - 0.5) as stone;
+    }
+
+    vein _q(v: crystal) -> stone { return _r(v * 1000.0); }
+
+    vein _f(v: stone) -> crystal { return (v as crystal) / 1000.0; }
+
+    // ── leitura de caracteres do texto corrente ──────────────────────────
+    vein _ch(i: stone) -> stone {
+        if (i < 0 || i >= _n) { return -1; }
+        return ofs_str_char_at(_src, i);
+    }
+
+    vein _is_ws(c: stone) -> bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+    vein _is_digit(c: stone) -> bool { return c >= 48 && c <= 57; }
+    vein _is_alpha(c: stone) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+    vein _is_name(c: stone) -> bool {
+        return _is_alpha(c) || _is_digit(c) || c == 45 || c == 95 || c == 58 || c == 46;
+    }
+
+    vein _skip_ws() -> void {
+        while (_p < _n && _is_ws(_ch(_p))) { _p++; }
+    }
+
+    // separador entre numeros: espacos e virgulas
+    vein _skip_sep() -> void {
+        while (_p < _n && (_is_ws(_ch(_p)) || _ch(_p) == 44)) { _p++; }
+    }
+
+    // o proximo caractere (depois de separadores) comeca um numero?
+    vein _num_next() -> bool {
+        _skip_sep();
+        forge c = _ch(_p);
+        return _is_digit(c) || c == 45 || c == 43 || c == 46;
+    }
+
+    // Numero no cursor (sem separadores antes). "1.5.5" sao dois numeros; "1e-3" e aceito.
+    vein _num() -> crystal {
+        _skip_sep();
+        forge neg = false;
+        forge c = _ch(_p);
+        if (c == 45 || c == 43) {
+            neg = c == 45;
+            _p++;
+        }
+        forge v: crystal = 0.0;
+        while (_is_digit(_ch(_p))) {
+            v = v * 10.0 + ((_ch(_p) - 48) as crystal);
+            _p++;
+        }
+        if (_ch(_p) == 46) {
+            _p++;
+            forge sc: crystal = 0.1;
+            while (_is_digit(_ch(_p))) {
+                v = v + ((_ch(_p) - 48) as crystal) * sc;
+                sc = sc / 10.0;
+                _p++;
+            }
+        }
+        if (_ch(_p) == 101 || _ch(_p) == 69) {
+            forge save = _p;
+            _p++;
+            forge eneg = false;
+            if (_ch(_p) == 45 || _ch(_p) == 43) {
+                eneg = _ch(_p) == 45;
+                _p++;
+            }
+            if (_is_digit(_ch(_p))) {
+                forge ex: stone = 0;
+                while (_is_digit(_ch(_p))) {
+                    ex = ex * 10 + (_ch(_p) - 48);
+                    _p++;
+                }
+                forge k = 0;
+                while (k < ex) {
+                    if (eneg) { v = v / 10.0; } else { v = v * 10.0; }
+                    k++;
+                }
+            } else {
+                _p = save;
+            }
+        }
+        if (neg) { return 0.0 - v; }
+        return v;
+    }
+
+    // Numero de um atributo (texto inteiro); unidades (px, pt...) sao ignoradas.
+    vein _num_of(s: obsidian) -> crystal {
+        forge save_src = _src;
+        forge save_n = _n;
+        forge save_p = _p;
+        _src = s;
+        _n = ofs_str_len(s);
+        _p = 0;
+        forge v = _num();
+        _src = save_src;
+        _n = save_n;
+        _p = save_p;
+        return v;
+    }
+
+    // ── atributos do elemento ────────────────────────────────────────────
+    vein _attr_set(name: obsidian, val: obsidian) -> void {
+        ofs_array_push(_an, name);
+        ofs_array_push(_av, val);
+    }
+
+    // valor de key dentro de uma declaracao style="a:b;c:d" ("" se nao houver)
+    vein _style_get(style: obsidian, key: obsidian) -> obsidian {
+        forge n = ofs_str_len(style);
+        forge kl = ofs_str_len(key);
+        forge i = 0;
+        while (i < n) {
+            // chave ate ':'
+            forge st = i;
+            while (i < n && ofs_str_char_at(style, i) != 58) { i++; }
+            forge name = ofs_str_substr(style, st, i - st);
+            i++;
+            forge vs = i;
+            while (i < n && ofs_str_char_at(style, i) != 59) { i++; }
+            forge val = ofs_str_substr(style, vs, i - vs);
+            i++;
+            // tira espacos da chave e do valor
+            forge nn = ofs_str_len(name);
+            forge a = 0;
+            while (a < nn && _is_ws(ofs_str_char_at(name, a))) { a++; }
+            forge b = nn;
+            while (b > a && _is_ws(ofs_str_char_at(name, b - 1))) { b--; }
+            forge trimmed = ofs_str_substr(name, a, b - a);
+            if (ofs_str_eq(trimmed, key)) {
+                forge vn = ofs_str_len(val);
+                forge va = 0;
+                while (va < vn && _is_ws(ofs_str_char_at(val, va))) { va++; }
+                forge vb = vn;
+                while (vb > va && _is_ws(ofs_str_char_at(val, vb - 1))) { vb--; }
+                return ofs_str_substr(val, va, vb - va);
+            }
+        }
+        return "";
+    }
+
+    // atributo do elemento corrente: style tem prioridade sobre o atributo de apresentacao
+    vein _get(key: obsidian) -> obsidian {
+        forge st = "";
+        forge i = 0;
+        while (i < ofs_array_len(_an)) {
+            if (ofs_str_eq(ofs_array_get(_an, i), "style")) { st = ofs_array_get(_av, i); }
+            i++;
+        }
+        forge s = _style_get(st, key);
+        if (ofs_str_len(s) > 0) { return s; }
+        i = 0;
+        while (i < ofs_array_len(_an)) {
+            if (ofs_str_eq(ofs_array_get(_an, i), key)) { return ofs_array_get(_av, i); }
+            i++;
+        }
+        return "";
+    }
+
+    // pintura: "none" e url(...) nao pintam; qualquer cor pinta (o tom vem do pedido)
+    vein _paint(v: obsidian, herdado: stone) -> stone {
+        if (ofs_str_len(v) == 0) { return herdado; }
+        if (ofs_str_eq(v, "none") || ofs_str_eq(v, "transparent")) { return 0; }
+        if (ofs_str_len(v) > 3 && ofs_str_eq(ofs_str_substr(v, 0, 4), "url(")) { return 0; }
+        return 1;
+    }
+
+    // ── matriz (x1000) ───────────────────────────────────────────────────
+    forge _pt_out_x: crystal = 0.0;
+    forge _pt_out_y: crystal = 0.0;
+    vein _m_get(level: stone, k: stone) -> stone {
+        return ofs_array_get(_st_m, level * 6 + k);
+    }
+
+    vein _m_set(level: stone, k: stone, v: stone) -> void {
+        ofs_array_set(_st_m, level * 6 + k, v);
+    }
+
+    // ponto local -> viewBox, com a matriz do nivel
+    vein _tx(level: stone, x: crystal, y: crystal) -> void {
+        forge a = _f(_m_get(level, 0));
+        forge b = _f(_m_get(level, 1));
+        forge c = _f(_m_get(level, 2));
+        forge d = _f(_m_get(level, 3));
+        forge e = _f(_m_get(level, 4));
+        forge f = _f(_m_get(level, 5));
+        _pt_out_x = a * x + c * y + e;
+        _pt_out_y = b * x + d * y + f;
+    }
+
+    // compoe a matriz do nivel com o transform do elemento (dentro: primeiro o do elemento)
+    vein _xform_apply(level: stone, s: obsidian) -> void {
+        forge save_src = _src;
+        forge save_n = _n;
+        forge save_p = _p;
+        _src = s;
+        _n = ofs_str_len(s);
+        _p = 0;
+        forge a: crystal = _f(_m_get(level, 0));
+        forge b: crystal = _f(_m_get(level, 1));
+        forge c: crystal = _f(_m_get(level, 2));
+        forge d: crystal = _f(_m_get(level, 3));
+        forge e: crystal = _f(_m_get(level, 4));
+        forge f: crystal = _f(_m_get(level, 5));
+        while (_p < _n) {
+            _skip_sep();
+            if (_p >= _n) { break; }
+            forge st = _p;
+            while (_p < _n && _is_alpha(_ch(_p))) { _p++; }
+            forge fname = ofs_str_substr(_src, st, _p - st);
+            _skip_ws();
+            if (_ch(_p) != 40) { break; }
+            _p++;
+            forge tmp: Array<stone> = [];
+            while (_p < _n && _ch(_p) != 41) {
+                _skip_sep();
+                if (_ch(_p) == 41) { break; }
+                forge v = _num();
+                ofs_array_push(tmp, _q(v));
+                _skip_sep();
+            }
+            _p++;
+            forge ca: crystal = 1.0;
+            forge cb: crystal = 0.0;
+            forge cc: crystal = 0.0;
+            forge cd: crystal = 1.0;
+            forge ce: crystal = 0.0;
+            forge cf: crystal = 0.0;
+            if (ofs_str_eq(fname, "translate")) {
+                ce = _f(ofs_array_get(tmp, 0));
+                if (ofs_array_len(tmp) > 1) { cf = _f(ofs_array_get(tmp, 1)); }
+            } else if (ofs_str_eq(fname, "scale")) {
+                ca = _f(ofs_array_get(tmp, 0));
+                cd = ca;
+                if (ofs_array_len(tmp) > 1) { cd = _f(ofs_array_get(tmp, 1)); }
+            } else if (ofs_str_eq(fname, "matrix") && ofs_array_len(tmp) >= 6) {
+                ca = _f(ofs_array_get(tmp, 0));
+                cb = _f(ofs_array_get(tmp, 1));
+                cc = _f(ofs_array_get(tmp, 2));
+                cd = _f(ofs_array_get(tmp, 3));
+                ce = _f(ofs_array_get(tmp, 4));
+                cf = _f(ofs_array_get(tmp, 5));
+            } else if (ofs_str_eq(fname, "rotate")) {
+                forge ang = _f(ofs_array_get(tmp, 0)) * 3.14159265358979 / 180.0;
+                ca = cos(ang);
+                cb = sin(ang);
+                cc = 0.0 - sin(ang);
+                cd = cos(ang);
+            } else {
+                continue;
+            }
+            // M = M_nivel * T (T aplicado primeiro)
+            forge na = a * ca + c * cb;
+            forge nb = b * ca + d * cb;
+            forge nc = a * cc + c * cd;
+            forge nd = b * cc + d * cd;
+            forge ne = a * ce + c * cf + e;
+            forge nf = b * ce + d * cf + f;
+            a = na;
+            b = nb;
+            c = nc;
+            d = nd;
+            e = ne;
+            f = nf;
+        }
+        _m_set(level, 0, _q(a));
+        _m_set(level, 1, _q(b));
+        _m_set(level, 2, _q(c));
+        _m_set(level, 3, _q(d));
+        _m_set(level, 4, _q(e));
+        _m_set(level, 5, _q(f));
+        _src = save_src;
+        _n = save_n;
+        _p = save_p;
+    }
+
+    // ── subcaminhos e formas ──────────────────────────────────────────────
+    vein _start_sub() -> void {
+        ofs_array_push(_sp_p0, ofs_array_len(_pt_x));
+        ofs_array_push(_sp_np, 0);
+        ofs_array_push(_sp_closed, 0);
+        _sub_open = true;
+    }
+
+    // adiciona o ponto local (x, y), transformado pela matriz do nivel
+    vein _add_pt(level: stone, x: crystal, y: crystal) -> void {
+        _tx(level, x, y);
+        ofs_array_push(_pt_x, _q(_pt_out_x));
+        ofs_array_push(_pt_y, _q(_pt_out_y));
+        forge last = ofs_array_len(_sp_np) - 1;
+        ofs_array_set(_sp_np, last, ofs_array_get(_sp_np, last) + 1);
+    }
+
+    vein _move_to(level: stone, x: crystal, y: crystal) -> void {
+        _start_sub();
+        _add_pt(level, x, y);
+        _cx = x;
+        _cy = y;
+        _sx = x;
+        _sy = y;
+    }
+
+    vein _line_to(level: stone, x: crystal, y: crystal) -> void {
+        if (!_sub_open) { _start_sub(); _add_pt(level, _cx, _cy); }
+        _add_pt(level, x, y);
+        _cx = x;
+        _cy = y;
+    }
+
+    // cubica (local) a partir do ponto corrente, em 12 segmentos
+    vein _cubic_to(level: stone, c1x: crystal, c1y: crystal, c2x: crystal, c2y: crystal, x: crystal, y: crystal) -> void {
+        if (!_sub_open) { _start_sub(); _add_pt(level, _cx, _cy); }
+        forge x0 = _cx;
+        forge y0 = _cy;
+        forge i = 1;
+        while (i <= 12) {
+            forge t = (i as crystal) / 12.0;
+            forge mt = 1.0 - t;
+            forge a = mt * mt * mt;
+            forge b = 3.0 * mt * mt * t;
+            forge c = 3.0 * mt * t * t;
+            forge d = t * t * t;
+            _add_pt(level, a * x0 + b * c1x + c * c2x + d * x, a * y0 + b * c1y + c * c2y + d * y);
+            i++;
+        }
+        _cx = x;
+        _cy = y;
+    }
+
+    vein _quad_to(level: stone, qx: crystal, qy: crystal, x: crystal, y: crystal) -> void {
+        forge x0 = _cx;
+        forge y0 = _cy;
+        _cubic_to(level, x0 + 2.0 / 3.0 * (qx - x0), y0 + 2.0 / 3.0 * (qy - y0), x + 2.0 / 3.0 * (qx - x), y + 2.0 / 3.0 * (qy - y), x, y);
+    }
+
+    vein _angle(ux: crystal, uy: crystal, vx: crystal, vy: crystal) -> crystal {
+        return atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+    }
+
+    // arco SVG (endpoint) ate (x, y), em segmentos de ~11 graus
+    vein _arc_to(level: stone, rx0: crystal, ry0: crystal, rot: crystal, fa: bool, flg_s: bool, x: crystal, y: crystal) -> void {
+        forge x1 = _cx;
+        forge y1 = _cy;
+        if (x1 == x && y1 == y) { return; }
+        forge rx = rx0;
+        forge ry = ry0;
+        if (rx < 0.0) { rx = 0.0 - rx; }
+        if (ry < 0.0) { ry = 0.0 - ry; }
+        if (rx == 0.0 || ry == 0.0) {
+            _line_to(level, x, y);
+            return;
+        }
+        forge phi = rot * 3.14159265358979 / 180.0;
+        forge cphi = cos(phi);
+        forge sphi = sin(phi);
+        forge dx2 = (x1 - x) / 2.0;
+        forge dy2 = (y1 - y) / 2.0;
+        forge x1p = cphi * dx2 + sphi * dy2;
+        forge y1p = 0.0 - sphi * dx2 + cphi * dy2;
+        forge lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+        if (lam > 1.0) {
+            rx = rx * ofs_sqrt(lam);
+            ry = ry * ofs_sqrt(lam);
+        }
+        forge num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+        forge den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+        forge coef: crystal = 0.0;
+        if (den > 0.0 && num > 0.0) { coef = ofs_sqrt(num / den); }
+        if (fa == flg_s) { coef = 0.0 - coef; }
+        forge cxp = coef * rx * y1p / ry;
+        forge cyp = 0.0 - coef * ry * x1p / rx;
+        forge ccx = cphi * cxp - sphi * cyp + (x1 + x) / 2.0;
+        forge ccy = sphi * cxp + cphi * cyp + (y1 + y) / 2.0;
+        forge ux = (x1p - cxp) / rx;
+        forge uy = (y1p - cyp) / ry;
+        forge vx = (0.0 - x1p - cxp) / rx;
+        forge vy = (0.0 - y1p - cyp) / ry;
+        forge th1 = _angle(1.0, 0.0, ux, uy);
+        forge dth = _angle(ux, uy, vx, vy);
+        forge two_pi = 6.28318530717959;
+        if (!flg_s && dth > 0.0) { dth = dth - two_pi; }
+        if (flg_s && dth < 0.0) { dth = dth + two_pi; }
+        forge adth = dth;
+        if (adth < 0.0) { adth = 0.0 - adth; }
+        forge steps = adth / 0.2;
+        forge nst = steps as stone;
+        if ((nst as crystal) < steps) { nst++; }
+        if (nst < 2) { nst = 2; }
+        if (nst > 64) { nst = 64; }
+        forge k = 1;
+        while (k <= nst) {
+            forge th = th1 + dth * ((k as crystal) / (nst as crystal));
+            forge ex = ccx + rx * cos(th) * cphi - ry * sin(th) * sphi;
+            forge ey = ccy + rx * cos(th) * sphi + ry * sin(th) * cphi;
+            if (!_sub_open) { _start_sub(); _add_pt(level, _cx, _cy); }
+            _add_pt(level, ex, ey);
+            k++;
+        }
+        _cx = x;
+        _cy = y;
+    }
+
+    // Le o atributo d (path) do cursor de _src ate o fim da string.
+    vein _path_data(level: stone, d: obsidian) -> void {
+        forge save_src = _src;
+        forge save_n = _n;
+        forge save_p = _p;
+        _src = d;
+        _n = ofs_str_len(d);
+        _p = 0;
+        _sub_open = false;
+        _cx = 0.0;
+        _cy = 0.0;
+        _sx = 0.0;
+        _sy = 0.0;
+        _last_kind = 0;
+        forge cmd: stone = 0;
+        while (true) {
+            _skip_sep();
+            if (_p >= _n) { break; }
+            forge c = _ch(_p);
+            if (_is_alpha(c)) {
+                cmd = c;
+                _p++;
+            } else if (!(_is_digit(c) || c == 45 || c == 43 || c == 46)) {
+                _p++;
+                continue;
+            }
+            forge rel = cmd >= 97 && cmd <= 122;
+            forge up = cmd;
+            if (rel) { up = cmd - 32; }
+            forge ox = _cx;
+            forge oy = _cy;
+            if (up == 90) {
+                // Z: fecha o subcaminho; o proximo comando parte do inicio
+                if (_sub_open) {
+                    forge zl = ofs_array_len(_sp_closed) - 1;
+                    ofs_array_set(_sp_closed, zl, 1);
+                    _sub_open = false;
+                }
+                _cx = _sx;
+                _cy = _sy;
+                _last_kind = 0;
+                cmd = 0;
+                continue;
+            }
+            if (up == 77) {
+                // M: o primeiro par move; pares seguintes sao L
+                forge mx = _num();
+                forge my = _num();
+                if (rel) { mx = mx + ox; my = my + oy; }
+                _move_to(level, mx, my);
+                cmd = 76;
+                if (rel) { cmd = 108; }
+                _last_kind = 0;
+            } else if (up == 76) {
+                forge lx = _num();
+                forge ly = _num();
+                if (rel) { lx = lx + ox; ly = ly + oy; }
+                _line_to(level, lx, ly);
+                _last_kind = 0;
+            } else if (up == 72) {
+                forge hx = _num();
+                if (rel) { hx = hx + ox; }
+                _line_to(level, hx, oy);
+                _last_kind = 0;
+            } else if (up == 86) {
+                forge vy2 = _num();
+                if (rel) { vy2 = vy2 + oy; }
+                _line_to(level, ox, vy2);
+                _last_kind = 0;
+            } else if (up == 67) {
+                forge c1x = _num();
+                forge c1y = _num();
+                forge c2x = _num();
+                forge c2y = _num();
+                forge ex = _num();
+                forge ey = _num();
+                if (rel) {
+                    c1x = c1x + ox; c1y = c1y + oy; c2x = c2x + ox; c2y = c2y + oy; ex = ex + ox; ey = ey + oy;
+                }
+                _cubic_to(level, c1x, c1y, c2x, c2y, ex, ey);
+                _lastc_x = c2x;
+                _lastc_y = c2y;
+                _last_kind = 1;
+            } else if (up == 83) {
+                forge s2x = _num();
+                forge s2y = _num();
+                forge sex = _num();
+                forge sey = _num();
+                if (rel) { s2x = s2x + ox; s2y = s2y + oy; sex = sex + ox; sey = sey + oy; }
+                forge s1x = ox;
+                forge s1y = oy;
+                if (_last_kind == 1) {
+                    s1x = 2.0 * ox - _lastc_x;
+                    s1y = 2.0 * oy - _lastc_y;
+                }
+                _cubic_to(level, s1x, s1y, s2x, s2y, sex, sey);
+                _lastc_x = s2x;
+                _lastc_y = s2y;
+                _last_kind = 1;
+            } else if (up == 81) {
+                forge qx = _num();
+                forge qy = _num();
+                forge qex = _num();
+                forge qey = _num();
+                if (rel) { qx = qx + ox; qy = qy + oy; qex = qex + ox; qey = qey + oy; }
+                _quad_to(level, qx, qy, qex, qey);
+                _lastq_x = qx;
+                _lastq_y = qy;
+                _last_kind = 2;
+            } else if (up == 84) {
+                forge tex = _num();
+                forge tey = _num();
+                if (rel) { tex = tex + ox; tey = tey + oy; }
+                forge tqx = ox;
+                forge tqy = oy;
+                if (_last_kind == 2) {
+                    tqx = 2.0 * ox - _lastq_x;
+                    tqy = 2.0 * oy - _lastq_y;
+                }
+                _quad_to(level, tqx, tqy, tex, tey);
+                _lastq_x = tqx;
+                _lastq_y = tqy;
+                _last_kind = 2;
+            } else if (up == 65) {
+                forge arx = _num();
+                forge ary = _num();
+                forge arot = _num();
+                _skip_sep();
+                forge fa = _ch(_p) == 49;
+                _p++;
+                _skip_sep();
+                forge flg_s = _ch(_p) == 49;
+                _p++;
+                forge aex = _num();
+                forge aey = _num();
+                if (rel) { aex = aex + ox; aey = aey + oy; }
+                _arc_to(level, arx, ary, arot, fa, flg_s, aex, aey);
+                _last_kind = 0;
+            } else {
+                // comando desconhecido: pula
+                _p++;
+                continue;
+            }
+        }
+        _src = save_src;
+        _n = save_n;
+        _p = save_p;
+    }
+
+    // shape de um elemento (subcaminhos a partir de sub0)
+    vein _shape(sub0: stone, level: stone, fill_on: stone, stroke_on: stone, op: stone, gop: stone) -> void {
+        forge nsub = ofs_array_len(_sp_p0) - sub0;
+        if (nsub <= 0) { return; }
+        // opacidades do estado (x1000) e do grupo (x1000) viram 0..255
+        forge ffo = (ofs_array_get(_st_fop, level) * gop * 255) / 1000000;
+        forge sso = (ofs_array_get(_st_sop, level) * gop * 255) / 1000000;
+        if (ffo < 0) { ffo = 0; }
+        if (sso < 0) { sso = 0; }
+        if (ffo > 255) { ffo = 255; }
+        if (sso > 255) { sso = 255; }
+        ofs_array_push(_sh_sub0, sub0);
+        ofs_array_push(_sh_nsub, nsub);
+        ofs_array_push(_sh_fill, fill_on);
+        ofs_array_push(_sh_fop, ffo);
+        ofs_array_push(_sh_stroke, stroke_on);
+        ofs_array_push(_sh_sop, sso);
+        ofs_array_push(_sh_sw, ofs_array_get(_st_sw, level));
+    }
+
+    // Estado do elemento: copia o nivel pai para o nivel novo e aplica os atributos de apresentacao.
+    vein _enter(level: stone) -> void {
+        forge parent = level - 1;
+        ofs_array_set(_st_fill, level, ofs_array_get(_st_fill, parent));
+        ofs_array_set(_st_fop, level, ofs_array_get(_st_fop, parent));
+        ofs_array_set(_st_stroke, level, ofs_array_get(_st_stroke, parent));
+        ofs_array_set(_st_sop, level, ofs_array_get(_st_sop, parent));
+        ofs_array_set(_st_sw, level, ofs_array_get(_st_sw, parent));
+        ofs_array_set(_st_gop, level, ofs_array_get(_st_gop, parent));
+        forge k = 0;
+        while (k < 6) {
+            ofs_array_set(_st_m, level * 6 + k, ofs_array_get(_st_m, parent * 6 + k));
+            k++;
+        }
+        forge fv = _get("fill");
+        if (ofs_str_len(fv) > 0) { ofs_array_set(_st_fill, level, _paint(fv, 1)); }
+        forge sv = _get("stroke");
+        if (ofs_str_len(sv) > 0) { ofs_array_set(_st_stroke, level, _paint(sv, 0)); }
+        forge fo = _get("fill-opacity");
+        if (ofs_str_len(fo) > 0) { ofs_array_set(_st_fop, level, _r(_num_of(fo) * 1000.0)); }
+        forge so = _get("stroke-opacity");
+        if (ofs_str_len(so) > 0) { ofs_array_set(_st_sop, level, _r(_num_of(so) * 1000.0)); }
+        forge sw = _get("stroke-width");
+        if (ofs_str_len(sw) > 0) { ofs_array_set(_st_sw, level, _q(_num_of(sw))); }
+        forge op = _get("opacity");
+        if (ofs_str_len(op) > 0) {
+            forge gv = ofs_array_get(_st_gop, parent) * _r(_num_of(op) * 1000.0) / 1000;
+            ofs_array_set(_st_gop, level, gv);
+        }
+        forge tr = _get("transform");
+        if (ofs_str_len(tr) > 0) { _xform_apply(level, tr); }
+    }
+
+    // elemento de forma: path, rect, circle, ellipse, line, polyline, polygon
+    vein _shape_element(name: obsidian, level: stone) -> void {
+        forge sub0 = ofs_array_len(_sp_p0);
+        forge lv = level;
+        if (ofs_str_eq(name, "path")) {
+            _path_data(lv, _get("d"));
+        } else if (ofs_str_eq(name, "rect")) {
+            forge x = _num_of(_get("x"));
+            forge y = _num_of(_get("y"));
+            forge w = _num_of(_get("width"));
+            forge h = _num_of(_get("height"));
+            forge rx = _num_of(_get("rx"));
+            forge ry = _num_of(_get("ry"));
+            if (ofs_str_len(_get("ry")) == 0) { ry = rx; }
+            if (ofs_str_len(_get("rx")) == 0) { rx = ry; }
+            if (w <= 0.0 || h <= 0.0) { return; }
+            if (rx > w / 2.0) { rx = w / 2.0; }
+            if (ry > h / 2.0) { ry = h / 2.0; }
+            if (rx <= 0.0 || ry <= 0.0) {
+                _move_to(lv, x, y);
+                _line_to(lv, x + w, y);
+                _line_to(lv, x + w, y + h);
+                _line_to(lv, x, y + h);
+            } else {
+                _move_to(lv, x + rx, y);
+                _line_to(lv, x + w - rx, y);
+                _arc_to(lv, rx, ry, 0.0, false, true, x + w, y + ry);
+                _line_to(lv, x + w, y + h - ry);
+                _arc_to(lv, rx, ry, 0.0, false, true, x + w - rx, y + h);
+                _line_to(lv, x + rx, y + h);
+                _arc_to(lv, rx, ry, 0.0, false, true, x, y + h - ry);
+                _line_to(lv, x, y + ry);
+                _arc_to(lv, rx, ry, 0.0, false, true, x + rx, y);
+            }
+            _sp_closed_last();
+        } else if (ofs_str_eq(name, "circle") || ofs_str_eq(name, "ellipse")) {
+            forge ccx = _num_of(_get("cx"));
+            forge ccy = _num_of(_get("cy"));
+            forge er = _num_of(_get("r"));
+            forge erx = er;
+            forge ery = er;
+            if (ofs_str_eq(name, "ellipse")) {
+                erx = _num_of(_get("rx"));
+                ery = _num_of(_get("ry"));
+            }
+            if (erx <= 0.0 || ery <= 0.0) { return; }
+            _move_to(lv, ccx + erx, ccy);
+            _arc_to(lv, erx, ery, 0.0, false, true, ccx, ccy + ery);
+            _arc_to(lv, erx, ery, 0.0, false, true, ccx - erx, ccy);
+            _arc_to(lv, erx, ery, 0.0, false, true, ccx, ccy - ery);
+            _arc_to(lv, erx, ery, 0.0, false, true, ccx + erx, ccy);
+            _sp_closed_last();
+        } else if (ofs_str_eq(name, "line")) {
+            _move_to(lv, _num_of(_get("x1")), _num_of(_get("y1")));
+            _line_to(lv, _num_of(_get("x2")), _num_of(_get("y2")));
+        } else if (ofs_str_eq(name, "polyline") || ofs_str_eq(name, "polygon")) {
+            forge pts = _get("points");
+            forge save_src = _src;
+            forge save_n = _n;
+            forge save_p = _p;
+            _src = pts;
+            _n = ofs_str_len(pts);
+            _p = 0;
+            forge first = true;
+            while (_p < _n) {
+                _skip_sep();
+                if (_p >= _n) { break; }
+                forge px = _num();
+                _skip_sep();
+                forge py = _num();
+                if (first) {
+                    _move_to(lv, px, py);
+                    first = false;
+                } else {
+                    _line_to(lv, px, py);
+                }
+            }
+            _src = save_src;
+            _n = save_n;
+            _p = save_p;
+            if (ofs_str_eq(name, "polygon")) { _sp_closed_last(); }
+        } else {
+            return;
+        }
+        forge fill_v = ofs_array_get(_st_fill, lv);
+        forge stroke_v = ofs_array_get(_st_stroke, lv);
+        _shape(sub0, lv, fill_v, stroke_v, 1000, ofs_array_get(_st_gop, lv));
+    }
+
+    vein _sp_closed_last() -> void {
+        forge last = ofs_array_len(_sp_closed) - 1;
+        if (last >= 0) { ofs_array_set(_sp_closed, last, 1); }
+        _sub_open = false;
+    }
+
+    // ── XML ───────────────────────────────────────────────────────────────
+    // elementos cujo conteudo nao e desenhado (ignorados com os filhos)
+    vein _skipped(name: obsidian) -> bool {
+        if (ofs_str_eq(name, "defs") || ofs_str_eq(name, "metadata") || ofs_str_eq(name, "title")) { return true; }
+        if (ofs_str_eq(name, "desc") || ofs_str_eq(name, "style") || ofs_str_eq(name, "clipPath")) { return true; }
+        if (ofs_str_eq(name, "mask") || ofs_str_eq(name, "pattern") || ofs_str_eq(name, "symbol")) { return true; }
+        if (ofs_str_eq(name, "linearGradient") || ofs_str_eq(name, "radialGradient") || ofs_str_eq(name, "filter")) { return true; }
+        if (ofs_str_eq(name, "marker") || ofs_str_eq(name, "text") || ofs_str_eq(name, "image")) { return true; }
+        if (ofs_str_eq(name, "foreignObject") || ofs_str_eq(name, "namedview") || ofs_str_eq(name, "sodipodi:namedview")) { return true; }
+        if (ofs_str_eq(name, "inkscape:namedview") || ofs_str_eq(name, "rdf:RDF") || ofs_str_eq(name, "use")) { return true; }
+        return false;
+    }
+
+    vein _is_shape(name: obsidian) -> bool {
+        return ofs_str_eq(name, "path") || ofs_str_eq(name, "rect") || ofs_str_eq(name, "circle") || ofs_str_eq(name, "ellipse") || ofs_str_eq(name, "line") || ofs_str_eq(name, "polyline") || ofs_str_eq(name, "polygon");
+    }
+
+    // le os atributos ate '>' ou '/>'; devolve true se fechou com "/>"
+    vein _read_attrs() -> bool {
+        _an = [];
+        _av = [];
+        while (_p < _n) {
+            _skip_ws();
+            forge c = _ch(_p);
+            if (c == 62) {
+                _p++;
+                return false;
+            }
+            if (c == 47 && _ch(_p + 1) == 62) {
+                _p = _p + 2;
+                return true;
+            }
+            if (!_is_name(c)) {
+                _p++;
+                continue;
+            }
+            forge st = _p;
+            while (_p < _n && _is_name(_ch(_p))) { _p++; }
+            forge name = ofs_str_substr(_src, st, _p - st);
+            _skip_ws();
+            if (_ch(_p) != 61) { continue; }
+            _p++;
+            _skip_ws();
+            forge q = _ch(_p);
+            if (q != 34 && q != 39) { continue; }
+            _p++;
+            forge vs = _p;
+            while (_p < _n && _ch(_p) != q) { _p++; }
+            forge val = ofs_str_substr(_src, vs, _p - vs);
+            _p++;
+            _attr_set(name, val);
+        }
+        return false;
+    }
+
+    // ── carga ─────────────────────────────────────────────────────────────
+    // garante os niveis 0..level da pilha de estado
+    vein _ensure(level: stone) -> void {
+        while (ofs_array_len(_st_fill) <= level) {
+            ofs_array_push(_st_fill, 1);
+            ofs_array_push(_st_fop, 1000);
+            ofs_array_push(_st_stroke, 0);
+            ofs_array_push(_st_sop, 1000);
+            ofs_array_push(_st_sw, 1000);
+            ofs_array_push(_st_gop, 1000);
+            forge kk = 0;
+            while (kk < 6) {
+                ofs_array_push(_st_m, 0);
+                kk++;
+            }
+        }
+    }
+
+    // Le um SVG de texto. Devolve o icone (-1 se nao houver <svg> com forma).
+    vein load(texto: obsidian) -> stone {
+        forge save_src = _src;
+        forge save_n = _n;
+        forge save_p = _p;
+        _src = texto;
+        _n = ofs_str_len(texto);
+        _p = 0;
+        forge ic = ofs_array_len(_ic_sh0);
+        forge sh0 = ofs_array_len(_sh_sub0);
+        forge vb_x: stone = 0;
+        forge vb_y: stone = 0;
+        forge vb_w: stone = 24000;
+        forge vb_h: stone = 24000;
+        forge have_vb = false;
+        forge depth: stone = 0;
+        forge skip_depth: stone = -1;   // >= 0: dentro de um bloco ignorado (profundidade do elemento)
+        forge found_root = false;
+        // nivel 0: valores padrao (preenchimento preto, sem traco, matriz identidade)
+        _ensure(0);
+        ofs_array_set(_st_fill, 0, 1);
+        ofs_array_set(_st_fop, 0, 1000);
+        ofs_array_set(_st_stroke, 0, 0);
+        ofs_array_set(_st_sop, 0, 1000);
+        ofs_array_set(_st_sw, 0, 1000);
+        ofs_array_set(_st_gop, 0, 1000);
+        forge k0 = 0;
+        while (k0 < 6) {
+            ofs_array_set(_st_m, k0, 0);
+            k0++;
+        }
+        ofs_array_set(_st_m, 0, 1000);
+        ofs_array_set(_st_m, 3, 1000);
+        while (_p < _n) {
+            while (_p < _n && _ch(_p) != 60) { _p++; }
+            if (_p >= _n) { break; }
+            _p++;
+            forge c = _ch(_p);
+            if (c == 33 || c == 63) {
+                // <!-- comentario -->, <?xml ... ?>, <!DOCTYPE ...>
+                if (_ch(_p) == 33 && _ch(_p + 1) == 45 && _ch(_p + 2) == 45) {
+                    _p = _p + 3;
+                    while (_p < _n && !(_ch(_p) == 45 && _ch(_p + 1) == 45 && _ch(_p + 2) == 62)) { _p++; }
+                    _p = _p + 3;
+                } else {
+                    while (_p < _n && _ch(_p) != 62) { _p++; }
+                    _p++;
+                }
+                continue;
+            }
+            if (c == 47) {
+                // </nome>
+                _p++;
+                while (_p < _n && _ch(_p) != 62) { _p++; }
+                _p++;
+                if (depth > 0) { depth--; }
+                if (skip_depth >= 0 && depth <= skip_depth) { skip_depth = -1; }
+                continue;
+            }
+            forge nst = _p;
+            while (_p < _n && _is_name(_ch(_p))) { _p++; }
+            forge name = ofs_str_substr(_src, nst, _p - nst);
+            forge selfclose = _read_attrs();
+            if (skip_depth >= 0) {
+                if (!selfclose) { depth++; }
+                continue;
+            }
+            if (_skipped(name)) {
+                if (!selfclose) {
+                    skip_depth = depth;
+                    depth++;
+                }
+                continue;
+            }
+            if (ofs_str_eq(name, "svg")) {
+                if (!found_root) {
+                    found_root = true;
+                    forge vbs = _get("viewBox");
+                    if (ofs_str_len(vbs) > 0) {
+                        forge sv = _src;
+                        forge sn = _n;
+                        forge sp = _p;
+                        _src = vbs;
+                        _n = ofs_str_len(vbs);
+                        _p = 0;
+                        vb_x = _q(_num());
+                        vb_y = _q(_num());
+                        vb_w = _q(_num());
+                        vb_h = _q(_num());
+                        have_vb = true;
+                        _src = sv;
+                        _n = sn;
+                        _p = sp;
+                    }
+                    if (!have_vb) {
+                        forge wv = _get("width");
+                        forge hv = _get("height");
+                        if (ofs_str_len(wv) > 0) { vb_w = _q(_num_of(wv)); }
+                        if (ofs_str_len(hv) > 0) { vb_h = _q(_num_of(hv)); }
+                    }
+                    if (vb_w <= 0) { vb_w = 24000; }
+                    if (vb_h <= 0) { vb_h = 24000; }
+                }
+                // o <svg> raiz herda o estado padrao (nivel 0) e vira o nivel 1
+                _ensure(1);
+                _enter(1);
+                if (!selfclose) { depth++; }
+                continue;
+            }
+            // nivel do elemento = profundidade atual + 1 (nivel 0 = padrao da raiz)
+            forge level = depth + 1;
+            _ensure(level);
+            _enter(level);
+            if (ofs_str_eq(name, "g") || ofs_str_eq(name, "a") || ofs_str_eq(name, "switch")) {
+                // so herda o estado
+            } else if (_is_shape(name)) {
+                _shape_element(name, level);
+            }
+            if (!selfclose) { depth++; }
+        }
+        if (!found_root) {
+            _src = save_src;
+            _n = save_n;
+            _p = save_p;
+            return -1;
+        }
+        // o icone: viewBox e formas criadas desde sh0
+        ofs_array_push(_ic_vx, vb_x);
+        ofs_array_push(_ic_vy, vb_y);
+        ofs_array_push(_ic_vw, vb_w);
+        ofs_array_push(_ic_vh, vb_h);
+        ofs_array_push(_ic_sh0, sh0);
+        ofs_array_push(_ic_nsh, ofs_array_len(_sh_sub0) - sh0);
+        _src = save_src;
+        _n = save_n;
+        _p = save_p;
+        return ic;
+    }
+
+    // numero de icones carregados
+    vein count() -> stone { return ofs_array_len(_ic_sh0); }
+
+    // ── rasterizacao ──────────────────────────────────────────────────────
+    vein _begin(size: stone) -> void {
+        forge n = size + 2;
+        if (n * n > _buf_cap) {
+            if (_mask != null) {
+                ofs_free(_mask);
+                ofs_free(_tmp);
+            }
+            _buf_cap = n * n;
+            _mask = ofs_alloc(_buf_cap * 8);
+            _tmp = ofs_alloc(_buf_cap * 8);
+        }
+        memset(_mask, 0, n * n * 8);
+    }
+
+    vein _pool_reserve(n: stone) -> stone {
+        if (_pool_len + n > _pool_cap) {
+            forge nc = _pool_cap * 2;
+            if (nc < 32768) { nc = 32768; }
+            while (nc < _pool_len + n) { nc = nc * 2; }
+            forge np: *stone = ofs_alloc(nc * 8);
+            if (_pool != null) {
+                memcpy(np, _pool, _pool_len * 8);
+                ofs_free(_pool);
+            }
+            _pool = np;
+            _pool_cap = nc;
+        }
+        forge at = _pool_len;
+        _pool_len = _pool_len + n;
+        return at;
+    }
+
+    // escala e deslocamento do viewBox para um quadrado de size px ("meet", centralizado)
+    forge _k_sc: crystal = 1.0;
+    forge _k_ox: crystal = 0.0;
+    forge _k_oy: crystal = 0.0;
+    forge _k_vx: crystal = 0.0;
+    forge _k_vy: crystal = 0.0;
+
+    vein _setup(ic: stone, size: stone) -> void {
+        forge vw = _f(ofs_array_get(_ic_vw, ic));
+        forge vh = _f(ofs_array_get(_ic_vh, ic));
+        forge sz = size as crystal;
+        forge s1 = sz / vw;
+        forge s2 = sz / vh;
+        _k_sc = s1;
+        if (s2 < s1) { _k_sc = s2; }
+        _k_vx = _f(ofs_array_get(_ic_vx, ic));
+        _k_vy = _f(ofs_array_get(_ic_vy, ic));
+        _k_ox = (sz - vw * _k_sc) / 2.0 + 1.0;
+        _k_oy = (sz - vh * _k_sc) / 2.0 + 1.0;
+    }
+
+    vein _to_px_x(x: stone) -> crystal { return (_f(x) - _k_vx) * _k_sc + _k_ox; }
+    vein _to_px_y(y: stone) -> crystal { return (_f(y) - _k_vy) * _k_sc + _k_oy; }
+
+    // soma a mascara (cobertura maxima) com o que o raster acabou de desenhar em _tmp
+    vein _merge(size: stone, op: stone) -> void {
+        forge n = size + 2;
+        forge total = n * n;
+        forge i = 0;
+        fracture {
+            while (i < total) {
+                forge pt: *stone = fault_step(_tmp, i);
+                forge pm: *stone = fault_step(_mask, i);
+                forge a = *pt;
+                forge m = *pm;
+                if (op < 255) { a = (a * op) / 255; }
+                if (a > m) { *pm = a; }
+                i++;
+            }
+        }
+    }
+
+    // forma (fill ou traco) do icone para a mascara
+    vein _paint_shape(sh: stone, size: stone) -> void {
+        forge n = size + 2;
+        forge sub0 = ofs_array_get(_sh_sub0, sh);
+        forge nsub = ofs_array_get(_sh_nsub, sh);
+        if (ofs_array_get(_sh_fill, sh) == 1 && ofs_array_get(_sh_fop, sh) > 0) {
+            raster.begin(0, 0, n, n);
+            forge s = 0;
+            while (s < nsub) {
+                forge sp = sub0 + s;
+                forge p0 = ofs_array_get(_sp_p0, sp);
+                forge np = ofs_array_get(_sp_np, sp);
+                if (np >= 2) {
+                    raster.move_to(_to_px_x(ofs_array_get(_pt_x, p0)), _to_px_y(ofs_array_get(_pt_y, p0)));
+                    forge q = 1;
+                    while (q < np) {
+                        raster.line_to(_to_px_x(ofs_array_get(_pt_x, p0 + q)), _to_px_y(ofs_array_get(_pt_y, p0 + q)));
+                        q++;
+                    }
+                    raster.close();
+                }
+                s++;
+            }
+            raster.to_alpha(_tmp, 0);
+            _merge(size, ofs_array_get(_sh_fop, sh));
+        }
+        if (ofs_array_get(_sh_stroke, sh) == 1 && ofs_array_get(_sh_sop, sh) > 0) {
+            raster.begin(0, 0, n, n);
+            forge lw = _f(ofs_array_get(_sh_sw, sh)) * _k_sc;
+            if (lw < 1.0) { lw = 1.0; }
+            forge s2 = 0;
+            while (s2 < nsub) {
+                forge sp2 = sub0 + s2;
+                forge pp0 = ofs_array_get(_sp_p0, sp2);
+                forge npp = ofs_array_get(_sp_np, sp2);
+                forge closed = ofs_array_get(_sp_closed, sp2) == 1;
+                forge q2 = 1;
+                while (q2 < npp) {
+                    raster.add_capsule(_to_px_x(ofs_array_get(_pt_x, pp0 + q2 - 1)), _to_px_y(ofs_array_get(_pt_y, pp0 + q2 - 1)), _to_px_x(ofs_array_get(_pt_x, pp0 + q2)), _to_px_y(ofs_array_get(_pt_y, pp0 + q2)), lw);
+                    q2++;
+                }
+                if (closed && npp >= 2) {
+                    raster.add_capsule(_to_px_x(ofs_array_get(_pt_x, pp0 + npp - 1)), _to_px_y(ofs_array_get(_pt_y, pp0 + npp - 1)), _to_px_x(ofs_array_get(_pt_x, pp0)), _to_px_y(ofs_array_get(_pt_y, pp0)), lw);
+                }
+                s2++;
+            }
+            raster.to_alpha(_tmp, 0);
+            _merge(size, ofs_array_get(_sh_sop, sh));
+        }
+    }
+
+    // monta a mascara (size + 2 de margem) do icone ic no tamanho size
+    vein _render(ic: stone, size: stone) -> void {
+        _begin(size);
+        _setup(ic, size);
+        forge sh0 = ofs_array_get(_ic_sh0, ic);
+        forge nsh = ofs_array_get(_ic_nsh, ic);
+        forge i = 0;
+        while (i < nsh) {
+            _paint_shape(sh0 + i, size);
+            i++;
+        }
+    }
+
+    // mascara em cache (id = ic * 4096 + tamanho) -> indice em _e_off
+    vein _entry(ic: stone, size: stone) -> stone {
+        fracture {
+            if (_cache < 0) { _cache = hashmap.new(64); }
+            forge key = ic * 4096 + size;
+            forge hit = hashmap.get(_cache, key, -1);
+            if (hit >= 0) { return hit; }
+            _render(ic, size);
+            forge n = size + 2;
+            forge cells = n * n;
+            forge off = _pool_reserve(cells);
+            memcpy(fault_step(_pool, off), _mask, cells * 8);
+            ofs_array_push(_e_off, off);
+            ofs_array_push(_e_size, n);
+            forge idx = ofs_array_len(_e_off) - 1;
+            hashmap.set(_cache, key, idx);
+            return idx;
+        }
+    }
+
+    // Desenha o icone ic (handle de load) com o canto superior esquerdo em (x, y), size px,
+    // na cor color (0xRRGGBB). Icone invalido (-1) nao desenha nada.
+    vein draw(cv: Canvas, ic: stone, x: stone, y: stone, size: stone, color: stone) -> void {
+        if (ic < 0 || ic >= ofs_array_len(_ic_sh0) || size <= 0) { return; }
+        fracture {
+            forge e = _entry(ic, size);
+            forge off: stone = ofs_array_get(_e_off, e);
+            forge n: stone = ofs_array_get(_e_size, e);
+            canvas.blend_mask(cv, x - 1, y - 1, n, n, fault_step(_pool, off), color);
+        }
+    }
+
+    // Desenha centralizado em um retangulo (botoes e cartoes).
+    vein draw_centered(cv: Canvas, ic: stone, bx: stone, by: stone, bw: stone, bh: stone, size: stone, color: stone) -> void {
+        draw(cv, ic, bx + (bw - size) / 2, by + (bh - size) / 2, size, color);
+    }
+
+    // Alfa do icone em size x size (sem a margem), para testes e exportacao: dst recebe
+    // size*size stones (0..255), linha a linha.
+    vein alpha(ic: stone, size: stone, dst: *stone) -> void {
+        if (ic < 0 || ic >= ofs_array_len(_ic_sh0) || size <= 0) { return; }
+        _render(ic, size);
+        forge n = size + 2;
+        forge y = 0;
+        while (y < size) {
+            forge x = 0;
+            while (x < size) {
+                fracture {
+                    forge pm: *stone = fault_step(_mask, (y + 1) * n + x + 1);
+                    forge pd: *stone = fault_step(dst, y * size + x);
+                    *pd = *pm;
+                }
+                x++;
+            }
+            y++;
+        }
+    }
+}

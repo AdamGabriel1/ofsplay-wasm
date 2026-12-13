@@ -1,0 +1,176 @@
+// OFS Runtime — threads (onda 4): plume(geode) sobre pthread, e as primitivas
+// de espera de conduit/clasp (lock, unlock, wait, signal).
+//
+// Handle de plume: 5 slots de stone (zerados) alocados pelo codigo gerado:
+//   [0] fechamento (o valor do geode: ponteiro marcado ou vein simples)
+//   [1] pthread_t
+//   [2] 1 se a plume terminou com erro (o trampolim copia o erro para os slots 2 e 3)
+//   [3] valor do erro (ponteiro, como __ofs_err_val)
+//   [4] 1 depois do join (join duas vezes nao chama pthread_join duas vezes)
+//   [5] 1 quando a thread terminou (marcado por __ofs_plume_done, sob o mutex)
+//
+// Plumes vivas sao contadas sob __ofs_plume_mtx, criado na primeira plume. A
+// primeira plume e sempre criada pela thread principal, antes de existir outra
+// thread, entao a criacao lazy do mutex nao corre.
+//
+// Mutex e condicao de conduit/clasp sao memoria zerada (__ofs_plume_obj). O zero
+// vale como inicializador no glibc e no bionic, mas no winpthreads a condicao zerada
+// devolve EINVAL em pthread_cond_timedwait (a espera nunca dormia). Por isso a
+// condicao e inicializada na primeira espera ou sinal (__ofs_plume_cond_ready), sob
+// o mutex do proprio conduit, que ja esta travado nesses pontos.
+
+claim rift
+
+extern vein pthread_create(th: *stone, attr: *stone, start: *stone, arg: *stone) -> i32
+extern vein pthread_join(th: stone, ret: *stone) -> i32
+extern vein pthread_mutex_lock(m: *stone) -> i32
+extern vein pthread_mutex_unlock(m: *stone) -> i32
+extern vein pthread_cond_broadcast(c: *stone) -> i32
+extern vein pthread_mutex_init(m: *stone, attr: *stone) -> i32
+extern vein pthread_cond_init(c: *stone, attr: *stone) -> i32
+extern vein pthread_cond_timedwait(c: *stone, m: *stone, ts: *stone) -> i32
+extern vein clock_gettime(clk: i32, ts: *stone) -> i32
+
+forge __ofs_plume_mtx: *stone = null;
+forge __ofs_plume_cnd: *stone = null;
+forge __ofs_plume_live: stone = 0;
+// threads (plumes e o main) paradas em wait/join; a epoca muda a cada sinal, e
+// quem acorda com a epoca mudada nao desconta (o sinal ja zerou a contagem).
+forge __ofs_plume_blocked: stone = 0;
+forge __ofs_plume_epoch: stone = 0;
+
+// erro fatal do deadlock: a mesma mensagem e rc 1 no interpretador
+vein __ofs_plume_deadlock() -> void {
+    forge msg: obsidian = "erro: deadlock: conduit sem valor e sem plume viva que o envie\n";
+    write(2, msg, ofs_str_len(msg));
+    exit(1);
+}
+
+// objeto de mutex/condicao (zerado, fora da arena: vive alem do bedrock)
+vein __ofs_plume_obj() -> *stone {
+    return calloc(1, 64);
+}
+
+// inicializa a condicao na primeira vez (marca em 8 bytes no fim do objeto, que o
+// pthread nao usa). Chamada com o mutex do conduit travado.
+vein __ofs_plume_cond_ready(c: *stone) -> void {
+    if (__ofs_ar_get(c, 7) == 0) {
+        pthread_cond_init(c, null);
+        __ofs_ar_set(c, 7, 1);
+    }
+}
+
+vein __ofs_plume_mutex_new() -> *stone {
+    forge m: *stone = calloc(1, 64);
+    pthread_mutex_init(m, null);
+    return m;
+}
+
+// cria a thread do handle h, que roda tramp(h)
+vein __ofs_plume_spawn(h: *stone, tramp: *stone) -> void {
+    if (__ofs_plume_mtx == null) {
+        __ofs_plume_mtx = __ofs_plume_mutex_new();
+        __ofs_plume_cnd = __ofs_plume_obj();
+        __ofs_plume_cond_ready(__ofs_plume_cnd);
+    }
+    __ofs_ar_set(h, 5, 0);
+    pthread_mutex_lock(__ofs_plume_mtx);
+    __ofs_plume_live = __ofs_plume_live + 1;
+    pthread_mutex_unlock(__ofs_plume_mtx);
+    __ofs_gen_mt_init();
+    forge rc: i32 = 0;
+    fracture {
+        forge th: *stone = fault_step(h, 1);
+        rc = pthread_create(th, null, tramp, h);
+    }
+    if (rc != 0) {
+        __ofs_plume_done(h);
+        forge emsg: obsidian = "erro: nao foi possivel criar a thread (plume)\n";
+        write(2, emsg, ofs_str_len(emsg));
+        exit(1);
+    }
+}
+
+// chamado pelo trampolim quando a plume termina (com ou sem erro)
+vein __ofs_plume_done(h: *stone) -> void {
+    pthread_mutex_lock(__ofs_plume_mtx);
+    __ofs_ar_set(h, 5, 1);
+    __ofs_plume_live = __ofs_plume_live - 1;
+    __ofs_plume_epoch = __ofs_plume_epoch + 1;
+    __ofs_plume_blocked = 0;
+    pthread_cond_broadcast(__ofs_plume_cnd);
+    pthread_mutex_unlock(__ofs_plume_mtx);
+}
+
+// espera a thread do handle h (uma vez so); o erro dela e copiado pelo codigo gerado
+vein __ofs_plume_join(h: *stone) -> void {
+    if (__ofs_ar_get(h, 4) != 0) { return; }
+    __ofs_ar_set(h, 4, 1);
+    if (__ofs_plume_mtx == null) { __ofs_plume_deadlock(); }
+    // so conta como bloqueado se a thread ainda roda: join de plume ja terminada
+    // nao espera nada (e nao pode dar deadlock)
+    pthread_mutex_lock(__ofs_plume_mtx);
+    forge conta: stone = 0;
+    forge ep: stone = __ofs_plume_epoch;
+    if (__ofs_ar_get(h, 5) == 0) {
+        conta = 1;
+        __ofs_plume_blocked = __ofs_plume_blocked + 1;
+        if (__ofs_plume_blocked > __ofs_plume_live) { __ofs_plume_deadlock(); }
+    }
+    pthread_mutex_unlock(__ofs_plume_mtx);
+    pthread_join(__ofs_ar_get(h, 1), null);
+    // se nenhum sinal/termino mudou a epoca, a contagem ainda e a nossa: desconta
+    pthread_mutex_lock(__ofs_plume_mtx);
+    if (conta == 1 && __ofs_plume_epoch == ep) { __ofs_plume_blocked = __ofs_plume_blocked - 1; }
+    pthread_mutex_unlock(__ofs_plume_mtx);
+}
+
+vein __ofs_plume_lock(m: *stone) -> void {
+    pthread_mutex_lock(m);
+}
+
+vein __ofs_plume_unlock(m: *stone) -> void {
+    pthread_mutex_unlock(m);
+}
+
+vein __ofs_plume_signal(c: *stone) -> void {
+    __ofs_plume_cond_ready(c);
+    if (__ofs_plume_mtx != null) {
+        pthread_mutex_lock(__ofs_plume_mtx);
+        __ofs_plume_epoch = __ofs_plume_epoch + 1;
+        __ofs_plume_blocked = 0;
+        pthread_cond_broadcast(c);
+        pthread_mutex_unlock(__ofs_plume_mtx);
+        return;
+    }
+    pthread_cond_broadcast(c);
+}
+
+// espera (com m travado) ate um sinal. Deadlock = todas as threads paradas:
+// a contagem de bloqueadas (plumes em wait/join, mais o main) chega ao numero
+// de vivas + 1. Sem plume viva, o main parado ja e deadlock. Espera no maximo
+// 10 ms por volta: a volta confere de novo o estado do chamador.
+vein __ofs_plume_wait(m: *stone, c: *stone) -> void {
+    if (__ofs_plume_mtx == null) { __ofs_plume_deadlock(); }
+    __ofs_plume_cond_ready(c);
+    pthread_mutex_lock(__ofs_plume_mtx);
+    forge ep: stone = __ofs_plume_epoch;
+    __ofs_plume_blocked = __ofs_plume_blocked + 1;
+    if (__ofs_plume_blocked > __ofs_plume_live) { __ofs_plume_deadlock(); }
+    pthread_mutex_unlock(__ofs_plume_mtx);
+    forge ts: *stone = calloc(2, 8);
+    clock_gettime(0, ts);
+    forge sec: stone = __ofs_ar_get(ts, 0);
+    forge nsec: stone = __ofs_ar_get(ts, 1) + 10000000;
+    if (nsec >= 1000000000) {
+        nsec = nsec - 1000000000;
+        sec = sec + 1;
+    }
+    __ofs_ar_set(ts, 0, sec);
+    __ofs_ar_set(ts, 1, nsec);
+    pthread_cond_timedwait(c, m, ts);
+    free(ts);
+    pthread_mutex_lock(__ofs_plume_mtx);
+    if (__ofs_plume_epoch == ep) { __ofs_plume_blocked = __ofs_plume_blocked - 1; }
+    pthread_mutex_unlock(__ofs_plume_mtx);
+}

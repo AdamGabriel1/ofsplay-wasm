@@ -1,0 +1,16 @@
+claim abyss, quartz
+
+// OFS sem libc (roadmap secao 6, item f): a matematica que o magma usa (ofs_sqrt, ofs_pow).
+//  - sqrt: instrucao sqrtsd (IEEE, correta: o resultado e o da libc, que tambem e exato).
+//  - pow: pow de libm.ofs (double-double, correta em ~1 ulp).
+// Nenhum destes chama a libc.
+
+attach {F:fmt.ofs}
+
+vein ofs_sqrt(value: crystal) -> crystal {
+    return _nl_sqrt(value);
+}
+
+vein ofs_pow(base: crystal, exp: crystal) -> crystal {
+    return pow(base, exp);
+}

@@ -1,0 +1,8 @@
+// Laco cycle com acumulador
+core main() {
+    forge soma: stone = 0;
+    cycle (forge i = 1; i <= 100; i++) {
+        soma += i;
+    }
+    echo(soma);
+}

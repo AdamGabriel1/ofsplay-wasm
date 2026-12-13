@@ -1,0 +1,1976 @@
+// OFS Standard Library — Wayland Window Module
+// Janela nativa Wayland escrita em OFS: libwayland-client, xdg-shell e
+// xkbcommon sao carregados com dlopen/dlsym (nada e ligado no binario).
+// Mesma interface publica do x11win (ver ofswin.ofs para escolher sozinho).
+//
+//   wlwin.open("Meu App", 1280, 800)
+//   while (wlwin.is_open()) {
+//       forge ev = wlwin.poll()
+//       while (ev != 0) { ... ev = wlwin.poll() }
+//       wlwin.present(cv)
+//       wlwin.sleep_ms(8)
+//   }
+//
+// Apresentacao: buffers wl_shm (memfd + mmap), dois slots (duplo buffer). Se
+// os dois estiverem com o compositor, o quadro e descartado (present nao espera).
+// Escala HiDPI: width()/height() sao em pixels logicos. Para nitidez, o canvas
+// deve ter width()*scale() x height()*scale(); assim o buffer_scale e aplicado.
+// Decoracao: pede decoracao do servidor (xdg-decoration). Sem o protocolo (ex.:
+// GNOME), usa libdecor se libdecor-0.so.0 existir; senao a janela fica sem barra.
+// OFS_WL_DECOR=libdecor ou =xdg forca um dos caminhos; decor() diz qual foi usado.
+// Cursor: set_cursor() troca o cursor visivel (libwayland-cursor; tema XCURSOR_THEME,
+// tamanho XCURSOR_SIZE). Roda: wl_pointer.axis vira EV_WHEEL por notch (10 unidades).
+// Ponto de entrada para GPU: wl_display_ptr() e egl_window(w, h).
+
+claim rift, abyss
+
+// F3: dlsym com o identificador (inteiro) como ponteiro: o `as *stone` so vale dentro de fracture
+vein _wlwin_dl(h: stone, name: obsidian) -> *stone {
+    fracture { return dlsym(h as *stone, name); }
+}
+
+attach {F:canvas.ofs}
+attach {F:wl_xdg_shell.ofs}
+// libc pelo xenolith (dlfcn, stdlib, time, unistd, sys/mman); os wl_* continuam
+// por dlsym (libwayland-client carregada em tempo de execucao)
+attach {xenolith:dlfcn.h}
+attach {xenolith:stdlib.h}
+attach {xenolith:time.h}
+attach {xenolith:unistd.h}
+attach {xenolith:./wl_gnu_mman.h}
+
+// memfd_create vem do xenolith pelo wl_gnu_mman.h (_GNU_SOURCE no proprio arquivo).
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+extern vein ofs_stone_to_obsidian(v: stone) -> obsidian
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_set(a: Array, index: stone, value: stone) -> void
+// close: o nome `close` ficaria ambiguo com wlwin.close() (API publica), entao o
+// libc entra pelo nome _c_close
+rift vein _c_close(fd: i32) -> i32 bind "close" abi c
+rift vein _c_poll(fds: stone, n: stone, timeout: stone) -> stone bind "poll" abi c
+
+// Ponteiro (de mmap, do xenolith) <-> stone. O `as` de ponteiro so vale dentro
+// de fracture.
+abyss vein _addr_of(p: *stone) -> stone {
+    forge v: stone = 0;
+    fracture { v = p as stone; }
+    return v;
+}
+
+abyss vein _ptr_of(x: stone) -> *stone {
+    forge p: *stone = null;
+    fracture { p = x as *stone; }
+    return p;
+}
+
+namespace wlwin {
+    // Tipos de evento devolvidos por poll() (iguais ao x11win)
+    forge EV_NONE: stone = 0;
+    forge EV_KEY: stone = 1;
+    forge EV_MOUSE_DOWN: stone = 2;
+    forge EV_MOUSE_UP: stone = 3;
+    forge EV_MOUSE_MOVE: stone = 4;
+    forge EV_WHEEL: stone = 5;
+    forge EV_RESIZE: stone = 6;
+    forge EV_CLOSE: stone = 7;
+    forge EV_EXPOSE: stone = 8;
+    forge EV_LEAVE: stone = 9;
+    // arquivo solto na janela: caminho em ev_text (UTF-8), posicao em ev_x/ev_y; um evento por arquivo
+    forge EV_DROP: stone = 10;
+
+    // Cursores
+    forge CURSOR_ARROW: stone = 0;
+    forge CURSOR_HAND: stone = 1;
+    forge CURSOR_TEXT: stone = 2;
+
+    // Dados do ultimo evento (mesmos nomes do x11win)
+    forge ev_x: stone = 0;
+    forge ev_y: stone = 0;
+    forge ev_button: stone = 0;
+    forge ev_key: stone = 0;
+    forge ev_text: obsidian = "";
+    forge ev_mods: stone = 0;
+
+    // ── Biblioteca e funcoes (dlsym) ─────────────────────────────────────
+    forge _lib: stone = 0;
+    forge _xkb_lib: stone = 0;
+    forge _egl_lib: stone = 0;
+    forge _cur_lib: stone = 0;
+    forge _ok_libs: bool = false;
+
+    forge F_connect: stone = 0;
+    forge F_disconnect: stone = 0;
+    forge F_get_fd: stone = 0;
+    forge F_flush: stone = 0;
+    forge F_roundtrip: stone = 0;
+    forge F_dispatch_pending: stone = 0;
+    forge F_prepare_read: stone = 0;
+    forge F_read_events: stone = 0;
+    forge F_cancel_read: stone = 0;
+    forge F_marshal: stone = 0;
+    forge F_add_dispatcher: stone = 0;
+    forge F_proxy_version: stone = 0;
+    forge F_proxy_destroy: stone = 0;
+    forge F_display_error: stone = 0;
+    forge F_xkb_ctx_new: stone = 0;
+    forge F_xkb_keymap_buf: stone = 0;
+    forge F_xkb_state_new: stone = 0;
+    forge F_xkb_state_update: stone = 0;
+    forge F_xkb_state_sym: stone = 0;
+    forge F_xkb_repeats: stone = 0;
+    forge F_egl_window_create: stone = 0;
+    forge F_cur_theme_load: stone = 0;
+    forge F_cur_theme_get: stone = 0;
+    forge F_cur_image_buffer: stone = 0;
+    forge F_cur_theme_destroy: stone = 0;
+    forge F_ld_new: stone = 0;             // libdecor-0.so.0 (fallback de decoracao)
+    forge F_ld_unref: stone = 0;
+    forge F_ld_decorate: stone = 0;
+    forge F_ld_frame_unref: stone = 0;
+    forge F_ld_frame_set_title: stone = 0;
+    forge F_ld_frame_set_app_id: stone = 0;
+    forge F_ld_frame_map: stone = 0;
+    forge F_ld_frame_get_toplevel: stone = 0;
+    forge F_ld_frame_set_min: stone = 0;
+    forge F_ld_frame_commit: stone = 0;
+    forge F_ld_state_new: stone = 0;
+    forge F_ld_state_free: stone = 0;
+    forge F_ld_conf_size: stone = 0;
+    forge F_dispatch_addr: stone = 0;
+
+    // Interfaces do core (dlsym do libwayland-client)
+    forge I_display: stone = 0;
+    forge I_registry: stone = 0;
+    forge I_compositor: stone = 0;
+    forge I_shm: stone = 0;
+    forge I_shm_pool: stone = 0;
+    forge I_buffer: stone = 0;
+    forge I_surface: stone = 0;
+    forge I_seat: stone = 0;
+    forge I_pointer: stone = 0;
+    forge I_keyboard: stone = 0;
+    forge I_output: stone = 0;
+    forge I_callback: stone = 0;
+    forge I_ddm: stone = 0;           // wl_data_device_manager (arrastar e soltar, area de transferencia)
+    forge I_ddev: stone = 0;
+    forge I_doffer: stone = 0;
+    forge I_dsource: stone = 0;
+
+    // Objetos Wayland (proxies)
+    forge _display: stone = 0;
+    forge _registry: stone = 0;
+    forge _compositor: stone = 0;
+    forge _comp_ver: stone = 1;
+    forge _shm: stone = 0;
+    forge _seat: stone = 0;
+    forge _seat_caps: stone = 0;
+    forge _pointer: stone = 0;
+    forge _keyboard: stone = 0;
+    forge _wm_base: stone = 0;
+    forge _wm_ver: stone = 1;
+    forge _surface: stone = 0;
+    forge _xdg_surface: stone = 0;
+    forge _toplevel: stone = 0;
+    forge _deco_mgr: stone = 0;
+    forge _deco: stone = 0;
+    forge _deco_mode: stone = 0;      // 1 = cliente, 2 = servidor (ultimo configure)
+    forge _output: stone = 0;
+    forge _pool: stone = 0;           // wl_shm_pool
+    forge _buf0: stone = 0;
+    forge _buf1: stone = 0;
+    forge _busy0: bool = false;
+    forge _busy1: bool = false;
+    forge _frame_cb: stone = 0;
+    forge _frame_done: bool = false;
+    forge _cursor_surface: stone = 0;
+    forge _cur_theme: stone = 0;      // struct wl_cursor_theme* (libwayland-cursor), 0 = nao carregado
+    forge _cur_w0: stone = 0;         // wl_cursor* por forma (0 = arrow, 1 = hand, 2 = text)
+    forge _cur_w1: stone = 0;
+    forge _cur_w2: stone = 0;
+    forge _ld_lib: stone = 0;         // libdecor-0.so.0 (0 = nao carregada)
+    forge _ld_ctx: stone = 0;         // struct libdecor*
+    forge _ld_frame: stone = 0;       // struct libdecor_frame*
+    forge _ld_on: bool = false;       // janela decorada pelo libdecor
+    forge _ld_iface: stone = 0;       // struct libdecor_interface (callbacks de erro)
+    forge _ld_fiface: stone = 0;      // struct libdecor_frame_interface (configure, close, commit, dismiss)
+    forge _ld_cell: stone = 0;        // 16 bytes: largura e altura (int) da configuracao
+    forge _frameless: bool = false;   // sem barra do sistema (o app desenha a dele)
+    forge _alpha: bool = false;       // buffers ARGB8888 (fundo transparente, alfa pre-multiplicado)
+    forge _maxed: bool = false;       // estado maximizado (do configure do toplevel)
+    forge _ptr_serial: stone = 0;     // serial do ultimo wl_pointer.enter (usado no set_cursor)
+    forge _ptr_in: bool = false;      // ponteiro dentro da janela (so aplica o cursor nesse caso)
+    forge _acc_v: stone = 0;          // roda acumulada (fixed x256), vertical e horizontal
+    forge _acc_h: stone = 0;
+    forge _disc_v: bool = false;      // axis_discrete veio neste quadro (ignora o axis em fixed)
+    forge _disc_h: bool = false;
+    // Arrastar e soltar / area de transferencia (wl_data_device)
+    forge _ddm: stone = 0;            // wl_data_device_manager
+    forge _ddm_ver: stone = 1;
+    forge _ddev: stone = 0;           // wl_data_device do seat
+    forge _off_ids: Array<stone> = [];   // ofertas vivas e os tipos que cada uma anuncia
+    forge _off_mime: Array<stone> = [];  // bits: 1 = text/uri-list, 2 = texto UTF-8, 4 = text/plain
+    forge _dnd_offer: stone = 0;      // oferta do arrasto em curso (0 = nenhum)
+    forge _dnd_x: stone = 0;
+    forge _dnd_y: stone = 0;
+    forge _sel_offer: stone = 0;      // oferta da area de transferencia atual
+    forge _pipebuf: stone = 0;
+    forge _src: stone = 0;            // wl_data_source nossa (somos donos da area de transferencia)
+    forge _src_text: obsidian = "";
+    forge _sigpipe_off: bool = false;
+    forge _in_serial: stone = 0;      // serial do ultimo evento de entrada (set_selection exige)
+
+    // Pools de memoria do canvas apresentado
+    forge _pool_mem: stone = 0;       // endereco mapeado (mmap)
+    forge _pool_fd: stone = -1;
+    forge _pool_size: stone = 0;      // bytes mapeados (2 buffers)
+    forge _pool_w: stone = 0;
+    forge _pool_h: stone = 0;
+    forge _pool_scale: stone = 1;
+    forge _presented: stone = 0;
+    forge _skipped: stone = 0;
+    forge _frames: stone = 0;         // frame callbacks recebidos
+
+    // Estado da janela
+    forge _disp_ok: bool = false;
+    forge _open: bool = false;
+    forge _configured: bool = false;
+    forge _w: stone = 0;
+    forge _h: stone = 0;
+    forge _pend_w: stone = 0;
+    forge _pend_h: stone = 0;
+    forge _scale: stone = 1;
+    forge _title: obsidian = "";
+    // app_id do xdg_toplevel (o compositor acha o .desktop e o icone por ele)
+    forge _app_id: obsidian = "ofs";
+    // icone da janela (xdg-toplevel-icon-v1; 0 = compositor sem o protocolo)
+    forge _icon_mgr: stone = 0;
+    forge _mx: stone = 0;
+    forge _my: stone = 0;
+    forge _mods: stone = 0;
+    forge _cur_cursor: stone = -1;
+    forge _dead: stone = 0;
+
+    // Teclado (xkbcommon)
+    forge _xkb_ctx: stone = 0;
+    forge _xkb_keymap: stone = 0;
+    forge _xkb_state: stone = 0;
+    forge _rep_rate: stone = 0;
+    forge _rep_delay: stone = 0;
+    forge _rep_code: stone = 0;
+    forge _rep_sym: stone = 0;
+    forge _rep_at: stone = 0;
+
+    // Fila de eventos: 7 valores por evento (tipo, x, y, botao, tecla, texto, mods)
+    forge _q: Array<stone> = [];
+    forge _qh: stone = 0;
+
+    // Argumentos para wl_proxy_marshal_array_flags (union wl_argument = 8 bytes)
+    forge _argbuf: *stone = null;
+    forge _ts: *stone = null;
+    forge _pfd: *stone = null;
+
+    // ── Utilidades de memoria ────────────────────────────────────────────
+    abyss vein _rd(addr: stone) -> stone {
+        fracture {
+            forge p: *stone = addr as *stone;
+            forge v: stone = 0;
+            fracture {
+                v = *p;
+            }
+            return v;
+        }
+    }
+
+    abyss vein _wr(addr: stone, v: stone) -> void {
+        fracture {
+            forge p: *stone = addr as *stone;
+            fracture {
+                *p = v;
+            }
+        }
+    }
+
+    // argumento i (8 bytes) do vetor de argumentos
+    abyss vein _aw(i: stone, v: stone) -> void {
+        _wr(_argbuf as stone + i * 8, v);
+    }
+
+    vein _s32(v: stone) -> stone {
+        forge r = v & 4294967295;
+        if (r >= 2147483648) { r = r - 4294967296; }
+        return r;
+    }
+
+    // C string (terminada em 0) em memoria nova
+    abyss vein _cstr(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        forge buf: *u8 = ofs_alloc(n + 1) as *u8;
+        forge base = buf as stone;
+        forge k = 0;
+        while (k < n) {
+            _wr_byte(base + k, ofs_str_char_at(s, k));
+            k++;
+        }
+        _wr_byte(base + n, 0);
+        return base;
+    }
+
+    abyss vein _wr_byte(addr: stone, v: stone) -> void {
+        fracture {
+            forge p: *u8 = addr as *u8;
+            fracture {
+                *p = (v & 255) as u8;
+            }
+        }
+    }
+
+    // Le a string C apontada por addr (valida so dentro do callback)
+    abyss vein _cstr_read(addr: stone) -> obsidian {
+        if (addr == 0) { return ""; }
+        forge n = 0;
+        forge p = addr;
+        forge c = _rd_byte(p);
+        while (c != 0 && n < 4096) {
+            n++;
+            p++;
+            c = _rd_byte(p);
+        }
+        return ofs_str_substr_c(addr, n);
+    }
+
+    abyss vein _rd_byte(addr: stone) -> stone {
+        fracture {
+            forge p: *u8 = addr as *u8;
+            forge v: u8 = 0 as u8;
+            fracture {
+                v = *p;
+            }
+            return v as stone;
+        }
+    }
+
+    // copia n bytes de addr para string OFS nova
+    abyss vein ofs_str_substr_c(addr: stone, n: stone) -> obsidian {
+        forge buf: *u8 = ofs_alloc(n + 1) as *u8;
+        forge base = buf as stone;
+        forge k = 0;
+        while (k < n) {
+            _wr_byte(base + k, _rd_byte(addr + k));
+            k++;
+        }
+        _wr_byte(base + n, 0);
+        return base as obsidian;
+    }
+
+    // ── Dispatcher unico (todos os callbacks C dos proxies) ──────────────
+    // Assinatura do wl_proxy_add_dispatcher:
+    //   int disp(const void* impl, void* obj, uint32 opcode, msg*, wl_argument* args)
+    // impl = etiqueta do objeto (1..12); obj = proxy que recebeu o evento.
+    abyss vein _dispatch(tag: stone, obj: stone, opcode: stone, msg: stone, args: stone) -> stone {
+        forge op = opcode & 4294967295;
+        if (tag == 1) { _ev_registry(op, args); }
+        else if (tag == 2) { _ev_wm_base(op, args); }
+        else if (tag == 3) { _ev_xdg_surface(op, args); }
+        else if (tag == 4) { _ev_toplevel(op, args); }
+        else if (tag == 5) { _ev_seat(op, args); }
+        else if (tag == 6) { _ev_pointer(op, args); }
+        else if (tag == 7) { _ev_keyboard(op, args); }
+        else if (tag == 8) { _ev_frame(obj); }
+        else if (tag == 9) { _ev_buffer(obj); }
+        else if (tag == 10) { _ev_output(op, args); }
+        else if (tag == 11) { _ev_deco(op, args); }
+        else if (tag == 12) { _ev_data_device(op, args); }
+        else if (tag == 13) { _ev_offer(obj, op, args); }
+        else if (tag == 14) { _ev_source(obj, op, args); }
+        return 0;
+    }
+
+    // Anexa o dispatcher a um proxy
+    abyss vein _attach(proxy: stone, tag: stone) -> void {
+        fault_call(F_add_dispatcher, proxy, F_dispatch_addr, tag, 0);
+    }
+
+    // Chamada generica de requisicao: os argumentos ja estao em _argbuf
+    abyss vein _req(proxy: stone, opcode: stone, iface: stone, ver: stone, flags: stone) -> stone {
+        return fault_call(F_marshal, proxy, opcode, iface, ver, flags, _argbuf);
+    }
+
+    // ── Eventos (eventos do servidor -> estado + fila) ───────────────────
+    vein _push(t: stone, x: stone, y: stone, b: stone, k: stone, txt: obsidian, m: stone) -> void {
+        ofs_array_push(_q, t);
+        ofs_array_push(_q, x);
+        ofs_array_push(_q, y);
+        ofs_array_push(_q, b);
+        ofs_array_push(_q, k);
+        ofs_array_push(_q, txt as stone);
+        ofs_array_push(_q, m);
+    }
+
+    abyss vein _ev_registry(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // global(name u, interface s, version u)
+            forge name = _rd(args) & 4294967295;
+            forge iface = _cstr_read(_rd(args + 8));
+            forge ver = _rd(args + 16) & 4294967295;
+            if (ofs_str_eq(iface, "wl_compositor")) {
+                _comp_ver = ver;
+                if (_comp_ver > 4) { _comp_ver = 4; }
+                _compositor = _bind(name, I_compositor, _comp_ver);
+            } else if (ofs_str_eq(iface, "wl_shm")) {
+                _shm = _bind(name, I_shm, 1);
+            } else if (ofs_str_eq(iface, "wl_seat")) {
+                forge v = ver;
+                if (v > 5) { v = 5; }
+                _seat = _bind(name, I_seat, v);
+                _attach(_seat, 5);
+            } else if (ofs_str_eq(iface, "xdg_wm_base")) {
+                _wm_ver = ver;
+                if (_wm_ver > 6) { _wm_ver = 6; }
+                _wm_base = _bind(name, wl_xdg_shell.interface_xdg_wm_base(), _wm_ver);
+                _attach(_wm_base, 2);
+            } else if (ofs_str_eq(iface, "wl_output")) {
+                if (_output == 0) {
+                    forge v = ver;
+                    if (v > 3) { v = 3; }
+                    _output = _bind(name, I_output, v);
+                    _attach(_output, 10);
+                }
+            } else if (ofs_str_eq(iface, "wl_data_device_manager") && I_ddm != 0) {
+                _ddm_ver = ver;
+                if (_ddm_ver > 3) { _ddm_ver = 3; }
+                _ddm = _bind(name, I_ddm, _ddm_ver);
+            } else if (ofs_str_eq(iface, "zxdg_decoration_manager_v1")) {
+                _deco_mgr = _bind(name, wl_xdg_shell.interface_zxdg_decoration_manager_v1(), 1);
+            } else if (ofs_str_eq(iface, "xdg_toplevel_icon_manager_v1")) {
+                _icon_mgr = _bind(name, wl_xdg_shell.interface_xdg_toplevel_icon_manager_v1(), 1);
+            }
+        }
+    }
+
+    // wl_registry.bind: args = [name u, interface s, version u, new_id n]
+    abyss vein _bind(name: stone, iface: stone, ver: stone) -> stone {
+        _aw(0, name);
+        _aw(1, _rd(iface));            // wl_interface.name (C string)
+        _aw(2, ver);
+        _aw(3, 0);
+        // registry.bind = opcode 0
+        return _req(_registry, 0, iface, ver, 0);
+    }
+
+    abyss vein _ev_wm_base(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // ping(serial): pong(serial), opcode 3
+            _aw(0, _rd(args) & 4294967295);
+            _req(_wm_base, 3, 0, _wm_ver, 0);
+        }
+    }
+
+    // Aplica um tamanho de configure (logico): se mudou, atualiza e gera EV_RESIZE.
+    // Usado pelo xdg_surface.configure e pelo libdecor (e nos testes).
+    abyss vein _resize_to(nw: stone, nh: stone) -> void {
+        if (nw > 0 && nh > 0 && (nw != _w || nh != _h)) {
+            _w = nw;
+            _h = nh;
+            _push(EV_RESIZE, _w, _h, 0, 0, "", _mods);
+        }
+    }
+
+    abyss vein _ev_xdg_surface(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // configure(serial): aplica o tamanho pendente e confirma
+            forge serial = _rd(args) & 4294967295;
+            _resize_to(_pend_w, _pend_h);
+            _aw(0, serial);
+            _req(_xdg_surface, 4, 0, 1, 0);   // ack_configure = 4
+            _configured = true;
+            // como o X11 (Expose ao mapear e em cada redimensionamento): quem desenha
+            // por evento (OAL, GUI) precisa disso para o primeiro quadro
+            _push(EV_EXPOSE, 0, 0, 0, 0, "", 0);
+        }
+    }
+
+    abyss vein _ev_toplevel(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // configure(width i, height i, states a)
+            forge pw = _s32(_rd(args) & 4294967295);
+            forge ph = _s32(_rd(args + 8) & 4294967295);
+            if (pw > 0 && ph > 0) {
+                _pend_w = pw;
+                _pend_h = ph;
+            }
+            // states (wl_array de u32): 1 = maximizada
+            forge arr = _rd(args + 16);
+            if (arr != 0) {
+                forge sz = _rd(arr);
+                forge dt = _rd(arr + 16);
+                forge mx = false;
+                forge k = 0;
+                while (k + 4 <= sz) {
+                    if ((_rd(dt + k) & 4294967295) == 1) { mx = true; }
+                    k = k + 4;
+                }
+                _maxed = mx;
+            }
+        } else if (op == 1) {
+            // close
+            _open = false;
+            _push(EV_CLOSE, 0, 0, 0, 0, "", 0);
+        }
+    }
+
+    abyss vein _ev_output(op: stone, args: stone) -> void {
+        if (op == 3) {
+            // scale(factor i)
+            forge f = _s32(_rd(args) & 4294967295);
+            if (f >= 1) { _scale = f; }
+        }
+    }
+
+    abyss vein _ev_frame(cb: stone) -> void {
+        if (cb == _frame_cb) {
+            _frame_done = true;
+            _frames++;
+            _frame_cb = 0;
+        }
+    }
+
+    abyss vein _ev_buffer(buf: stone) -> void {
+        if (buf == _buf0) { _busy0 = false; }
+        if (buf == _buf1) { _busy1 = false; }
+    }
+
+    abyss vein _ev_deco(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // configure(mode u): 1 = cliente, 2 = servidor
+            _deco_mode = _rd(args) & 4294967295;
+        }
+    }
+
+    // ── Teclado (keysym -> texto, teclas mortas como no x11win) ──────────
+    vein _keysym_to_cp(ks: stone) -> stone {
+        if (ks >= 32 && ks <= 255) { return ks; }
+        if (ks >= 16777216 && ks < 16777216 + 1114112) { return ks - 16777216; }
+        return 0;
+    }
+
+    vein _compose(dead: stone, cp: stone) -> stone {
+        if (dead == 65105) {
+            if (cp == 97) { return 225; }
+            if (cp == 101) { return 233; }
+            if (cp == 105) { return 237; }
+            if (cp == 111) { return 243; }
+            if (cp == 117) { return 250; }
+            if (cp == 65) { return 193; }
+            if (cp == 69) { return 201; }
+            if (cp == 73) { return 205; }
+            if (cp == 79) { return 211; }
+            if (cp == 85) { return 218; }
+            if (cp == 99) { return 231; }
+            if (cp == 67) { return 199; }
+        }
+        if (dead == 65104) {
+            if (cp == 97) { return 224; }
+            if (cp == 65) { return 192; }
+            if (cp == 101) { return 232; }
+            if (cp == 111) { return 242; }
+        }
+        if (dead == 65106) {
+            if (cp == 97) { return 226; }
+            if (cp == 101) { return 234; }
+            if (cp == 111) { return 244; }
+            if (cp == 65) { return 194; }
+            if (cp == 69) { return 202; }
+            if (cp == 79) { return 212; }
+        }
+        if (dead == 65107) {
+            if (cp == 97) { return 227; }
+            if (cp == 111) { return 245; }
+            if (cp == 110) { return 241; }
+            if (cp == 65) { return 195; }
+            if (cp == 79) { return 213; }
+            if (cp == 78) { return 209; }
+        }
+        if (dead == 65111) {
+            if (cp == 117) { return 252; }
+            if (cp == 85) { return 220; }
+            if (cp == 97) { return 228; }
+            if (cp == 111) { return 246; }
+            if (cp == 101) { return 235; }
+            if (cp == 105) { return 239; }
+        }
+        if (dead == 65115) {
+            if (cp == 99) { return 231; }
+            if (cp == 67) { return 199; }
+        }
+        return 0;
+    }
+
+    vein _dead_char(dead: stone) -> stone {
+        if (dead == 65104) { return 96; }
+        if (dead == 65105) { return 180; }
+        if (dead == 65106) { return 94; }
+        if (dead == 65107) { return 126; }
+        if (dead == 65111) { return 168; }
+        if (dead == 65115) { return 184; }
+        return 0;
+    }
+
+    vein utf8(cp: stone) -> obsidian {
+        fracture {
+            forge buf: *u8 = ofs_alloc(8) as *u8;
+            forge base = buf as stone;
+            forge n = 0;
+            if (cp < 128) {
+                _wr_byte(base, cp);
+                n = 1;
+            } else if (cp < 2048) {
+                _wr_byte(base, 192 | (cp >> 6));
+                _wr_byte(base + 1, 128 | (cp & 63));
+                n = 2;
+            } else if (cp < 65536) {
+                _wr_byte(base, 224 | (cp >> 12));
+                _wr_byte(base + 1, 128 | ((cp >> 6) & 63));
+                _wr_byte(base + 2, 128 | (cp & 63));
+                n = 3;
+            } else {
+                _wr_byte(base, 240 | (cp >> 18));
+                _wr_byte(base + 1, 128 | ((cp >> 12) & 63));
+                _wr_byte(base + 2, 128 | ((cp >> 6) & 63));
+                _wr_byte(base + 3, 128 | (cp & 63));
+                n = 4;
+            }
+            _wr_byte(base + n, 0);
+            return base as obsidian;
+        }
+    }
+
+    // Traduz um keysym (ja com shift/layout) em evento de tecla
+    vein _key_event(ks: stone, mods: stone) -> void {
+        ev_mods = mods;
+        ev_text = "";
+        ev_key = ks;
+        // modificadores sozinhos (Shift, Ctrl, Alt, Super...) nao geram texto
+        if (ks >= 65505 && ks <= 65518) { return; }
+        if (ks >= 65104 && ks <= 65120) {
+            if (_dead != 0) {
+                forge dc = _dead_char(_dead);
+                _dead = 0;
+                if (dc > 0) { ev_text = utf8(dc); }
+                _push(EV_KEY, 0, 0, 0, ks, ev_text, mods);
+                return;
+            }
+            _dead = ks;
+            ev_key = 0;
+            return;
+        }
+        // Ctrl/Alt + tecla: atalho, sem texto
+        if ((mods & 4) != 0 || (mods & 8) != 0) {
+            _dead = 0;
+            _push(EV_KEY, 0, 0, 0, ks, "", mods);
+            return;
+        }
+        forge cp = _keysym_to_cp(ks);
+        if (_dead != 0) {
+            forge composed = _compose(_dead, cp);
+            if (composed > 0) {
+                ev_text = utf8(composed);
+            } else if (cp > 0) {
+                forge dch = _dead_char(_dead);
+                ev_text = utf8(dch) + utf8(cp);
+            }
+            _dead = 0;
+            _push(EV_KEY, 0, 0, 0, 0, ev_text, mods);
+            return;
+        }
+        if (cp >= 32 && cp != 127) {
+            ev_text = utf8(cp);
+        }
+        if (ks != 0 || ofs_str_len(ev_text) > 0) {
+            _push(EV_KEY, 0, 0, 0, ks, ev_text, mods);
+        }
+    }
+
+    // ── Entrada: seat, ponteiro e teclado ────────────────────────────────
+    abyss vein _ev_seat(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // capabilities(u): 1 = ponteiro, 2 = teclado
+            forge caps = _rd(args) & 4294967295;
+            _seat_caps = caps;
+            if ((caps & 1) != 0 && _pointer == 0) {
+                _pointer = _get_obj(_seat, 0, I_pointer, 6);
+            }
+            if ((caps & 2) != 0 && _keyboard == 0) {
+                _keyboard = _get_obj(_seat, 1, I_keyboard, 7);
+            }
+        }
+    }
+
+    // wl_seat.get_pointer / get_keyboard: new_id, depois anexa o dispatcher
+    abyss vein _get_obj(seat: stone, opcode: stone, iface: stone, tag: stone) -> stone {
+        _aw(0, 0);
+        forge o = _req(seat, opcode, iface, fault_call(F_proxy_version, seat), 0);
+        _attach(o, tag);
+        return o;
+    }
+
+    abyss vein _ev_pointer(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // enter(serial, surface, x, y): coordenadas em fixed (x256)
+            // o serial e exigido por wl_pointer.set_cursor: guarda o do enter
+            _ptr_serial = _rd(args) & 4294967295;
+            _in_serial = _ptr_serial;
+            _ptr_in = true;
+            _mx = _s32(_rd(args + 16) & 4294967295) >> 8;
+            _my = _s32(_rd(args + 24) & 4294967295) >> 8;
+            _push(EV_MOUSE_MOVE, _mx, _my, 0, 0, "", _mods);
+            _apply_cursor();
+        } else if (op == 1) {
+            _ptr_in = false;
+            _mx = 0 - 1;
+            _my = 0 - 1;
+            _push(EV_LEAVE, _mx, _my, 0, 0, "", _mods);
+        } else if (op == 2) {
+            // motion(time, x, y)
+            _mx = _s32(_rd(args + 8) & 4294967295) >> 8;
+            _my = _s32(_rd(args + 16) & 4294967295) >> 8;
+            _push(EV_MOUSE_MOVE, _mx, _my, 0, 0, "", _mods);
+        } else if (op == 3) {
+            // button(serial, time, button, state)
+            _in_serial = _rd(args) & 4294967295;
+            forge code = _rd(args + 16) & 4294967295;
+            forge st = _rd(args + 24) & 4294967295;
+            forge btn = 1;
+            if (code == 273) { btn = 3; }
+            else if (code == 274) { btn = 2; }
+            else if (code == 272) { btn = 1; }
+            else { btn = 4 + (code & 7); }
+            if (st == 1) {
+                _push(EV_MOUSE_DOWN, _mx, _my, btn, 0, "", _mods);
+            } else {
+                _push(EV_MOUSE_UP, _mx, _my, btn, 0, "", _mods);
+            }
+        } else if (op == 4) {
+            // axis(time, axis, value fixed): vertical +1 = para baixo (botao 5 do X11)
+            // Sem passos discretos neste quadro (roda com axis_discrete): acumula em
+            // fixed (x256) e emite um EV_WHEEL por 10.0 (2560) -- o touchpad manda
+            // valores pequenos e continuos. Botoes iguais ao X11: vertical +1 = para
+            // baixo (5); horizontal +2 = direita (7).
+            forge axis = _rd(args + 8) & 4294967295;
+            forge val = _s32(_rd(args + 16) & 4294967295);
+            forge b = 1;
+            if (axis == 1) { b = 2; }
+            if ((axis == 1 && _disc_h) || (axis != 1 && _disc_v)) { return; }
+            forge acc = _acc_v;
+            if (axis == 1) { acc = _acc_h; }
+            acc = acc + val;
+            while (acc >= 2560) {
+                _push(EV_WHEEL, _mx, _my, b, 0, "", _mods);
+                acc = acc - 2560;
+            }
+            while (acc <= 0 - 2560) {
+                _push(EV_WHEEL, _mx, _my, 0 - b, 0, "", _mods);
+                acc = acc + 2560;
+            }
+            if (axis == 1) { _acc_h = acc; } else { _acc_v = acc; }
+        } else if (op == 5) {
+            // frame: fim do quadro de eventos de ponteiro; limpa os passos discretos
+            _disc_v = false;
+            _disc_h = false;
+        } else if (op == 7) {
+            // axis_stop(time, axis): a rolagem parou; zera o acumulo do eixo
+            forge eixo = _rd(args + 8) & 4294967295;
+            if (eixo == 1) { _acc_h = 0; } else { _acc_v = 0; }
+        } else if (op == 8) {
+            // axis_discrete(axis, discrete): passos inteiros de um clique de roda;
+            // um EV_WHEEL por passo, e o axis do mesmo quadro nao e somado de novo
+            forge axis = _rd(args) & 4294967295;
+            forge steps = _s32(_rd(args + 8) & 4294967295);
+            forge b = 1;
+            forge sgn = 1;
+            if (axis == 1) { b = 2; _disc_h = true; } else { _disc_v = true; }
+            if (steps < 0) { sgn = -1; steps = 0 - steps; }
+            forge k = 0;
+            while (k < steps) {
+                _push(EV_WHEEL, _mx, _my, sgn * b, 0, "", _mods);
+                k++;
+            }
+        }
+    }
+
+    abyss vein _ev_keyboard(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // keymap(format u, fd h, size u)
+            forge fd = _s32(_rd(args + 8) & 4294967295);
+            forge size = _rd(args + 16) & 4294967295;
+            _load_keymap(fd, size);
+            _close_fd(fd);
+        } else if (op == 1) {
+            // enter(serial, surface, keys): guarda o serial (area de transferencia)
+            _in_serial = _rd(args) & 4294967295;
+            _rep_code = 0;
+        } else if (op == 3) {
+            // key(serial, time, key, state)
+            _in_serial = _rd(args) & 4294967295;
+            forge code = _rd(args + 16) & 4294967295;
+            forge st = _rd(args + 24) & 4294967295;
+            if (_xkb_state == 0) { return; }
+            forge xcode = code + 8;
+            if (st == 1) {
+                forge ks = fault_call(F_xkb_state_sym, _xkb_state, xcode) & 4294967295;
+                _key_event(ks, _mods);
+                if (_rep_rate > 0 && fault_call(F_xkb_repeats, _xkb_keymap, xcode) != 0) {
+                    _rep_code = xcode;
+                    _rep_sym = ks;
+                    _rep_at = now_ms() + _rep_delay;
+                }
+            } else if (xcode == _rep_code) {
+                _rep_code = 0;
+            }
+        } else if (op == 4) {
+            // modifiers(serial, depressed, latched, locked, group): bits iguais ao X11
+            forge dep = _rd(args + 8) & 4294967295;
+            forge lat = _rd(args + 16) & 4294967295;
+            forge loc = _rd(args + 24) & 4294967295;
+            forge grp = _rd(args + 32) & 4294967295;
+            _mods = (dep | lat | loc) & 15;
+            if (_xkb_state != 0) {
+                fault_call(F_xkb_state_update, _xkb_state, dep, lat, loc, 0, 0, grp);
+            }
+        } else if (op == 5) {
+            // repeat_info(rate i, delay i)
+            _rep_rate = _s32(_rd(args) & 4294967295);
+            _rep_delay = _s32(_rd(args + 8) & 4294967295);
+        }
+    }
+
+    // ── Arrastar e soltar e area de transferencia (wl_data_device / wl_data_offer) ──
+    vein _off_idx(o: stone) -> stone {
+        forge k = 0;
+        while (k < ofs_array_len(_off_ids)) {
+            if (ofs_array_get(_off_ids, k) == o) { return k; }
+            k++;
+        }
+        return 0 - 1;
+    }
+
+    vein _off_bits(o: stone) -> stone {
+        forge k = _off_idx(o);
+        if (k < 0) { return 0; }
+        return ofs_array_get(_off_mime, k);
+    }
+
+    // wl_data_offer.destroy (opcode 2, com WL_MARSHAL_FLAG_DESTROY) e tira da lista
+    abyss vein _off_drop(o: stone) -> void {
+        if (o == 0) { return; }
+        forge k = _off_idx(o);
+        if (k >= 0) {
+            forge ids: Array<stone> = [];
+            forge ms: Array<stone> = [];
+            forge i = 0;
+            while (i < ofs_array_len(_off_ids)) {
+                if (i != k) {
+                    ofs_array_push(ids, ofs_array_get(_off_ids, i));
+                    ofs_array_push(ms, ofs_array_get(_off_mime, i));
+                }
+                i++;
+            }
+            _off_ids = ids;
+            _off_mime = ms;
+        }
+        _req(o, 2, 0, fault_call(F_proxy_version, o), 1);
+    }
+
+    // eventos de wl_data_offer: offer(mime) diz que tipos a oferta tem
+    abyss vein _ev_offer(o: stone, op: stone, args: stone) -> void {
+        if (op != 0) { return; }
+        forge mime = _cstr_read(_rd(args));
+        forge bit = 0;
+        if (ofs_str_eq(mime, "text/uri-list")) { bit = 1; }
+        else if (ofs_str_eq(mime, "text/plain;charset=utf-8") || ofs_str_eq(mime, "UTF8_STRING")) { bit = 2; }
+        else if (ofs_str_eq(mime, "text/plain")) { bit = 4; }
+        if (bit == 0) { return; }
+        forge k = _off_idx(o);
+        if (k < 0) { return; }
+        ofs_array_set(_off_mime, k, ofs_array_get(_off_mime, k) | bit);
+    }
+
+    // wl_data_offer.receive(mime, fd) por um pipe: le tudo o que a origem escrever (ate 2 s parado)
+    abyss vein _receive(o: stone, mime: obsidian) -> obsidian {
+        if (_pipebuf == 0) { _pipebuf = ofs_alloc(4096) as stone; }
+        forge rp: i32 = 0 as i32;
+        fracture { rp = pipe(_pipebuf as *i32); }
+        if (rp != (0 as i32)) { return ""; }
+        forge fds = _rd(_pipebuf);
+        forge rfd = fds & 4294967295;
+        forge wfd = (fds >> 32) & 4294967295;
+        _aw(0, _cstr(mime));
+        _aw(1, wfd);
+        _req(o, 1, 0, fault_call(F_proxy_version, o), 0);
+        fault_call(F_flush, _display);
+        _c_close(wfd as i32);
+        if (_pfd == null) { _pfd = ofs_alloc(8); }
+        forge out = "";
+        forge vivo = true;
+        while (vivo) {
+            _wr(_pfd as stone, rfd | (1 * 4294967296));
+            if (_c_poll(_pfd as stone, 1, 2000) <= 0) {
+                vivo = false;
+            } else {
+                forge n = read(rfd as i32, _ptr_of(_pipebuf), 4096);
+                if (n <= 0) {
+                    vivo = false;
+                } else {
+                    out = out + ofs_str_substr_c(_pipebuf, n);
+                }
+            }
+        }
+        _c_close(rfd as i32);
+        return out;
+    }
+
+    // text/uri-list -> um EV_DROP por arquivo (so file://, com %XX decodificado)
+    abyss vein _push_uris(s: obsidian, x: stone, y: stone) -> void {
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        while (i < n) {
+            forge j = i;
+            while (j < n && ofs_str_char_at(s, j) != 10 && ofs_str_char_at(s, j) != 13) { j++; }
+            forge linha = ofs_str_substr(s, i, j - i);
+            forge ln = ofs_str_len(linha);
+            if (ln > 7 && ofs_str_eq(ofs_str_substr(linha, 0, 7), "file://")) {
+                forge k = 7;
+                while (k < ln && ofs_str_char_at(linha, k) != 47) { k++; }
+                forge buf = ofs_alloc(ln + 1) as stone;
+                forge o = 0;
+                while (k < ln) {
+                    forge c = ofs_str_char_at(linha, k);
+                    if (c == 37 && k + 2 < ln && _hexv(ofs_str_char_at(linha, k + 1)) >= 0 && _hexv(ofs_str_char_at(linha, k + 2)) >= 0) {
+                        c = _hexv(ofs_str_char_at(linha, k + 1)) * 16 + _hexv(ofs_str_char_at(linha, k + 2));
+                        k = k + 2;
+                    }
+                    _wr_byte(buf + o, c);
+                    o++;
+                    k++;
+                }
+                _wr_byte(buf + o, 0);
+                if (o > 0) { _push(EV_DROP, x, y, 0, 0, buf as obsidian, _mods); }
+            }
+            i = j + 1;
+        }
+    }
+
+    vein _hexv(c: stone) -> stone {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        return 0 - 1;
+    }
+
+    // eventos de wl_data_device
+    abyss vein _ev_data_device(op: stone, args: stone) -> void {
+        if (op == 0) {
+            // data_offer(new_id): a libwayland ja criou o proxy; ouve os tipos que ele anuncia
+            forge o = _rd(args);
+            if (o == 0) { return; }
+            _attach(o, 13);
+            ofs_array_push(_off_ids, o);
+            ofs_array_push(_off_mime, 0);
+        } else if (op == 1) {
+            // enter(serial, surface, x, y, offer): aceita so se houver text/uri-list (arquivos)
+            forge serial = _rd(args) & 4294967295;
+            _dnd_x = _s32(_rd(args + 16) & 4294967295) >> 8;
+            _dnd_y = _s32(_rd(args + 24) & 4294967295) >> 8;
+            forge o = _rd(args + 32);
+            if (_dnd_offer != 0 && _dnd_offer != o) { _off_drop(_dnd_offer); }
+            _dnd_offer = o;
+            if (o == 0) { return; }
+            forge ver = fault_call(F_proxy_version, o);
+            if ((_off_bits(o) & 1) != 0) {
+                _aw(0, serial);
+                _aw(1, _cstr("text/uri-list"));
+                _req(o, 0, 0, ver, 0);
+                if (ver >= 3) {
+                    // set_actions(copy, copy) = opcode 4
+                    _aw(0, 1);
+                    _aw(1, 1);
+                    _req(o, 4, 0, ver, 0);
+                }
+            } else {
+                _aw(0, serial);
+                _aw(1, 0);
+                _req(o, 0, 0, ver, 0);
+            }
+        } else if (op == 2) {
+            // leave: o arrasto saiu (ou foi cancelado)
+            if (_dnd_offer != 0) { _off_drop(_dnd_offer); }
+            _dnd_offer = 0;
+        } else if (op == 3) {
+            // motion(time, x, y)
+            _dnd_x = _s32(_rd(args + 8) & 4294967295) >> 8;
+            _dnd_y = _s32(_rd(args + 16) & 4294967295) >> 8;
+        } else if (op == 4) {
+            // drop: le a lista de arquivos, avisa o fim (finish, v3) e libera a oferta
+            forge o = _dnd_offer;
+            _dnd_offer = 0;
+            if (o == 0) { return; }
+            if ((_off_bits(o) & 1) != 0) {
+                _push_uris(_receive(o, "text/uri-list"), _dnd_x, _dnd_y);
+                if (fault_call(F_proxy_version, o) >= 3) {
+                    _req(o, 3, 0, fault_call(F_proxy_version, o), 0);
+                }
+            }
+            _off_drop(o);
+        } else if (op == 5) {
+            // selection(offer): nova area de transferencia (a anterior deixa de valer)
+            forge o = _rd(args);
+            if (_sel_offer != 0 && _sel_offer != o) { _off_drop(_sel_offer); }
+            _sel_offer = o;
+        }
+    }
+
+    // eventos de wl_data_source: send(mime, fd) = escrever o texto no fd; cancelled = perdemos a posse
+    abyss vein _ev_source(o: stone, op: stone, args: stone) -> void {
+        if (op == 1) {
+            forge fd = _s32(_rd(args + 8) & 4294967295);
+            forge n = ofs_str_len(_src_text);
+            if (n > 0) {
+                forge base = _src_text as stone;
+                forge feito = 0;
+                forge ok = true;
+                while (ok && feito < n) {
+                    forge w = write(fd as i32, _ptr_of(base + feito), n - feito);
+                    if (w <= 0) { ok = false; } else { feito = feito + w; }
+                }
+            }
+            _c_close(fd as i32);
+        } else if (op == 2) {
+            if (o == _src) { _src = 0; _src_text = ""; }
+            fault_call(F_proxy_destroy, o);
+        }
+    }
+
+    // Poe texto na area de transferencia. O compositor exige um serial de entrada recente
+    // (tecla, clique ou foco do teclado): sem nenhum ainda, devolve false.
+    abyss vein set_clipboard(t: obsidian) -> bool {
+        if (_display == 0 || _ddm == 0 || _ddev == 0 || I_dsource == 0) { return false; }
+        _pump();
+        if (_in_serial == 0) { return false; }
+        // quem le pode fechar o pipe antes do fim: ignora SIGPIPE (13), como GTK e Qt fazem; o
+        // signal vem da libc que a libwayland ja trouxe para o processo
+        if (!_sigpipe_off) {
+            forge lc: stone = 0;
+            lc = dlopen("libc.so.6", 2);
+            if (lc != 0) {
+                forge f: stone = 0;
+                f = _wlwin_dl(lc, "signal");
+                if (f != 0) { fault_call(f, 13, 1); }
+            }
+            _sigpipe_off = true;
+        }
+        // create_data_source(new_id) = opcode 0 do manager
+        _aw(0, 0);
+        forge src = _req(_ddm, 0, I_dsource, _ddm_ver, 0);
+        if (src == 0) { return false; }
+        _attach(src, 14);
+        _aw(0, _cstr("text/plain;charset=utf-8"));
+        _req(src, 0, 0, _ddm_ver, 0);
+        _aw(0, _cstr("text/plain"));
+        _req(src, 0, 0, _ddm_ver, 0);
+        _aw(0, _cstr("UTF8_STRING"));
+        _req(src, 0, 0, _ddm_ver, 0);
+        // set_selection(source, serial) = opcode 1 do data_device; a fonte antiga recebe cancelled
+        _aw(0, src);
+        _aw(1, _in_serial);
+        _req(_ddev, 1, 0, _ddm_ver, 0);
+        _src = src;
+        _src_text = t;
+        fault_call(F_flush, _display);
+        return true;
+    }
+
+    // Texto da area de transferencia ("" se vazia, sem texto ou sem foco do teclado)
+    abyss vein clipboard() -> obsidian {
+        if (_display == 0) { return ""; }
+        _pump();
+        // somos os donos: ler pelo pipe travaria (o pedido de envio chega no nosso proprio laco)
+        if (_src != 0) { return _src_text; }
+        if (_sel_offer == 0) { return ""; }
+        forge b = _off_bits(_sel_offer);
+        if ((b & 2) != 0) { return _receive(_sel_offer, "text/plain;charset=utf-8"); }
+        if ((b & 4) != 0) { return _receive(_sel_offer, "text/plain"); }
+        return "";
+    }
+
+    abyss vein _close_fd(fd: stone) -> void {
+        _c_close(fd);
+    }
+
+    abyss vein _load_keymap(fd: stone, size: stone) -> void {
+        if (_xkb_ctx == 0 || size <= 0) { return; }
+        // PROT_READ = 1, MAP_PRIVATE = 2
+        forge m = _addr_of(mmap(null, size, 1, 2, fd as i32, 0));
+        if (m == 0 - 1) { return; }
+        if (_xkb_keymap != 0) {
+            fault_call(F_xkb_state_update, _xkb_state, 0, 0, 0, 0, 0, 0);
+        }
+        // XKB_KEYMAP_FORMAT_TEXT_V1 = 1
+        forge km = fault_call(F_xkb_keymap_buf, _xkb_ctx, m, size, 1, 0);
+        munmap(_ptr_of(m), size);
+        if (km == 0) { return; }
+        _xkb_keymap = km;
+        _xkb_state = fault_call(F_xkb_state_new, km);
+    }
+
+    // ── Tempo ────────────────────────────────────────────────────────────
+    vein now_ms() -> stone {
+        fracture {
+            if (_ts == null) { _ts = ofs_alloc(16); }
+            clock_gettime(1, _ts);
+            forge ps: *stone = _ts;
+            forge pn: *stone = fault_step(_ts, 1);
+            forge sec = 0;
+            forge nsec = 0;
+            fracture {
+                sec = *ps;
+                nsec = *pn;
+            }
+            return sec * 1000 + nsec / 1000000;
+        }
+    }
+
+    vein sleep_ms(ms: stone) -> void {
+        usleep(ms * 1000);
+    }
+
+    // ── Carga das bibliotecas e abertura ─────────────────────────────────
+    abyss vein _load_libs() -> bool {
+        _lib = dlopen("libwayland-client.so.0", 2);
+        if (_lib == 0) { return false; }
+        F_connect = _wlwin_dl(_lib, "wl_display_connect");
+        F_disconnect = _wlwin_dl(_lib, "wl_display_disconnect");
+        F_get_fd = _wlwin_dl(_lib, "wl_display_get_fd");
+        F_flush = _wlwin_dl(_lib, "wl_display_flush");
+        F_roundtrip = _wlwin_dl(_lib, "wl_display_roundtrip");
+        F_dispatch_pending = _wlwin_dl(_lib, "wl_display_dispatch_pending");
+        F_prepare_read = _wlwin_dl(_lib, "wl_display_prepare_read");
+        F_read_events = _wlwin_dl(_lib, "wl_display_read_events");
+        F_cancel_read = _wlwin_dl(_lib, "wl_display_cancel_read");
+        F_display_error = _wlwin_dl(_lib, "wl_display_get_error");
+        F_marshal = _wlwin_dl(_lib, "wl_proxy_marshal_array_flags");
+        F_add_dispatcher = _wlwin_dl(_lib, "wl_proxy_add_dispatcher");
+        F_proxy_version = _wlwin_dl(_lib, "wl_proxy_get_version");
+        F_proxy_destroy = _wlwin_dl(_lib, "wl_proxy_destroy");
+        I_display = _wlwin_dl(_lib, "wl_display_interface");
+        I_registry = _wlwin_dl(_lib, "wl_registry_interface");
+        I_compositor = _wlwin_dl(_lib, "wl_compositor_interface");
+        I_shm = _wlwin_dl(_lib, "wl_shm_interface");
+        I_shm_pool = _wlwin_dl(_lib, "wl_shm_pool_interface");
+        I_buffer = _wlwin_dl(_lib, "wl_buffer_interface");
+        I_surface = _wlwin_dl(_lib, "wl_surface_interface");
+        I_seat = _wlwin_dl(_lib, "wl_seat_interface");
+        I_pointer = _wlwin_dl(_lib, "wl_pointer_interface");
+        I_keyboard = _wlwin_dl(_lib, "wl_keyboard_interface");
+        I_output = _wlwin_dl(_lib, "wl_output_interface");
+        I_callback = _wlwin_dl(_lib, "wl_callback_interface");
+        I_ddm = _wlwin_dl(_lib, "wl_data_device_manager_interface");
+        I_ddev = _wlwin_dl(_lib, "wl_data_device_interface");
+        I_doffer = _wlwin_dl(_lib, "wl_data_offer_interface");
+        I_dsource = _wlwin_dl(_lib, "wl_data_source_interface");
+        if (F_connect == 0 || F_marshal == 0 || F_add_dispatcher == 0 || I_compositor == 0) { return false; }
+        if (!wl_xdg_shell.build(_lib)) { return false; }
+        F_dispatch_addr = fault_addr(_dispatch);
+        _xkb_lib = dlopen("libxkbcommon.so.0", 2);
+        if (_xkb_lib != 0) {
+            F_xkb_ctx_new = _wlwin_dl(_xkb_lib, "xkb_context_new");
+            F_xkb_keymap_buf = _wlwin_dl(_xkb_lib, "xkb_keymap_new_from_buffer");
+            F_xkb_state_new = _wlwin_dl(_xkb_lib, "xkb_state_new");
+            F_xkb_state_update = _wlwin_dl(_xkb_lib, "xkb_state_update_mask");
+            F_xkb_state_sym = _wlwin_dl(_xkb_lib, "xkb_state_key_get_one_sym");
+            F_xkb_repeats = _wlwin_dl(_xkb_lib, "xkb_keymap_key_repeats");
+            if (F_xkb_ctx_new != 0) {
+                _xkb_ctx = fault_call(F_xkb_ctx_new, 0);
+            }
+        }
+        _egl_lib = dlopen("libwayland-egl.so.1", 2);
+        if (_egl_lib != 0) {
+            F_egl_window_create = _wlwin_dl(_egl_lib, "wl_egl_window_create");
+        }
+        _cur_lib = dlopen("libwayland-cursor.so.0", 2);
+        if (_cur_lib != 0) {
+            F_cur_theme_load = _wlwin_dl(_cur_lib, "wl_cursor_theme_load");
+            F_cur_theme_get = _wlwin_dl(_cur_lib, "wl_cursor_theme_get_cursor");
+            F_cur_image_buffer = _wlwin_dl(_cur_lib, "wl_cursor_image_get_buffer");
+            F_cur_theme_destroy = _wlwin_dl(_cur_lib, "wl_cursor_theme_destroy");
+        }
+        return true;
+    }
+
+    // Le e processa eventos que ja chegaram (sem bloquear)
+    abyss vein _pump() -> void {
+        if (_lib == 0 || _display == 0) { return; }
+        // prepare_read devolve != 0 se ha eventos ja lidos: despacha antes
+        while (fault_call(F_prepare_read, _display) != 0) {
+            fault_call(F_dispatch_pending, _display);
+        }
+        fault_call(F_flush, _display);
+        if (_pfd == null) { _pfd = ofs_alloc(8); }
+        // struct pollfd { int fd; short events; short revents; } com POLLIN = 1
+        _wr(_pfd as stone, (fault_call(F_get_fd, _display) & 4294967295) | (1 * 4294967296));
+        if (_c_poll(_pfd as stone, 1, 0) > 0) {
+            fault_call(F_read_events, _display);
+        } else {
+            fault_call(F_cancel_read, _display);
+        }
+        fault_call(F_dispatch_pending, _display);
+        _repeat_tick();
+    }
+
+    // Repeticao de tecla (o Wayland nao repete no servidor)
+    abyss vein _repeat_tick() -> void {
+        if (_rep_code == 0) { return; }
+        forge now = now_ms();
+        if (now < _rep_at) { return; }
+        _key_event(_rep_sym, _mods);
+        if (_rep_rate > 0) { _rep_at = now + 1000 / _rep_rate; }
+    }
+
+    vein _close_quiet() -> void {
+        _open = false;
+    }
+
+    // Abre a janela. Retorna false (com aviso) se nao houver Wayland.
+    abyss vein open(title: obsidian, w: stone, h: stone) -> bool {
+        if (!_load_libs()) {
+            echo("[wlwin] libwayland-client indisponivel (WAYLAND_DISPLAY definido?)");
+            return false;
+        }
+        _display = fault_call(F_connect, 0);
+        if (_display == 0) {
+            echo("[wlwin] sem display Wayland (WAYLAND_DISPLAY nao definido?)");
+            return false;
+        }
+        _argbuf = ofs_alloc(64);
+        _aw(0, 0);
+        _registry = _req(_display, 1, I_registry, fault_call(F_proxy_version, _display), 0);
+        _attach(_registry, 1);
+        fault_call(F_roundtrip, _display);
+        if (_compositor == 0 || _shm == 0 || _wm_base == 0) {
+            echo("[wlwin] o compositor nao oferece wl_compositor, wl_shm e xdg_wm_base");
+            fault_call(F_disconnect, _display);
+            _display = 0;
+            return false;
+        }
+        // roundtrip extra: capabilities do seat, output scale, decoracao
+        fault_call(F_roundtrip, _display);
+        if (_ddm != 0 && _seat != 0 && _ddev == 0) {
+            // get_data_device(new_id, seat) = opcode 1: arrastar e soltar e area de transferencia
+            _aw(0, 0);
+            _aw(1, _seat);
+            _ddev = _req(_ddm, 1, I_ddev, _ddm_ver, 0);
+            _attach(_ddev, 12);
+        }
+        _w = w;
+        _h = h;
+        _title = title;
+        // superficie; o papel (xdg_surface + toplevel) e do libdecor ou nosso
+        _aw(0, 0);
+        _surface = _req(_compositor, 0, I_surface, _comp_ver, 0);
+        _attach(_surface, 8);
+        if (!_frameless && _want_libdecor() && _ld_start(title, w, h)) {
+            // libdecor criou xdg_surface/toplevel e a decoracao (ele faz o commit do map)
+        } else {
+            _aw(0, 0);
+            _aw(1, _surface);
+            _xdg_surface = _req(_wm_base, 2, wl_xdg_shell.interface_xdg_surface(), _wm_ver, 0);
+            _attach(_xdg_surface, 3);
+            _aw(0, 0);
+            _toplevel = _req(_xdg_surface, 1, wl_xdg_shell.interface_xdg_toplevel(), 1, 0);
+            _attach(_toplevel, 4);
+            _set_str(_toplevel, 2, title);
+            _set_str(_toplevel, 3, _app_id);
+            if (_deco_mgr != 0) {
+                // get_toplevel_decoration(new_id, toplevel): pede decoracao do servidor
+                _aw(0, 0);
+                _aw(1, _toplevel);
+                _deco = _req(_deco_mgr, 1, wl_xdg_shell.interface_zxdg_toplevel_decoration_v1(), 1, 0);
+                _attach(_deco, 11);
+                // set_mode(2 = servidor; 1 = cliente, quando o app desenha a propria barra)
+                if (_frameless) { _aw(0, 1); } else { _aw(0, 2); }
+                _req(_deco, 1, 0, 1, 0);
+            }
+            // primeiro commit sem buffer: o servidor responde com configure
+            _req(_surface, 6, 0, _comp_ver, 0);
+        }
+        fault_call(F_roundtrip, _display);
+        _open = true;
+        _disp_ok = true;
+        _pend_w = 0;
+        _pend_h = 0;
+        _cur_cursor = -1;
+        // a fila NAO e zerada aqui: o primeiro configure (EV_EXPOSE) chega no roundtrip acima
+        return true;
+    }
+
+    // Define uma string (set_title = 2, set_app_id = 3) num xdg_toplevel
+    abyss vein _set_str(proxy: stone, opcode: stone, s: obsidian) -> void {
+        _aw(0, _cstr(s));
+        _req(proxy, opcode, 0, 1, 0);
+    }
+
+    // ── Decoracao por libdecor (fallback) ─────────────────────────────────
+    // Usada quando o compositor nao anuncia zxdg_decoration_manager_v1 (ex.: GNOME).
+    // libdecor cria o xdg_surface/toplevel sobre a nossa superficie e desenha a
+    // barra (libdecor-cairo/gtk). OFS_WL_DECOR=libdecor forca esse caminho (teste);
+    // OFS_WL_DECOR=xdg forca o caminho xdg. Sem libdecor-0.so.0: sem barra.
+    abyss vein _want_libdecor() -> bool {
+        forge m = getenv("OFS_WL_DECOR");
+        if (m != null) {
+            if (ofs_str_eq(m, "libdecor")) { return true; }
+            if (ofs_str_eq(m, "xdg")) { return false; }
+        }
+        return _deco_mgr == 0;
+    }
+
+    abyss vein _ld_load() -> bool {
+        if (_ld_lib == 0) { _ld_lib = dlopen("libdecor-0.so.0", 2); }
+        if (_ld_lib == 0) { return false; }
+        F_ld_new = _wlwin_dl(_ld_lib, "libdecor_new");
+        F_ld_unref = _wlwin_dl(_ld_lib, "libdecor_unref");
+        F_ld_decorate = _wlwin_dl(_ld_lib, "libdecor_decorate");
+        F_ld_frame_unref = _wlwin_dl(_ld_lib, "libdecor_frame_unref");
+        F_ld_frame_set_title = _wlwin_dl(_ld_lib, "libdecor_frame_set_title");
+        F_ld_frame_set_app_id = _wlwin_dl(_ld_lib, "libdecor_frame_set_app_id");
+        F_ld_frame_map = _wlwin_dl(_ld_lib, "libdecor_frame_map");
+        F_ld_frame_get_toplevel = _wlwin_dl(_ld_lib, "libdecor_frame_get_xdg_toplevel");
+        F_ld_frame_set_min = _wlwin_dl(_ld_lib, "libdecor_frame_set_min_content_size");
+        F_ld_frame_commit = _wlwin_dl(_ld_lib, "libdecor_frame_commit");
+        F_ld_state_new = _wlwin_dl(_ld_lib, "libdecor_state_new");
+        F_ld_state_free = _wlwin_dl(_ld_lib, "libdecor_state_free");
+        F_ld_conf_size = _wlwin_dl(_ld_lib, "libdecor_configuration_get_content_size");
+        if (F_ld_new == 0 || F_ld_unref == 0 || F_ld_decorate == 0 || F_ld_frame_unref == 0) { return false; }
+        if (F_ld_frame_set_title == 0 || F_ld_frame_set_app_id == 0 || F_ld_frame_map == 0) { return false; }
+        if (F_ld_frame_commit == 0 || F_ld_state_new == 0 || F_ld_state_free == 0 || F_ld_conf_size == 0) { return false; }
+        return true;
+    }
+
+    abyss vein _ld_zero(addr: stone, n: stone) -> void {
+        forge k = 0;
+        while (k < n) {
+            _wr(addr + k, 0);
+            k = k + 8;
+        }
+    }
+
+    // libdecor_interface.error(context, error, message)
+    abyss vein _ld_error(ctx: stone, err: stone, msg: stone) -> void {
+        echo("[wlwin] libdecor: " + _cstr_read(msg));
+    }
+
+    // libdecor_frame_interface.configure(frame, configuration, user_data):
+    // aplica o tamanho do servidor (ou o pedido) e confirma com libdecor_frame_commit
+    abyss vein _ld_configure(frame: stone, conf: stone, data: stone) -> void {
+        forge nw = _w;
+        forge nh = _h;
+        // libdecor_configuration_get_content_size(conf, frame, int *w, int *h) -> bool
+        forge got = fault_call(F_ld_conf_size, conf, frame, _ld_cell, _ld_cell + 4) & 255;
+        if (got != 0) {
+            nw = _rd(_ld_cell) & 4294967295;
+            nh = _rd(_ld_cell + 4) & 4294967295;
+        }
+        _resize_to(nw, nh);
+        forge st = fault_call(F_ld_state_new, _w, _h);
+        fault_call(F_ld_frame_commit, frame, st, conf);
+        fault_call(F_ld_state_free, st);
+        _configured = true;
+        _push(EV_EXPOSE, 0, 0, 0, 0, "", 0);
+    }
+
+    // libdecor_frame_interface.close(frame, user_data): o X da barra
+    abyss vein _ld_close(frame: stone, data: stone) -> void {
+        _open = false;
+        _push(EV_CLOSE, 0, 0, 0, 0, "", 0);
+    }
+
+    // libdecor_frame_interface.commit / dismiss_popup: nada a fazer aqui
+    abyss vein _ld_commit(frame: stone, data: stone) -> void {
+    }
+
+    abyss vein _ld_dismiss(frame: stone, seat: stone, data: stone) -> void {
+    }
+
+    // Cria contexto e frame do libdecor sobre _surface. false = indisponivel.
+    abyss vein _ld_start(title: obsidian, w: stone, h: stone) -> bool {
+        if (!_ld_load()) { return false; }
+        if (_ld_iface == 0) {
+            // structs de callbacks: zeradas; os slots reservados ficam 0
+            _ld_iface = ofs_alloc(128);
+            _ld_fiface = ofs_alloc(128);
+            _ld_cell = ofs_alloc(16);
+            _ld_zero(_ld_iface, 128);
+            _ld_zero(_ld_fiface, 128);
+            _wr(_ld_iface, fault_addr(_ld_error));
+            _wr(_ld_fiface, fault_addr(_ld_configure));
+            _wr(_ld_fiface + 8, fault_addr(_ld_close));
+            _wr(_ld_fiface + 16, fault_addr(_ld_commit));
+            _wr(_ld_fiface + 24, fault_addr(_ld_dismiss));
+        }
+        _ld_ctx = fault_call(F_ld_new, _display, _ld_iface);
+        if (_ld_ctx == 0) { return false; }
+        _ld_frame = fault_call(F_ld_decorate, _ld_ctx, _surface, _ld_fiface, 0);
+        if (_ld_frame == 0) {
+            fault_call(F_ld_unref, _ld_ctx);
+            _ld_ctx = 0;
+            return false;
+        }
+        fault_call(F_ld_frame_set_title, _ld_frame, _cstr(title));
+        fault_call(F_ld_frame_set_app_id, _ld_frame, _cstr(_app_id));
+        fault_call(F_ld_frame_map, _ld_frame);
+        _ld_on = true;
+        return true;
+    }
+
+    // Quem desenha a barra: "libdecor", "server" (xdg-decoration), "none" (sem barra)
+    vein decor() -> obsidian {
+        if (_ld_on) { return "libdecor"; }
+        if (_deco_mode == 2) { return "server"; }
+        return "none";
+    }
+
+    abyss vein close() -> void {
+        if (_display == 0) { return; }
+        if (_pool_mem != 0) { _pool_release(); }
+        if (_ld_frame != 0) { fault_call(F_ld_frame_unref, _ld_frame); }
+        if (_ld_ctx != 0) { fault_call(F_ld_unref, _ld_ctx); }
+        _ld_frame = 0;
+        _ld_ctx = 0;
+        _ld_on = false;
+        if (_cur_theme != 0 && F_cur_theme_destroy != 0) { fault_call(F_cur_theme_destroy, _cur_theme); }
+        if (_toplevel != 0) { fault_call(F_proxy_destroy, _toplevel); }
+        if (_xdg_surface != 0) { fault_call(F_proxy_destroy, _xdg_surface); }
+        if (_cursor_surface != 0) { fault_call(F_proxy_destroy, _cursor_surface); }
+        if (_surface != 0) { fault_call(F_proxy_destroy, _surface); }
+        if (_ddev != 0) { fault_call(F_proxy_destroy, _ddev); }
+        if (_ddm != 0) { fault_call(F_proxy_destroy, _ddm); }
+        fault_call(F_disconnect, _display);
+        // zera todo o estado da conexao: um open() depois (ex.: girar o OAL) recria
+        // seat, ponteiro, teclado e globais; sem isso o ponteiro antigo bloqueia o novo
+        _display = 0;
+        _registry = 0;
+        _compositor = 0;
+        _shm = 0;
+        _seat = 0;
+        _seat_caps = 0;
+        _ddm = 0;
+        _ddev = 0;
+        _off_ids = [];
+        _off_mime = [];
+        _dnd_offer = 0;
+        _sel_offer = 0;
+        _src = 0;
+        _src_text = "";
+        _in_serial = 0;
+        _pointer = 0;
+        _keyboard = 0;
+        _wm_base = 0;
+        _deco_mgr = 0;
+        _icon_mgr = 0;
+        _deco = 0;
+        _deco_mode = 0;
+        _output = 0;
+        _surface = 0;
+        _xdg_surface = 0;
+        _toplevel = 0;
+        _cursor_surface = 0;
+        _cur_theme = 0;
+        _cur_w0 = 0;
+        _cur_w1 = 0;
+        _cur_w2 = 0;
+        _frame_cb = 0;
+        _frame_done = false;
+        _buf0 = 0;
+        _buf1 = 0;
+        _pool = 0;
+        _cur_cursor = -1;
+        _ptr_serial = 0;
+        _ptr_in = false;
+        _xkb_state = 0;
+        _xkb_keymap = 0;
+        _rep_code = 0;
+        _mods = 0;
+        _dead = 0;
+        _pend_w = 0;
+        _pend_h = 0;
+        _scale = 1;
+        _q = [];
+        _qh = 0;
+        _open = false;
+        _configured = false;
+        _disp_ok = false;
+    }
+
+    vein is_open() -> bool {
+        return _open;
+    }
+
+    vein width() -> stone {
+        return _w;
+    }
+
+    vein height() -> stone {
+        return _h;
+    }
+
+    // escala de HiDPI reportada pelo wl_output (1 = sem escala)
+    // DPI: 96; no Wayland a escala HiDPI chega por scale() (buffer_scale do wl_output)
+    vein dpi() -> stone {
+        // OFS_DPI forca o valor (ex.: 144 = escala 1,5)
+        forge fd = getenv("OFS_DPI");
+        if (fd != null && ofs_str_len(fd) > 0) {
+            forge n = 0;
+            forge i = 0;
+            while (i < ofs_str_len(fd)) {
+                forge c = ofs_str_char_at(fd, i);
+                if (c >= 48 && c <= 57) { n = n * 10 + (c - 48); }
+                i++;
+            }
+            if (n >= 48 && n <= 960) { return n; }
+        }
+        return 96;
+    }
+
+    vein scale() -> stone {
+        return _scale;
+    }
+
+    vein mouse_x() -> stone {
+        return _mx;
+    }
+
+    vein mouse_y() -> stone {
+        return _my;
+    }
+
+    // true se a janela ja recebeu o primeiro configure
+    vein configured() -> bool {
+        return _configured;
+    }
+
+    // true se o servidor desenha a barra de titulo (decoracao do servidor)
+    vein server_decorations() -> bool {
+        return _deco_mode == 2;
+    }
+
+    // Diagnostico (testes): seat com ponteiro/teclado criados nesta conexao
+    vein has_pointer() -> bool { return _pointer != 0; }
+    vein has_keyboard() -> bool { return _keyboard != 0; }
+
+    // Erro de protocolo do display (wl_display_get_error); 0 = nenhum. Faz um
+    // roundtrip antes: o erro de um pedido so aparece ao ler a resposta do servidor.
+    abyss vein protocol_error() -> stone {
+        if (_display == 0 || F_display_error == 0) { return 0; }
+        fault_call(F_roundtrip, _display);
+        return fault_call(F_display_error, _display) & 4294967295;
+    }
+
+    // Largura do cursor carregado para a forma (libwayland-cursor); 0 = indisponivel
+    abyss vein cursor_size(kind: stone) -> stone {
+        forge wc = _cur_get(kind);
+        if (wc == 0) { return 0; }
+        forge img = _rd(_rd(wc + 8));
+        return _rd(img) & 4294967295;
+    }
+
+    // contadores (para testes): quadros apresentados, descartados, callbacks
+    vein presented() -> stone { return _presented; }
+    vein skipped() -> stone { return _skipped; }
+    vein frames_done() -> stone { return _frames; }
+
+    // Tamanho minimo em pixels logicos (0 = sem limite): xdg_toplevel.set_min_size ou, com
+    // libdecor, libdecor_frame_set_min_content_size; vale no proximo commit da superficie
+    vein set_frameless(on: bool) -> void { _frameless = on; }
+
+    // Fundo transparente (cantos arredondados, sombra da janela sem borda): buffers ARGB8888
+    // com alfa pre-multiplicado. Pode mudar com a janela aberta: os buffers sao refeitos no
+    // proximo present.
+    vein set_alpha(on: bool) -> void {
+        if (on == _alpha) { return; }
+        _alpha = on;
+        _pool_w = 0;
+    }
+    vein alpha() -> bool { return _alpha; }
+
+    // xdg_toplevel.move(seat, serial): o compositor move a janela enquanto o botao estiver preso
+    abyss vein start_move() -> void {
+        if (_ld_on || _toplevel == 0 || _seat == 0) { return; }
+        _aw(0, _seat);
+        _aw(1, _in_serial);
+        _req(_toplevel, 5, 0, 1, 0);
+        fault_call(F_flush, _display);
+    }
+
+    // xdg_toplevel.set_minimized (13), set_maximized (9) / unset_maximized (10)
+    abyss vein minimize() -> void {
+        if (_ld_on || _toplevel == 0) { return; }
+        _req(_toplevel, 13, 0, 1, 0);
+        fault_call(F_flush, _display);
+    }
+
+    abyss vein toggle_maximize() -> void {
+        if (_ld_on || _toplevel == 0) { return; }
+        if (_maxed) { _req(_toplevel, 10, 0, 1, 0); } else { _req(_toplevel, 9, 0, 1, 0); }
+        fault_call(F_flush, _display);
+    }
+
+    vein is_maximized() -> bool { return _maxed; }
+
+    abyss vein set_min_size(w: stone, h: stone) -> void {
+        if (_ld_on && _ld_frame != 0) {
+            if (F_ld_frame_set_min != 0) { fault_call(F_ld_frame_set_min, _ld_frame, w, h); }
+        } else if (_toplevel != 0) {
+            _aw(0, w);
+            _aw(1, h);
+            _req(_toplevel, 8, 0, 1, 0);
+        }
+    }
+
+    abyss vein set_title(t: obsidian) -> void {
+        if (_ld_on && _ld_frame != 0) {
+            // com libdecor o papel e dele: o titulo vai pela API do libdecor
+            _title = t;
+            fault_call(F_ld_frame_set_title, _ld_frame, _cstr(t));
+        } else if (_toplevel != 0) {
+            _title = t;
+            _set_str(_toplevel, 2, t);
+        }
+    }
+
+    // Forma do cursor (CURSOR_ARROW/HAND/TEXT, iguais ao x11win). Aplica ja se o
+    // ponteiro estiver sobre a janela; senao, aplica no proximo enter.
+    // Usa libwayland-cursor (tema XCURSOR); sem ela, o compositor escolhe.
+    vein set_cursor(kind: stone) -> void {
+        _cur_cursor = kind;
+        _apply_cursor();
+    }
+
+    // ── Cursor (libwayland-cursor) ───────────────────────────────────────
+    // Nomes do tema por forma, pela ordem de preferencia (como o XC_* do X11:
+    // 0 = left_ptr/seta, 1 = hand2/mao, 2 = xterm/texto).
+    abyss vein _cur_name(kind: stone, i: stone) -> obsidian {
+        if (kind == 1) {
+            if (i == 0) { return "hand2"; }
+            return "pointer";
+        }
+        if (kind == 2) {
+            if (i == 0) { return "xterm"; }
+            return "text";
+        }
+        if (i == 0) { return "left_ptr"; }
+        return "default";
+    }
+
+    // Tamanho do cursor: XCURSOR_SIZE (digitos) ou 24
+    abyss vein _cur_size() -> stone {
+        forge s = getenv("XCURSOR_SIZE");
+        if (s == null) { return 24; }
+        forge len = ofs_str_len(s);
+        if (len == 0 || len > 4) { return 24; }
+        forge n = 0;
+        forge k = 0;
+        while (k < len) {
+            forge c = ofs_str_char_at(s, k);
+            if (c < 48 || c > 57) { return 24; }
+            n = n * 10 + (c - 48);
+            k++;
+        }
+        if (n <= 0) { return 24; }
+        return n;
+    }
+
+    // Carrega o tema uma vez (wl_cursor_theme_load). 0 = indisponivel.
+    abyss vein _cur_theme_get() -> stone {
+        if (_cur_theme != 0) { return _cur_theme; }
+        if (F_cur_theme_load == 0 || _shm == 0) { return 0; }
+        forge nm: stone = 0;
+        forge tn = getenv("XCURSOR_THEME");
+        if (tn != null && ofs_str_len(tn) > 0) { nm = _cstr(tn); }
+        _cur_theme = fault_call(F_cur_theme_load, nm, _cur_size(), _shm);
+        return _cur_theme;
+    }
+
+    // wl_cursor* da forma (cache por forma; 0 = nao achou no tema)
+    abyss vein _cur_get(kind: stone) -> stone {
+        forge slot = kind;
+        if (slot < 0 || slot > 2) { slot = 0; }
+        if (slot == 0 && _cur_w0 != 0) { return _cur_w0; }
+        if (slot == 1 && _cur_w1 != 0) { return _cur_w1; }
+        if (slot == 2 && _cur_w2 != 0) { return _cur_w2; }
+        forge th = _cur_theme_get();
+        if (th == 0 || F_cur_theme_get == 0) { return 0; }
+        forge found: stone = 0;
+        forge i = 0;
+        while (i < 2 && found == 0) {
+            found = fault_call(F_cur_theme_get, th, _cstr(_cur_name(slot, i)));
+            i++;
+        }
+        if (slot == 0) { _cur_w0 = found; }
+        if (slot == 1) { _cur_w1 = found; }
+        if (slot == 2) { _cur_w2 = found; }
+        return found;
+    }
+
+    // Aplica a forma atual no ponteiro: anexa a imagem numa superficie propria e
+    // chama wl_pointer.set_cursor(serial do enter, superficie, hotspot).
+    // Sem ponteiro sobre a janela (ou sem libwayland-cursor) nao faz nada.
+    abyss vein _apply_cursor() -> void {
+        if (!_ptr_in || _pointer == 0 || _surface == 0 || _compositor == 0) { return; }
+        forge kind = _cur_cursor;
+        if (kind < 0) { kind = 0; }
+        forge wc = _cur_get(kind);
+        if (wc == 0) { return; }
+        // struct wl_cursor { unsigned image_count; struct wl_cursor_image **images; char *name; }
+        forge images = _rd(wc + 8);
+        forge img = _rd(images);
+        // struct wl_cursor_image { uint32 width, height, hotspot_x, hotspot_y, delay; }
+        forge cw = _rd(img) & 4294967295;
+        forge ch = _rd(img + 4) & 4294967295;
+        forge hx = _rd(img + 8) & 4294967295;
+        forge hy = _rd(img + 12) & 4294967295;
+        forge buf = fault_call(F_cur_image_buffer, img);
+        if (buf == 0) { return; }
+        if (_cursor_surface == 0) {
+            _aw(0, 0);
+            _cursor_surface = _req(_compositor, 0, I_surface, _comp_ver, 0);
+        }
+        // attach(buffer, 0, 0); damage_buffer(0, 0, w, h); commit
+        _aw(0, buf);
+        _aw(1, 0);
+        _aw(2, 0);
+        _req(_cursor_surface, 1, 0, _comp_ver, 0);
+        _aw(0, 0);
+        _aw(1, 0);
+        _aw(2, cw);
+        _aw(3, ch);
+        _req(_cursor_surface, 9, 0, _comp_ver, 0);
+        _req(_cursor_surface, 6, 0, _comp_ver, 0);
+        // set_cursor(serial, surface, hotspot_x, hotspot_y)
+        _aw(0, _ptr_serial);
+        _aw(1, _cursor_surface);
+        _aw(2, hx);
+        _aw(3, hy);
+        _req(_pointer, 0, 0, fault_call(F_proxy_version, _pointer), 0);
+        fault_call(F_flush, _display);
+    }
+
+    // app_id da janela (antes de open): o compositor acha o arquivo .desktop por ele
+    // (ex.: "com.tbx.translator" -> com.tbx.translator.desktop). Padrao: "ofs".
+    vein set_app_id(id: obsidian) -> void {
+        if (ofs_str_len(id) > 0) { _app_id = id; }
+    }
+
+    // Icone da janela pelo xdg-toplevel-icon-v1 (KWin 6.1+, wlroots e outros). O canvas
+    // traz pixels 0xAARRGGBB crus (alfa nao pre-multiplicado), quadrado; vai para um
+    // buffer wl_shm ARGB8888 (pre-multiplicado). Sem o protocolo: sem efeito (o icone
+    // vem do .desktop achado pelo app_id).
+    abyss vein set_icon(icon: Canvas) -> void {
+        if (!_open || _icon_mgr == 0 || _shm == 0) { return; }
+        forge tl = _toplevel;
+        if (_ld_on && F_ld_frame_get_toplevel != 0) { tl = fault_call(F_ld_frame_get_toplevel, _ld_frame); }
+        if (tl == 0) { return; }
+        forge n = icon.width;
+        if (icon.height < n) { n = icon.height; }
+        if (n <= 0 || icon.buffer == null) { return; }
+        forge size = n * n * 4;
+        forge fd = memfd_create("ofs-wlicon", 1) as stone;
+        if (fd < 0) { return; }
+        if (ftruncate(fd as i32, size) < 0) { _c_close(fd as i32); return; }
+        forge m = _addr_of(mmap(null, size, 3, 1, fd as i32, 0));
+        if (m == 0 - 1 || m == 0) { _c_close(fd as i32); return; }
+        forge y = 0;
+        while (y < n) {
+            forge x = 0;
+            while (x < n) {
+                forge px = canvas.read_px(icon.buffer, y * icon.width + x);
+                forge a = (px >> 24) & 255;
+                forge r = (((px >> 16) & 255) * a) / 255;
+                forge g = (((px >> 8) & 255) * a) / 255;
+                forge b = ((px & 255) * a) / 255;
+                canvas.write_px(_ptr_of(m), y * n + x, (a << 24) | (r << 16) | (g << 8) | b);
+                x++;
+            }
+            y++;
+        }
+        // wl_shm.create_pool(new_id, fd, size) e create_buffer(..., ARGB8888 = 0)
+        _aw(0, 0);
+        _aw(1, fd);
+        _aw(2, size);
+        forge pool = _req(_shm, 0, I_shm_pool, 1, 0);
+        _aw(0, 0);
+        _aw(1, 0);
+        _aw(2, n);
+        _aw(3, n);
+        _aw(4, n * 4);
+        _aw(5, 0);
+        forge buf = _req(pool, 0, I_buffer, 1, 0);
+        // create_icon(new_id) = 1; add_buffer(buffer, scale) = 2; set_icon(toplevel, icon) = 2
+        _aw(0, 0);
+        forge ic = _req(_icon_mgr, 1, wl_xdg_shell.interface_xdg_toplevel_icon_v1(), 1, 0);
+        _aw(0, buf);
+        _aw(1, 1);
+        _req(ic, 2, 0, 1, 0);
+        _aw(0, tl);
+        _aw(1, ic);
+        _req(_icon_mgr, 2, 0, 1, 0);
+        // o icone ja aplicado continua; o objeto pode ser destruido (destroy = 0)
+        _req(ic, 0, 0, 1, 1);
+        fault_call(F_roundtrip, _display);
+        _c_close(fd as i32);
+    }
+
+    // ── Apresentacao ─────────────────────────────────────────────────────
+    // Recria o pool (memfd + mmap) com dois buffers do tamanho do canvas.
+    abyss vein _pool_release() -> void {
+        if (_buf0 != 0) { fault_call(F_proxy_destroy, _buf0); }
+        if (_buf1 != 0) { fault_call(F_proxy_destroy, _buf1); }
+        if (_pool != 0) { fault_call(F_proxy_destroy, _pool); }
+        _buf0 = 0;
+        _buf1 = 0;
+        _pool = 0;
+        _busy0 = false;
+        _busy1 = false;
+        if (_pool_mem != 0) { munmap(_ptr_of(_pool_mem), _pool_size); }
+        if (_pool_fd >= 0) { _c_close(_pool_fd); }
+        _pool_mem = 0;
+        _pool_fd = -1;
+        _pool_size = 0;
+    }
+
+    abyss vein _pool_make(w: stone, h: stone) -> bool {
+        forge one = w * h * 4;
+        // MFD_CLOEXEC = 1
+        forge fd = memfd_create("ofs-wlwin", 1) as stone;
+        if (fd < 0) { return false; }
+        if (ftruncate(fd as i32, one * 2) < 0) { _c_close(fd as i32); return false; }
+        // PROT_READ|PROT_WRITE = 3, MAP_SHARED = 1
+        forge m = _addr_of(mmap(null, one * 2, 3, 1, fd as i32, 0));
+        if (m == 0 - 1 || m == 0) { _c_close(fd as i32); return false; }
+        _pool_fd = fd;
+        _pool_mem = m;
+        _pool_size = one * 2;
+        // wl_shm.create_pool(new_id, fd h, size i)
+        _aw(0, 0);
+        _aw(1, fd);
+        _aw(2, one * 2);
+        _pool = _req(_shm, 0, I_shm_pool, 1, 0);
+        // create_buffer(new_id, offset, width, height, stride, format XRGB8888 = 1 ou ARGB8888 = 0)
+        _buf0 = _make_buf(0, w, h, one);
+        _buf1 = _make_buf(one, w, h, one);
+        _pool_w = w;
+        _pool_h = h;
+        return true;
+    }
+
+    abyss vein _make_buf(off: stone, w: stone, h: stone, stride: stone) -> stone {
+        _aw(0, 0);
+        _aw(1, off);
+        _aw(2, w);
+        _aw(3, h);
+        _aw(4, w * 4);
+        // formato: ARGB8888 = 0 (com alfa) ou XRGB8888 = 1
+        if (_alpha) { _aw(5, 0); } else { _aw(5, 1); }
+        forge b = _req(_pool, 0, I_buffer, 1, 0);
+        _attach(b, 9);
+        return b;
+    }
+
+    // Copia o canvas para um slot livre e manda ao compositor (sem esperar)
+    abyss vein present(cv: Canvas) -> void {
+        if (!_open || _display == 0) { return; }
+        fault_call(F_dispatch_pending, _display);
+        forge w = cv.width;
+        forge h = cv.height;
+        if (!_configured) {
+            _skipped++;
+            return;
+        }
+        if (_pool_mem == 0 || _pool_w != w || _pool_h != h) {
+            _pool_release();
+            if (!_pool_make(w, h)) {
+                _skipped++;
+                return;
+            }
+        }
+        forge slot = -1;
+        if (!_busy0) { slot = 0; } else if (!_busy1) { slot = 1; }
+        if (slot < 0) {
+            _skipped++;
+            return;
+        }
+        forge one = w * h * 4;
+        memcpy((_pool_mem + slot * one) as *stone, cv.buffer, one);
+        // buffer_scale: so quando o canvas esta na escala da janela
+        forge bs = 1;
+        if (_scale > 1 && w == _w * _scale && h == _h * _scale) { bs = _scale; }
+        // attach(buffer, x, y); set_buffer_scale; damage_buffer; frame; commit
+        forge bufp = _buf0;
+        if (slot == 1) { bufp = _buf1; }
+        _aw(0, bufp);
+        _aw(1, 0);
+        _aw(2, 0);
+        _req(_surface, 1, 0, _comp_ver, 0);
+        _aw(0, bs);
+        _req(_surface, 8, 0, _comp_ver, 0);
+        _aw(0, 0);
+        _aw(1, 0);
+        _aw(2, w);
+        _aw(3, h);
+        _req(_surface, 9, 0, _comp_ver, 0);
+        _aw(0, 0);
+        _frame_cb = _req(_surface, 3, I_callback, _comp_ver, 0);
+        _attach(_frame_cb, 8);
+        _req(_surface, 6, 0, _comp_ver, 0);
+        if (slot == 0) { _busy0 = true; } else { _busy1 = true; }
+        _presented++;
+        fault_call(F_flush, _display);
+    }
+
+    // ── Ponte para EGL (gpu_gles.ofs, fase 4 do plano) ───────────────────
+    // Ponteiro do wl_display (struct wl_display*) ou 0 sem janela aberta.
+    vein wl_display_ptr() -> stone {
+        return _display;
+    }
+
+    // wl_egl_window sobre a superficie da janela (libwayland-egl). 0 = indisponivel.
+    // O EGL usa esse ponteiro em eglCreateWindowSurface; redimensione com
+    // wl_egl_window_resize quando a janela mudar (EV_RESIZE).
+    abyss vein egl_window(w: stone, h: stone) -> stone {
+        if (_display == 0 || _surface == 0 || F_egl_window_create == 0) { return 0; }
+        return fault_call(F_egl_window_create, _surface, w, h);
+    }
+
+    // ── Eventos ──────────────────────────────────────────────────────────
+    // Retorna o proximo evento (EV_*) ou EV_NONE se a fila estiver vazia.
+    abyss vein poll() -> stone {
+        if (_display == 0) { return EV_NONE; }
+        if (_qh >= ofs_array_len(_q)) {
+            _q = [];
+            _qh = 0;
+            _pump();
+        }
+        if (_qh >= ofs_array_len(_q)) { return EV_NONE; }
+        forge t = ofs_array_get(_q, _qh);
+        ev_x = ofs_array_get(_q, _qh + 1);
+        ev_y = ofs_array_get(_q, _qh + 2);
+        ev_button = ofs_array_get(_q, _qh + 3);
+        ev_key = ofs_array_get(_q, _qh + 4);
+        ev_text = ofs_array_get(_q, _qh + 5) as obsidian;
+        ev_mods = ofs_array_get(_q, _qh + 6);
+        _qh += 7;
+        return t;
+    }
+}

@@ -1,0 +1,6 @@
+//! claim rift
+// reserva do xenolith (X4): so o que a stdlib usa de <sys/mman.h> (mmap e munmap), para o caso de o leitor nao
+// conseguir ler o cabecalho (nem o proprio nem o clang). Texto igual ao gerado pelo leitor do host (Linux x86_64),
+// conferido contra ele. memfd_create nao entra: so sai com _GNU_SOURCE, e o wlwin o declara a mao.
+extern vein mmap(a0: *stone, a1: stone, a2: i32, a3: i32, a4: i32, a5: stone) -> *stone
+extern vein munmap(a0: *stone, a1: stone) -> i32

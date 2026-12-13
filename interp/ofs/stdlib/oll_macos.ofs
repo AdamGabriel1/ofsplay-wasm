@@ -1,0 +1,18 @@
+// OFS stdlib — oll_macos: entrada do IDE OLL no macOS
+// O renderizador e o de oll_x11 (canvas + raster + ttf, apresentado pelo ofswin).
+// No macOS o ofswin escolhe o backend cocoa (cocoa_macos.ofs), entao nao ha
+// codigo de plataforma aqui: so o nome de entrada do backend, como oll_x11.
+// As fontes do sistema do macOS entram como fallback em oll_x11 (load_fonts).
+//
+//   attach {F:oll_macos.ofs}
+//   oll_macos.run_window("/caminho/app.oll")
+
+claim rift
+
+attach {F:oll_x11.ofs}
+
+namespace oll_macos {
+    vein run_window(oll_path: obsidian) -> stone {
+        return oll_x11.run_window(oll_path);
+    }
+}

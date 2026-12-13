@@ -1,0 +1,209 @@
+// OFS Standard Library — Hashmap Module
+// Tabela hash inteiro -> inteiro com enderecamento aberto (sondagem linear),
+// escrita 100% em OFS. Cresce automaticamente (fator de carga 0.5).
+//
+//   forge m = hashmap.new(64)
+//   hashmap.set(m, 42, 7)
+//   forge v = hashmap.get(m, 42, -1)   // 7
+//   hashmap.has(m, 99)                 // false
+//
+//   hashmap.remove(m, 42)              // some a chave (tumulo; o slot e reusado)
+//
+// Valores que sao ponteiros ou strings podem ser guardados como stone
+// (`p as stone`) ou como indice para um Array mantido pelo chamador.
+// Duas chaves reservadas nao podem ser usadas: _empty() e _tomb().
+
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+
+namespace hashmap {
+    forge _keys: Array<stone> = [];
+    forge _vals: Array<stone> = [];
+    forge _caps: Array<stone> = [];
+    forge _counts: Array<stone> = [];
+    forge _tombs: Array<stone> = [];
+
+    // Marcador de slot vazio (um valor de chave praticamente impossivel).
+    vein _empty() -> stone {
+        return 0 - 9223372036854775807;
+    }
+
+    // Marcador de slot removido (tumulo): a busca passa por ele, a insercao o reusa.
+    vein _tomb() -> stone {
+        return 0 - 9223372036854775806;
+    }
+
+    vein _hash(k: stone) -> stone {
+        // multiplicacao de Fibonacci (2^64 / phi), mistura dos bits altos
+        forge h = k * (0 - 7046029254386353131);
+        h = h ^ (h >> 29);
+        if (h < 0) { h = 0 - (h + 1); }
+        return h;
+    }
+
+    vein _slot_ptr(base: stone, i: stone) -> *stone {
+        fracture {
+            return fault_step(base as *stone, i);
+        }
+    }
+
+    vein _rd(base: stone, i: stone) -> stone {
+        fracture {
+            forge p: *stone = fault_step(base as *stone, i);
+            forge v = 0;
+            fracture {
+                v = *p;
+            }
+            return v;
+        }
+    }
+
+    vein _wr(base: stone, i: stone, v: stone) -> void {
+        fracture {
+            forge p: *stone = fault_step(base as *stone, i);
+            fracture {
+                *p = v;
+            }
+        }
+    }
+
+    vein _alloc_table(cap: stone) -> stone {
+        fracture {
+            forge k: *stone = ofs_alloc(cap * 8);
+            forge kb = k as stone;
+            forge e = _empty();
+            forge i = 0;
+            while (i < cap) {
+                _wr(kb, i, e);
+                i++;
+            }
+            return kb;
+        }
+    }
+
+    vein new(initial_cap: stone) -> stone {
+        fracture {
+            forge cap = 16;
+            while (cap < initial_cap * 2) { cap = cap * 2; }
+            ofs_array_push(_keys, _alloc_table(cap));
+            forge v: *stone = ofs_alloc(cap * 8);
+            ofs_array_push(_vals, v as stone);
+            ofs_array_push(_caps, cap);
+            ofs_array_push(_counts, 0);
+            ofs_array_push(_tombs, 0);
+            return ofs_array_len(_caps) - 1;
+        }
+    }
+
+    vein count(m: stone) -> stone {
+        return ofs_array_get(_counts, m);
+    }
+
+    // Slot da chave, ou o primeiro tumulo/vazio do caminho (quem le confere
+    // se o slot tem a chave; quem insere reusa um tumulo).
+    vein _find(m: stone, key: stone) -> stone {
+        forge kb = ofs_array_get(_keys, m);
+        forge cap = ofs_array_get(_caps, m);
+        forge mask = cap - 1;
+        forge i = _hash(key) & mask;
+        forge e = _empty();
+        forge t = _tomb();
+        forge first_t: stone = -1;
+        while (true) {
+            forge k = _rd(kb, i);
+            if (k == key) { return i; }
+            if (k == e) {
+                if (first_t >= 0) { return first_t; }
+                return i;
+            }
+            if (k == t && first_t < 0) { first_t = i; }
+            i = (i + 1) & mask;
+        }
+        return -1;
+    }
+
+    // Reconstroi a tabela: dobra a capacidade se estiver cheia de chaves;
+    // caso contrario so limpa os tumulos (mesma capacidade).
+    vein _grow(m: stone) -> void {
+        fracture {
+            forge old_k = ofs_array_get(_keys, m);
+            forge old_v = ofs_array_get(_vals, m);
+            forge old_cap = ofs_array_get(_caps, m);
+            forge cap = old_cap;
+            if ((ofs_array_get(_counts, m) + 1) * 4 > old_cap) { cap = old_cap * 2; }
+            forge nk = _alloc_table(cap);
+            forge nvp: *stone = ofs_alloc(cap * 8);
+            ofs_array_set(_keys, m, nk);
+            ofs_array_set(_vals, m, nvp as stone);
+            ofs_array_set(_caps, m, cap);
+            ofs_array_set(_tombs, m, 0);
+            forge e = _empty();
+            forge t = _tomb();
+            forge i = 0;
+            while (i < old_cap) {
+                forge k = _rd(old_k, i);
+                if (k != e && k != t) {
+                    forge s = _find(m, k);
+                    _wr(nk, s, k);
+                    _wr(nvp as stone, s, _rd(old_v, i));
+                }
+                i++;
+            }
+            ofs_free(old_k as *stone);
+            ofs_free(old_v as *stone);
+        }
+    }
+
+    vein set(m: stone, key: stone, val: stone) -> void {
+        forge cnt = ofs_array_get(_counts, m);
+        forge tombs = ofs_array_get(_tombs, m);
+        if ((cnt + tombs + 1) * 2 > ofs_array_get(_caps, m)) {
+            _grow(m);
+        }
+        forge s = _find(m, key);
+        forge kb = ofs_array_get(_keys, m);
+        forge cur = _rd(kb, s);
+        if (cur != key) {
+            if (cur == _tomb()) { ofs_array_set(_tombs, m, tombs - 1); }
+            _wr(kb, s, key);
+            ofs_array_set(_counts, m, cnt + 1);
+        }
+        _wr(ofs_array_get(_vals, m), s, val);
+    }
+
+    // Remove a chave (se existir); o slot vira tumulo.
+    vein remove(m: stone, key: stone) -> void {
+        forge s = _find(m, key);
+        forge kb = ofs_array_get(_keys, m);
+        if (_rd(kb, s) == key) {
+            _wr(kb, s, _tomb());
+            ofs_array_set(_counts, m, ofs_array_get(_counts, m) - 1);
+            ofs_array_set(_tombs, m, ofs_array_get(_tombs, m) + 1);
+        }
+    }
+
+    vein get(m: stone, key: stone, fallback: stone) -> stone {
+        forge s = _find(m, key);
+        if (_rd(ofs_array_get(_keys, m), s) != key) { return fallback; }
+        return _rd(ofs_array_get(_vals, m), s);
+    }
+
+    vein has(m: stone, key: stone) -> bool {
+        forge s = _find(m, key);
+        return _rd(ofs_array_get(_keys, m), s) == key;
+    }
+
+    // Remove todas as entradas (mantem a capacidade).
+    vein clear(m: stone) -> void {
+        forge kb = ofs_array_get(_keys, m);
+        forge cap = ofs_array_get(_caps, m);
+        forge e = _empty();
+        forge i = 0;
+        while (i < cap) {
+            _wr(kb, i, e);
+            i++;
+        }
+        ofs_array_set(_counts, m, 0);
+        ofs_array_set(_tombs, m, 0);
+    }
+}

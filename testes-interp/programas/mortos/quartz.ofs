@@ -1,0 +1,5 @@
+// Assembly inline: caminho morto no interpretador WASM (linha 3)
+core main() {
+    echo(1);
+    quartz { "nop" }
+}

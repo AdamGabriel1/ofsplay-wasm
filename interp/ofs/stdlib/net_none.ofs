@@ -1,0 +1,54 @@
+claim rift
+
+// net (alvo freestanding, -none): mesmo namespace e mesmas assinaturas do net.ofs,
+// sem cabecalho nem libc. O runtime (webserver.ofs) anexa este arquivo no -none
+// (ver target_variant_suffixes: `F:../net.ofs` pega net_none.ofs). Nao ha rede aqui:
+// as funcoes de conexao devolvem erro (-1, texto vazio ou null).
+
+namespace net {
+    vein is_ipv4(host: obsidian) -> bool {
+        return false;
+    }
+
+    vein resolve(host: obsidian) -> obsidian {
+        return "";
+    }
+
+    vein set_timeout(fd: stone, secs: stone) -> void {
+    }
+
+    vein tcp_connect(ip: obsidian, port: stone) -> stone {
+        return -1;
+    }
+
+    vein tcp_send(fd: stone, data: obsidian) -> stone {
+        return -1;
+    }
+
+    vein tcp_send_bytes(fd: stone, buf: *stone, len: stone) -> stone {
+        return -1;
+    }
+
+    vein tcp_connect_host(host: obsidian, port: stone) -> stone {
+        return -1;
+    }
+
+    vein tcp_recv(fd: stone, max_len: stone) -> obsidian {
+        return "";
+    }
+
+    vein recv_all(fd: stone) -> *stone {
+        return null;
+    }
+
+    vein tcp_close(fd: stone) -> void {
+    }
+
+    vein tcp_listen(port: stone, backlog: stone) -> stone {
+        return -1;
+    }
+
+    vein tcp_accept(server_fd: stone) -> stone {
+        return -1;
+    }
+}

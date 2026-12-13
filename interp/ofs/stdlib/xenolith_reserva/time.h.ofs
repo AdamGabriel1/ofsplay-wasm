@@ -1,0 +1,7 @@
+//! claim rift
+// reserva do xenolith (X4): so o que a stdlib usa de <time.h>, para o caso de o leitor nao
+// conseguir ler o cabecalho (nem o proprio nem o clang). Gerada do clang do NDK (android26)
+// e conferida contra o leitor proprio. Nao edite a mao sem refazer a conferencia (docs/LANGUAGE_REFERENCE.md, secao xenolith).
+extern vein time(a0: *stone) -> stone
+extern vein localtime_r(a0: *stone, a1: *stone) -> *stone
+extern vein clock_gettime(a0: i32, a1: *stone) -> i32

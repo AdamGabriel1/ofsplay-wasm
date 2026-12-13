@@ -1,0 +1,697 @@
+// OFS Compiler — Abstract Syntax Tree
+// Pool of AST nodes and helper functions
+
+attach {F:nodes.ofs}
+
+// ── AST Node Structure ──────────────────────────────────────────────────
+
+monolith Node {
+    kind:     stone      // NodeKind (NK_*)
+    val:      obsidian   // literal value or name
+    type_str: obsidian   // type string (after type checking)
+    line:     stone      // source line
+    col:      stone      // source column
+    
+    // Up to 4 child node IDs (or -1 if unused)
+    c0: stone
+    c1: stone
+    c2: stone
+    c3: stone
+    
+    // For nodes with many children (blocks, calls, etc)
+    extra: Array<stone>
+}
+
+// ── Global Node Pool ───────────────────────────────────────────────────
+
+forge _node_pool: Array<Node> = [];
+
+// ── Node Pool Operations ────────────────────────────────────────────────
+
+vein node_new(kind: stone, val: obsidian, line: stone, col: stone) -> stone {
+    forge n: Node;
+    n.kind = kind;
+    n.val = val;
+    n.type_str = "";
+    n.line = line;
+    n.col = col;
+    n.c0 = -1;
+    n.c1 = -1;
+    n.c2 = -1;
+    n.c3 = -1;
+    n.extra = [];
+    ofs_array_push(_node_pool, n);
+    return ofs_array_len(_node_pool) - 1;
+}
+
+vein node_get(id: stone) -> Node {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) {
+        forge dummy: Node;
+        dummy.kind = -1;
+        dummy.val = "";
+        dummy.type_str = "";
+        dummy.line = 0;
+        dummy.col = 0;
+        dummy.c0 = -1;
+        dummy.c1 = -1;
+        dummy.c2 = -1;
+        dummy.c3 = -1;
+        dummy.extra = [];
+        return dummy;
+    }
+    return ofs_array_get(_node_pool, id);
+}
+
+vein node_set(id: stone, n: Node) -> void {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) {
+        return;
+    }
+    ofs_array_set(_node_pool, id, n);
+}
+
+vein node_set_child(parent_id: stone, slot: stone, child_id: stone) -> void {
+    if (parent_id < 0) { return; }
+    
+    forge n: Node = node_get(parent_id);
+    
+    if (slot == 0) { n.c0 = child_id; }
+    else if (slot == 1) { n.c1 = child_id; }
+    else if (slot == 2) { n.c2 = child_id; }
+    else if (slot == 3) { n.c3 = child_id; }
+    
+    node_set(parent_id, n);
+}
+
+vein node_add_extra(parent_id: stone, child_id: stone) -> void {
+    if (parent_id < 0) { return; }
+    
+    forge n: Node = node_get(parent_id);
+    ofs_array_push(n.extra, child_id);
+    node_set(parent_id, n);
+}
+
+vein node_get_extra(parent_id: stone, index: stone) -> stone {
+    forge n: Node = node_get(parent_id);
+    if (index < 0 || index >= ofs_array_len(n.extra)) {
+        return -1;
+    }
+    return ofs_array_get(n.extra, index);
+}
+
+// Field accessors that avoid copying the whole Node struct.
+// These read fields in-place by indexing the pool once and are
+// the preferred way in hot loops (typeck/llvmgen traverse 20k+ nodes).
+
+vein node_kind_of(id: stone) -> stone {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) { return -1; }
+    forge n: Node = ofs_array_get(_node_pool, id);
+    return n.kind;
+}
+
+vein node_val_of(id: stone) -> obsidian {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) { return ""; }
+    forge n: Node = ofs_array_get(_node_pool, id);
+    return n.val;
+}
+
+// `*p` volatil (fault_vload/fault_vstore): o llvmgen emite load/store volatile
+forge _volatile_nodes: Array<stone> = [];
+
+vein ast_mark_volatile(id: stone) -> void {
+    ofs_array_push(_volatile_nodes, id);
+}
+
+vein ast_is_volatile(id: stone) -> bool {
+    forge i = 0;
+    while (i < ofs_array_len(_volatile_nodes)) {
+        if (ofs_array_get(_volatile_nodes, i) == id) { return true; }
+        i++;
+    }
+    return false;
+}
+
+vein node_type_of(id: stone) -> obsidian {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) { return ""; }
+    forge n: Node = ofs_array_get(_node_pool, id);
+    return n.type_str;
+}
+
+vein node_child(id: stone, slot: stone) -> stone {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) { return -1; }
+    forge n: Node = ofs_array_get(_node_pool, id);
+    if (slot == 0) { return n.c0; }
+    if (slot == 1) { return n.c1; }
+    if (slot == 2) { return n.c2; }
+    if (slot == 3) { return n.c3; }
+    return -1;
+}
+
+vein node_extra_len(parent_id: stone) -> stone {
+    if (parent_id < 0 || parent_id >= ofs_array_len(_node_pool)) { return 0; }
+    forge n: Node = ofs_array_get(_node_pool, parent_id);
+    return ofs_array_len(n.extra);
+}
+
+vein node_extra_at(parent_id: stone, index: stone) -> stone {
+    if (parent_id < 0 || parent_id >= ofs_array_len(_node_pool)) { return -1; }
+    forge n: Node = ofs_array_get(_node_pool, parent_id);
+    if (index < 0 || index >= ofs_array_len(n.extra)) { return -1; }
+    return ofs_array_get(n.extra, index);
+}
+
+vein node_set_type(id: stone, type_str: obsidian) -> void {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) { return; }
+    forge n: Node = ofs_array_get(_node_pool, id);
+    n.type_str = type_str;
+    ofs_array_set(_node_pool, id, n);
+}
+
+vein node_pool_len() -> stone {
+    return ofs_array_len(_node_pool);
+}
+
+vein node_line_of(id: stone) -> stone {
+    if (id < 0 || id >= ofs_array_len(_node_pool)) { return 0; }
+    forge n: Node = ofs_array_get(_node_pool, id);
+    return n.line;
+}
+
+// ── Tipo de funcao (F6): `vein(T1, T2) -> R` ───────────────────────────
+// No texto canonico do tipo (o `val` do NK_TYPE_FN e o `type_str` de toda
+// expressao desse tipo) nao ha espacos: "vein(stone,crystal)->stone". Os
+// parametros podem ser outros tipos de funcao, entao a lista e separada
+// por virgulas fora de parenteses. Sem `-> R` o retorno e "void".
+
+vein vein_type_is(t: obsidian) -> bool {
+    if (t == null) { return false; }
+    if (ofs_str_len(t) < 9) { return false; }
+    return ofs_str_eq(ofs_str_substr(t, 0, 5), "vein(");
+}
+
+// posicao do ')' que fecha o '(' de "vein(" (-1 se malformado)
+vein vein_type_close(t: obsidian) -> stone {
+    forge depth = 0;
+    forge i = 4;
+    forge len = ofs_str_len(t);
+    while (i < len) {
+        forge c = ofs_str_char_at(t, i);
+        if (c == 40) { depth++; }
+        if (c == 41) {
+            depth--;
+            if (depth == 0) { return i; }
+        }
+        i++;
+    }
+    return -1;
+}
+
+// "T1,T2" de "vein(T1,T2)->R"
+vein vein_type_params(t: obsidian) -> obsidian {
+    if (!vein_type_is(t)) { return ""; }
+    forge close = vein_type_close(t);
+    if (close < 0) { return ""; }
+    return ofs_str_substr(t, 5, close - 5);
+}
+
+// "R" de "vein(T1,T2)->R"
+vein vein_type_ret(t: obsidian) -> obsidian {
+    if (!vein_type_is(t)) { return "unknown"; }
+    forge close = vein_type_close(t);
+    if (close < 0) { return "unknown"; }
+    forge rest = ofs_str_len(t) - close - 3;
+    if (rest <= 0) { return "void"; }
+    return ofs_str_substr(t, close + 3, rest);
+}
+
+vein vein_type_make(params: obsidian, ret: obsidian) -> obsidian {
+    forge r = ret;
+    if (r == null || ofs_str_eq(r, "") || ofs_str_eq(r, "unknown")) { r = "void"; }
+    return "vein(" + params + ")->" + r;
+}
+
+// quantos tipos tem uma lista "a,b,c" (virgulas fora de parenteses)
+vein type_list_len(list: obsidian) -> stone {
+    forge len = ofs_str_len(list);
+    if (len == 0) { return 0; }
+    forge n = 1;
+    forge depth = 0;
+    forge i = 0;
+    while (i < len) {
+        forge c = ofs_str_char_at(list, i);
+        if (c == 40) { depth++; }
+        if (c == 41) { depth--; }
+        if (c == 44 && depth == 0) { n++; }
+        i++;
+    }
+    return n;
+}
+
+// i-esimo tipo de uma lista "a,b,c" ("" se nao existir)
+vein type_list_at(list: obsidian, idx: stone) -> obsidian {
+    forge len = ofs_str_len(list);
+    if (len == 0) { return ""; }
+    forge start = 0;
+    forge k = 0;
+    forge depth = 0;
+    forge i = 0;
+    while (i <= len) {
+        forge c = 44;
+        if (i < len) { c = ofs_str_char_at(list, i); }
+        if (c == 40) { depth++; }
+        if (c == 41) { depth--; }
+        if (c == 44 && depth == 0) {
+            if (k == idx) { return ofs_str_substr(list, start, i - start); }
+            k++;
+            start = i + 1;
+        }
+        i++;
+    }
+    return "";
+}
+
+// nome de vein para mostrar (echo de valor de vein): o simbolo mangled de
+// namespace/impl `ns__f` sai como o usuario escreve, `ns.f`
+vein vein_display_name(name: obsidian) -> obsidian {
+    forge len = ofs_str_len(name);
+    // geode: a vein do corpo (`__geode_<vein>_<k>`) nao tem nome no programa
+    if (len > 8 && ofs_str_eq(ofs_str_substr(name, 0, 8), "__geode_")) { return "<geode>"; }
+    forge k = 1;
+    while (k + 2 < len) {
+        if (ofs_str_char_at(name, k) == 95 && ofs_str_char_at(name, k + 1) == 95 && ofs_str_char_at(name, k - 1) != 95) {
+            return ofs_str_substr(name, 0, k) + "." + ofs_str_substr(name, k + 2, len - k - 2);
+        }
+        k++;
+    }
+    return name;
+}
+
+// Funcoes C variadicas conhecidas: quantos parametros fixos tem (-1 = nao
+// e variadica). Usada pelo llvmgen (declaracao com `...`), pelo
+// interpretador (FFI) e pelo typeck (variadica nao vira valor de vein).
+vein variadic_c_fixed(name: obsidian) -> stone {
+    if (ofs_str_eq(name, "printf") || ofs_str_eq(name, "scanf")) { return 1; }
+    if (ofs_str_eq(name, "fprintf") || ofs_str_eq(name, "sprintf") || ofs_str_eq(name, "dprintf")) { return 2; }
+    if (ofs_str_eq(name, "sscanf") || ofs_str_eq(name, "fscanf") || ofs_str_eq(name, "open")) { return 2; }
+    if (ofs_str_eq(name, "fcntl") || ofs_str_eq(name, "ioctl") || ofs_str_eq(name, "syslog")) { return 2; }
+    if (ofs_str_eq(name, "snprintf") || ofs_str_eq(name, "openat")) { return 3; }
+    return -1;
+}
+
+// nome canonico de um no de tipo (o mesmo de typeck/llvmgen.type_node_name)
+vein type_node_text(id: stone) -> obsidian {
+    if (id < 0) { return "void"; }
+    forge t: Node = node_get(id);
+    if (t.kind == NK_TYPE_ARRAY) {
+        forge inner = "stone";
+        if (t.c0 >= 0) {
+            forge tn: Node = node_get(t.c0);
+            inner = tn.val;
+        }
+        return "Array<" + inner + ">";
+    }
+    return t.val;
+}
+
+// ── Linhas do runtime no fonte expandido ───────────────────────────────
+// O driver junta os `attach` num fonte so; ele marca aqui as faixas de
+// linhas que vieram de stdlib/runtime/*.ofs. O interpretador (`ofs run`)
+// usa a versao nativa dessas veins (a mesma linkada no ofscc), como faz com
+// os builtins, em vez de interpretar o codigo de memoria crua do runtime.
+
+forge _runtime_line_lo: Array<stone> = [];
+forge _runtime_line_hi: Array<stone> = [];
+
+vein ast_mark_runtime_lines(lo: stone, hi: stone) -> void {
+    if (hi < lo) { return; }
+    ofs_array_push(_runtime_line_lo, lo);
+    ofs_array_push(_runtime_line_hi, hi);
+}
+
+vein ast_line_is_runtime(line: stone) -> bool {
+    forge i = 0;
+    while (i < ofs_array_len(_runtime_line_lo)) {
+        forge lo: stone = ofs_array_get(_runtime_line_lo, i);
+        forge hi: stone = ofs_array_get(_runtime_line_hi, i);
+        if (line >= lo && line <= hi) { return true; }
+        i++;
+    }
+    return false;
+}
+
+// ── Mapa de linhas: fonte expandido -> arquivo:linha ──────────────────
+// O driver junta os `attach` num fonte so; as mensagens do typeck usam este
+// mapa para dizer o arquivo e a linha de verdade. Cada entrada e uma faixa
+// continua: a linha expandida `exp` corresponde a `file:line`, e as
+// seguintes avancam juntas ate a proxima entrada.
+
+forge _srcmap_exp: Array<stone> = [];
+forge _srcmap_file: Array<obsidian> = [];
+forge _srcmap_line: Array<stone> = [];
+
+// modulo (indice em _mod_path) de cada faixa do mapa
+forge _srcmap_mod: Array<stone> = [];
+
+vein ast_srcmap_add(exp_line: stone, file: obsidian, file_line: stone) -> void {
+    forge n = ofs_array_len(_srcmap_exp);
+    if (n > 0) {
+        forge le: stone = ofs_array_get(_srcmap_exp, n - 1);
+        forge ll: stone = ofs_array_get(_srcmap_line, n - 1);
+        forge lf: obsidian = ofs_array_get(_srcmap_file, n - 1);
+        if (ofs_str_eq(lf, file) && exp_line - le == file_line - ll) { return; }
+    }
+    ofs_array_push(_srcmap_exp, exp_line);
+    ofs_array_push(_srcmap_file, file);
+    ofs_array_push(_srcmap_line, file_line);
+    ofs_array_push(_srcmap_mod, ast_mod_index(file));
+}
+
+// Fault Refract: a versao nova do programa e expandida do zero
+vein ast_srcmap_reset() -> void {
+    _srcmap_exp = [];
+    _srcmap_file = [];
+    _srcmap_line = [];
+    _srcmap_mod = [];
+    _runtime_line_lo = [];
+    _runtime_line_hi = [];
+    ast_mod_reset();
+}
+
+// ── Estrato e permissoes por modulo (A5.4 + Ideia 4) ──────────────────
+// Cada arquivo do programa (o principal e cada `attach`) e um modulo. O
+// driver le o cabecalho dele (`stratum`, `claim`, `caprock`; ver
+// docs/LANGUAGE_REFERENCE.md, secao 12) e guarda aqui; o typeck confere
+// cada operacao de baixo nivel contra o modulo de onde ela veio (pela linha
+// do fonte expandido) e anota o que o modulo de fato usa.
+//   stratum crust: nada de baixo nivel (nem bloco fracture/abyss)
+//   stratum fault: baixo nivel so dentro de bloco (regra da F4; padrao)
+//   stratum abyss: baixo nivel em qualquer lugar; vale como `claim` de tudo
+//   claim rift|abyss|quartz|magma: o que o modulo usa (`extern`/`rift vein`,
+//     bloco `abyss`, `quartz`, `magma.cast` = compilar e carregar codigo)
+//   caprock ...: (so no principal) o maximo que os modulos anexados podem pedir
+forge STRATUM_NONE: stone = -1;
+forge STRATUM_CRUST: stone = 0;
+forge STRATUM_FAULT: stone = 1;
+forge STRATUM_ABYSS: stone = 2;
+forge CLAIM_RIFT: stone = 1;
+forge CLAIM_ABYSS: stone = 2;
+forge CLAIM_QUARTZ: stone = 4;
+// Ideia 5: magma.cast (compilar e carregar OFS com o programa rodando)
+forge CLAIM_MAGMA: stone = 8;
+forge CLAIM_ALL: stone = 15;
+
+forge _mod_path: Array<obsidian> = [];
+forge _mod_stratum: Array<stone> = [];
+forge _mod_claims: Array<stone> = [];
+forge _mod_used: Array<stone> = [];
+forge _mod_runtime: Array<stone> = [];
+// mascara que o principal libera aos anexados (-1 = sem caprock)
+forge _mod_caprock: stone = -1;
+forge _mod_caprock_line: stone = 0;
+
+vein ast_mod_reset() -> void {
+    _mod_path = [];
+    _mod_stratum = [];
+    _mod_claims = [];
+    _mod_used = [];
+    _mod_runtime = [];
+    _mod_caprock = -1;
+    _mod_caprock_line = 0;
+}
+
+vein ast_mod_index(path: obsidian) -> stone {
+    forge i = ofs_array_len(_mod_path) - 1;
+    while (i >= 0) {
+        if (ofs_str_eq(ofs_array_get(_mod_path, i), path)) { return i; }
+        i--;
+    }
+    return -1;
+}
+
+vein ast_mod_add(path: obsidian, is_runtime: bool) -> stone {
+    forge k = ast_mod_index(path);
+    if (k >= 0) { return k; }
+    ofs_array_push(_mod_path, path);
+    ofs_array_push(_mod_stratum, STRATUM_NONE);
+    ofs_array_push(_mod_claims, 0);
+    ofs_array_push(_mod_used, 0);
+    forge rt = 0;
+    if (is_runtime) { rt = 1; }
+    ofs_array_push(_mod_runtime, rt);
+    return ofs_array_len(_mod_path) - 1;
+}
+
+vein ast_mod_count() -> stone {
+    return ofs_array_len(_mod_path);
+}
+
+vein ast_mod_path(m: stone) -> obsidian {
+    return ofs_array_get(_mod_path, m);
+}
+
+// estrato declarado (STRATUM_NONE se o arquivo nao declarou)
+vein ast_mod_stratum_decl(m: stone) -> stone {
+    return ofs_array_get(_mod_stratum, m);
+}
+
+// estrato que vale (sem declaracao = fault)
+vein ast_mod_stratum(m: stone) -> stone {
+    forge s: stone = ofs_array_get(_mod_stratum, m);
+    if (s == STRATUM_NONE) { return STRATUM_FAULT; }
+    return s;
+}
+
+vein ast_mod_set_stratum(m: stone, s: stone) -> void {
+    ofs_array_set(_mod_stratum, m, s);
+}
+
+// claims declarados (bits CLAIM_*)
+vein ast_mod_claims(m: stone) -> stone {
+    return ofs_array_get(_mod_claims, m);
+}
+
+// o que o modulo pode usar: os claims, ou tudo no stratum abyss
+vein ast_mod_allowed(m: stone) -> stone {
+    if (ast_mod_stratum(m) == STRATUM_ABYSS) { return CLAIM_ALL; }
+    if (ast_mod_stratum(m) == STRATUM_CRUST) { return 0; }
+    return ofs_array_get(_mod_claims, m);
+}
+
+vein ast_mod_add_claims(m: stone, bits: stone) -> void {
+    forge c: stone = ofs_array_get(_mod_claims, m);
+    ofs_array_set(_mod_claims, m, c | bits);
+}
+
+vein ast_mod_used(m: stone) -> stone {
+    return ofs_array_get(_mod_used, m);
+}
+
+vein ast_mod_mark_used(m: stone, bit: stone) -> void {
+    forge u: stone = ofs_array_get(_mod_used, m);
+    ofs_array_set(_mod_used, m, u | bit);
+}
+
+vein ast_mod_is_runtime(m: stone) -> bool {
+    forge r: stone = ofs_array_get(_mod_runtime, m);
+    return r == 1;
+}
+
+vein ast_mod_set_caprock(bits: stone, line: stone) -> void {
+    _mod_caprock = bits;
+    _mod_caprock_line = line;
+}
+
+vein ast_mod_caprock() -> stone {
+    return _mod_caprock;
+}
+
+vein ast_mod_caprock_line() -> stone {
+    return _mod_caprock_line;
+}
+
+// Ideia 5: teto que o programa que carrega um mod (magma.caprock) impoe ao
+// mod inteiro, inclusive ao arquivo principal dele (OFS_MAGMA_CAPROCK)
+forge _mod_cap_cast: bool = false;
+
+vein ast_mod_set_cast_ceiling(on: bool) -> void {
+    _mod_cap_cast = on;
+}
+
+vein ast_mod_cast_ceiling() -> bool {
+    return _mod_cap_cast;
+}
+
+// modulo da linha `exp_line` do fonte expandido (-1 sem mapa)
+vein ast_mod_of_line(exp_line: stone) -> stone {
+    forge lo = 0;
+    forge hi = ofs_array_len(_srcmap_exp) - 1;
+    forge best = -1;
+    while (lo <= hi) {
+        forge mid = (lo + hi) / 2;
+        forge e: stone = ofs_array_get(_srcmap_exp, mid);
+        if (e <= exp_line) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (best < 0) { return -1; }
+    return ofs_array_get(_srcmap_mod, best);
+}
+
+// "rift, abyss, quartz, magma" (ordem fixa) ou "" para 0
+vein ast_claims_text(bits: stone) -> obsidian {
+    forge out = "";
+    if ((bits & CLAIM_RIFT) != 0) { out = "rift"; }
+    if ((bits & CLAIM_ABYSS) != 0) {
+        if (ofs_str_len(out) > 0) { out = out + ", "; }
+        out = out + "abyss";
+    }
+    if ((bits & CLAIM_QUARTZ) != 0) {
+        if (ofs_str_len(out) > 0) { out = out + ", "; }
+        out = out + "quartz";
+    }
+    if ((bits & CLAIM_MAGMA) != 0) {
+        if (ofs_str_len(out) > 0) { out = out + ", "; }
+        out = out + "magma";
+    }
+    return out;
+}
+
+vein ast_stratum_name(s: stone) -> obsidian {
+    if (s == STRATUM_CRUST) { return "crust"; }
+    if (s == STRATUM_ABYSS) { return "abyss"; }
+    return "fault";
+}
+
+// "arquivo:linha:coluna" da linha expandida (ou "linha:coluna" sem mapa)
+vein ast_src_loc(exp_line: stone, col: stone) -> obsidian {
+    forge lo = 0;
+    forge hi = ofs_array_len(_srcmap_exp) - 1;
+    forge best = -1;
+    while (lo <= hi) {
+        forge mid = (lo + hi) / 2;
+        forge e: stone = ofs_array_get(_srcmap_exp, mid);
+        if (e <= exp_line) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (best < 0) { return ofs_stone_to_obsidian(exp_line) + ":" + ofs_stone_to_obsidian(col); }
+    forge be: stone = ofs_array_get(_srcmap_exp, best);
+    forge bl: stone = ofs_array_get(_srcmap_line, best);
+    forge bf: obsidian = ofs_array_get(_srcmap_file, best);
+    return bf + ":" + ofs_stone_to_obsidian(bl + exp_line - be) + ":" + ofs_stone_to_obsidian(col);
+}
+
+// ofs fossil: arquivo e linha de verdade da linha expandida ("" / exp_line
+// sem mapa) e o caminho inverso (-1 se a linha nao existe no fonte expandido)
+vein ast_srcmap_at(exp_line: stone) -> stone {
+    forge lo = 0;
+    forge hi = ofs_array_len(_srcmap_exp) - 1;
+    forge best = -1;
+    while (lo <= hi) {
+        forge mid = (lo + hi) / 2;
+        forge e: stone = ofs_array_get(_srcmap_exp, mid);
+        if (e <= exp_line) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
+vein ast_src_file(exp_line: stone) -> obsidian {
+    forge best = ast_srcmap_at(exp_line);
+    if (best < 0) { return ""; }
+    forge bf: obsidian = ofs_array_get(_srcmap_file, best);
+    return bf;
+}
+
+vein ast_src_line(exp_line: stone) -> stone {
+    forge best = ast_srcmap_at(exp_line);
+    if (best < 0) { return exp_line; }
+    forge be: stone = ofs_array_get(_srcmap_exp, best);
+    forge bl: stone = ofs_array_get(_srcmap_line, best);
+    return bl + exp_line - be;
+}
+
+// `file` vale pelo caminho inteiro ou pelo fim dele ("app.ofs", "dir/app.ofs")
+vein ast_exp_line(file: obsidian, line: stone) -> stone {
+    forge n = ofs_array_len(_srcmap_exp);
+    forge i = 0;
+    while (i < n) {
+        forge f: obsidian = ofs_array_get(_srcmap_file, i);
+        forge fl = ofs_str_len(f);
+        forge ql = ofs_str_len(file);
+        forge same = ofs_str_eq(f, file);
+        if (!same && fl > ql && ofs_str_char_at(f, fl - ql - 1) == 47) {
+            same = ofs_str_eq(ofs_str_substr(f, fl - ql, ql), file);
+        }
+        if (same) {
+            forge e: stone = ofs_array_get(_srcmap_exp, i);
+            forge l: stone = ofs_array_get(_srcmap_line, i);
+            forge span = 1000000000;
+            if (i + 1 < n) {
+                forge en: stone = ofs_array_get(_srcmap_exp, i + 1);
+                span = en - e;
+            }
+            if (line >= l && line < l + span) { return e + line - l; }
+        }
+        i++;
+    }
+    return -1;
+}
+
+// ── Debug/Display ──────────────────────────────────────────────────────
+
+vein node_kind_name(kind: stone) -> obsidian {
+    if (kind == NK_PROGRAM)    { return "PROGRAM"; }
+    if (kind == NK_FN_DECL)    { return "FN_DECL"; }
+    if (kind == NK_CORE_DECL)  { return "CORE_DECL"; }
+    if (kind == NK_VAR_DECL)   { return "VAR_DECL"; }
+    if (kind == NK_CONST_DECL) { return "CONST_DECL"; }
+    if (kind == NK_MONOLITH)   { return "MONOLITH"; }
+    if (kind == NK_FIELD_DECL) { return "FIELD_DECL"; }
+    if (kind == NK_IMPL)       { return "IMPL"; }
+    if (kind == NK_IF)         { return "IF"; }
+    if (kind == NK_WHILE)      { return "WHILE"; }
+    if (kind == NK_MATCH)      { return "MATCH"; }
+    if (kind == NK_RETURN)     { return "RETURN"; }
+    if (kind == NK_CALL)       { return "CALL"; }
+    if (kind == NK_BIN_OP)     { return "BIN_OP"; }
+    if (kind == NK_UNARY_OP)   { return "UNARY_OP"; }
+    if (kind == NK_ASSIGN)     { return "ASSIGN"; }
+    if (kind == NK_IDENT)      { return "IDENT"; }
+    if (kind == NK_LIT_INT)    { return "LIT_INT"; }
+    if (kind == NK_LIT_FLOAT)  { return "LIT_FLOAT"; }
+    if (kind == NK_LIT_STRING) { return "LIT_STRING"; }
+    if (kind == NK_LIT_BOOL)   { return "LIT_BOOL"; }
+    if (kind == NK_TYPE)       { return "TYPE"; }
+    if (kind == NK_TYPE_FN)    { return "TYPE_FN"; }
+    if (kind == NK_BLOCK)      { return "BLOCK"; }
+    if (kind == NK_NAMESPACE)  { return "NAMESPACE"; }
+    if (kind == NK_STRATA)     { return "STRATA"; }
+    if (kind == NK_ATTACH)     { return "ATTACH"; }
+    if (kind == NK_EXTERN_VN)  { return "EXTERN_VN"; }
+    if (kind == NK_RIFT_VN)    { return "RIFT_VN"; }
+    if (kind == NK_TREMOR)     { return "TREMOR"; }
+    if (kind == NK_THROW)      { return "THROW"; }
+    if (kind == NK_BREAK)      { return "BREAK"; }
+    if (kind == NK_CONTINUE)   { return "CONTINUE"; }
+    if (kind == NK_FIELD)      { return "FIELD"; }
+    if (kind == NK_INDEX)      { return "INDEX"; }
+    if (kind == NK_QUARTZ)     { return "QUARTZ"; }
+    return "?";
+}
+
+vein node_print_simple(id: stone) -> void {
+    forge n: Node = node_get(id);
+    forge line_str = ofs_stone_to_obsidian(n.line);
+    forge col_str = ofs_stone_to_obsidian(n.col);
+    echo("[" + line_str + ":" + col_str + "] " + node_kind_name(n.kind) + " (val=\"" + n.val + "\")");
+}

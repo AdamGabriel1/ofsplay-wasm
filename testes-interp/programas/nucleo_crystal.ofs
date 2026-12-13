@@ -1,0 +1,9 @@
+// Aritmetica de ponto flutuante (crystal)
+core main() {
+    forge a: crystal = 1.5;
+    forge b: crystal = 2.25;
+    echo(a + b);
+    echo(a * b);
+    echo(b / a);
+    echo(a - b);
+}

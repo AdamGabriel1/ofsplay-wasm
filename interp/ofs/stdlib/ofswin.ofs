@@ -1,0 +1,365 @@
+// OFS Standard Library — Seletor de janela (X11 ou Wayland)
+// Mesma interface do x11win e do wlwin. Escolhe o backend assim:
+//   1. OFS_WINDOW=x11, wayland ou cocoa forca a escolha;
+//   2. senao, macOS (AppKit instalado) -> cocoa (ver cocoa_macos.ofs);
+//   3. senao, WAYLAND_DISPLAY definido -> wayland;
+//   4. senao, DISPLAY definido -> x11.
+// Se a escolha automatica falhar no Wayland e DISPLAY existir, tenta X11.
+//
+//   ofswin.open("Meu App", 1280, 800)
+//   while (ofswin.is_open()) {
+//       forge ev = ofswin.poll()
+//       while (ev != 0) { ... ev = ofswin.poll() }   // ofswin.ev_* ja vem preenchido
+//       ofswin.present(cv)
+//       ofswin.sleep_ms(8)
+//   }
+//
+// Os campos ev_x, ev_y, ev_button, ev_key, ev_text, ev_mods sao copias feitas
+// por poll(): leia-os de ofswin, nao de x11win/wlwin, para o mesmo codigo
+// funcionar nos dois backends.
+// Nota: o link usa x11win, entao o programa precisa de libX11 no build (o
+// wlwin sozinho nao precisa; ver docs/STANDARD_LIBRARY.md).
+
+claim rift, abyss
+
+attach {F:x11win.ofs}
+attach {F:wlwin.ofs}
+attach {F:cocoa_macos.ofs}
+
+extern vein getenv(name: obsidian) -> obsidian
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein access(path: obsidian, mode: i32) -> i32
+rift vein _ofw_readlink(path: obsidian, buf: *stone, n: stone) -> stone bind "readlink" abi c
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+
+namespace ofswin {
+
+    // pasta de um caminho (sem a barra final); "" se nao houver barra
+    vein _exe_pai(p: obsidian) -> obsidian {
+        forge i = ofs_str_len(p) - 1;
+        while (i >= 0) {
+            forge c = ofs_str_char_at_known(p, i);
+            if (c == 47 || c == 92) { return ofs_str_substr(p, 0, i); }
+            i--;
+        }
+        return "";
+    }
+
+    // pasta do executavel (/proc/self/exe), "" se nao der: recursos que o app leva ao lado
+    vein exe_dir() -> obsidian {
+        forge out = "";
+        fracture {
+            forge buf: *stone = ofs_alloc(4104);
+            forge n = _ofw_readlink("/proc/self/exe", buf, 4096);
+            if (n > 0 && n < 4096) {
+                *(((buf as stone) + n) as *u8) = 0 as u8;
+                out = _exe_pai(((buf as stone) as obsidian) + "");
+            }
+            ofs_free(buf);
+        }
+        return out;
+    }
+
+    // Tipos de evento (iguais aos de x11win e wlwin)
+    forge EV_NONE: stone = 0;
+    forge EV_KEY: stone = 1;
+    forge EV_MOUSE_DOWN: stone = 2;
+    forge EV_MOUSE_UP: stone = 3;
+    forge EV_MOUSE_MOVE: stone = 4;
+    forge EV_WHEEL: stone = 5;
+    forge EV_RESIZE: stone = 6;
+    forge EV_CLOSE: stone = 7;
+    forge EV_EXPOSE: stone = 8;
+    forge EV_LEAVE: stone = 9;
+    // arquivo solto na janela: caminho em ev_text (UTF-8), posicao em ev_x/ev_y; um evento por arquivo
+    forge EV_DROP: stone = 10;
+
+    forge CURSOR_ARROW: stone = 0;
+    forge CURSOR_HAND: stone = 1;
+    forge CURSOR_TEXT: stone = 2;
+
+    // Dados do ultimo evento (copiados do backend em poll())
+    forge ev_x: stone = 0;
+    forge ev_y: stone = 0;
+    forge ev_button: stone = 0;
+    forge ev_key: stone = 0;
+    forge ev_text: obsidian = "";
+    forge ev_mods: stone = 0;
+
+    // Backend ativo: 0 = nenhum, 1 = x11, 2 = wayland, 3 = cocoa (macOS)
+    forge _kind: stone = 0;
+
+    // macOS: o AppKit fica em /System/Library/Frameworks (ausente no Linux)
+    vein _is_macos() -> bool {
+        return access("/System/Library/Frameworks/AppKit.framework", 0) == 0;
+    }
+
+    // Escolhe o backend pelas variaveis de ambiente (sem abrir nada)
+    vein _choose() -> stone {
+        forge forced = getenv("OFS_WINDOW");
+        if (forced != null) {
+            if (ofs_str_eq(forced, "x11")) { return 1; }
+            if (ofs_str_eq(forced, "wayland")) { return 2; }
+            if (ofs_str_eq(forced, "cocoa")) { return 3; }
+        }
+        // antes do DISPLAY: no macOS o XQuartz pode definir DISPLAY
+        if (_is_macos()) { return 3; }
+        forge wd = getenv("WAYLAND_DISPLAY");
+        if (wd != null && ofs_str_len(wd) > 0) { return 2; }
+        forge xd = getenv("DISPLAY");
+        if (xd != null && ofs_str_len(xd) > 0) { return 1; }
+        return 2;
+    }
+
+    // Nome do backend escolhido ("x11", "wayland" ou "none")
+    vein backend() -> obsidian {
+        if (_kind == 1) { return "x11"; }
+        if (_kind == 2) { return "wayland"; }
+        if (_kind == 3) { return "cocoa"; }
+        return "none";
+    }
+
+    // Abre a janela no backend escolhido. false = nao abriu (ver mensagem do backend).
+    vein open(title: obsidian, w: stone, h: stone) -> bool {
+        forge forced = getenv("OFS_WINDOW");
+        _kind = _choose();
+        if (_kind == 3) {
+            if (cocoa_macos.open(title, w, h)) { return true; }
+            _kind = 0;
+            return false;
+        }
+        if (_kind == 2) {
+            if (wlwin.open(title, w, h)) { return true; }
+            // fallback so quando a escolha nao foi forcada
+            forge xd = getenv("DISPLAY");
+            if ((forced == null) && xd != null && ofs_str_len(xd) > 0) {
+                echo("[ofswin] Wayland indisponivel; usando X11 (DISPLAY)");
+                _kind = 1;
+            } else {
+                _kind = 0;
+                return false;
+            }
+        }
+        if (_kind == 1) {
+            if (x11win.open(title, w, h)) { return true; }
+            _kind = 0;
+        }
+        return false;
+    }
+
+    vein close() -> void {
+        if (_kind == 1) { x11win.close(); }
+        if (_kind == 2) { wlwin.close(); }
+        if (_kind == 3) { cocoa_macos.close(); }
+        _kind = 0;
+    }
+
+    vein is_open() -> bool {
+        if (_kind == 1) { return x11win.is_open(); }
+        if (_kind == 2) { return wlwin.is_open(); }
+        if (_kind == 3) { return cocoa_macos.is_open(); }
+        return false;
+    }
+
+    vein width() -> stone {
+        if (_kind == 1) { return x11win.width(); }
+        if (_kind == 2) { return wlwin.width(); }
+        if (_kind == 3) { return cocoa_macos.width(); }
+        return 0;
+    }
+
+    vein height() -> stone {
+        if (_kind == 1) { return x11win.height(); }
+        if (_kind == 2) { return wlwin.height(); }
+        if (_kind == 3) { return cocoa_macos.height(); }
+        return 0;
+    }
+
+    // Pontos por polegada (96 = escala 1): X11 le Xft.dpi; Wayland/cocoa 96 (escala por scale())
+    vein dpi() -> stone {
+        if (_kind == 1) { return x11win.dpi(); }
+        if (_kind == 2) { return wlwin.dpi(); }
+        if (_kind == 3) { return cocoa_macos.dpi(); }
+        return 96;
+    }
+
+    // Escala de HiDPI: 1 no X11 (o X11 nao informa aqui); wl_output no Wayland
+    vein scale() -> stone {
+        if (_kind == 2) { return wlwin.scale(); }
+        if (_kind == 3) { return cocoa_macos.scale(); }
+        return 1;
+    }
+
+    // Quem desenha a barra de titulo: "libdecor" ou "server" ou "none" (Wayland; ver
+    // wlwin.decor) e "wm" (X11: o gerenciador de janelas desenha)
+    vein decor() -> obsidian {
+        if (_kind == 2) { return wlwin.decor(); }
+        if (_kind == 1) { return "wm"; }
+        if (_kind == 3) { return "wm"; }
+        return "none";
+    }
+
+    // Codepoint -> texto UTF-8 (funcao pura: igual nos dois backends)
+    vein utf8(cp: stone) -> obsidian {
+        if (_kind == 2) { return wlwin.utf8(cp); }
+        return x11win.utf8(cp);
+    }
+
+    vein mouse_x() -> stone {
+        if (_kind == 1) { return x11win.mouse_x(); }
+        if (_kind == 2) { return wlwin.mouse_x(); }
+        if (_kind == 3) { return cocoa_macos.mouse_x(); }
+        return 0;
+    }
+
+    vein mouse_y() -> stone {
+        if (_kind == 1) { return x11win.mouse_y(); }
+        if (_kind == 2) { return wlwin.mouse_y(); }
+        if (_kind == 3) { return cocoa_macos.mouse_y(); }
+        return 0;
+    }
+
+    // Tamanho minimo da janela (pixels da janela, pontos no macOS; 0 = sem limite).
+    vein set_min_size(w: stone, h: stone) -> void {
+        if (_kind == 1) { x11win.set_min_size(w, h); }
+        if (_kind == 2) { wlwin.set_min_size(w, h); }
+        if (_kind == 3) { cocoa_macos.set_min_size(w, h); }
+    }
+
+    // janela sem borda (o app desenha a barra de titulo): chamar antes do open
+    // app_id da janela (antes de open): no Wayland o compositor acha o .desktop (e o icone)
+    // por ele; no X11 e no Windows/macOS ainda sem efeito
+    vein set_app_id(id: obsidian) -> void {
+        wlwin.set_app_id(id);
+    }
+
+    vein set_frameless(on: bool) -> void {
+        x11win.set_frameless(on);
+        wlwin.set_frameless(on);
+        cocoa_macos.set_frameless(on);
+    }
+
+    // fundo transparente: so o Wayland mostra alfa por enquanto (X11 usa o visual de 24 bits)
+    vein set_alpha(on: bool) -> void {
+        if (_kind == 2) { wlwin.set_alpha(on); }
+    }
+    vein alpha_ok() -> bool { return _kind == 2; }
+
+    // comeca a arrastar a janela (no clique do botao esquerdo)
+    vein start_move() -> void {
+        if (_kind == 1) { x11win.start_move(); }
+        if (_kind == 2) { wlwin.start_move(); }
+        if (_kind == 3) { cocoa_macos.start_move(); }
+    }
+
+    vein minimize() -> void {
+        if (_kind == 1) { x11win.minimize(); }
+        if (_kind == 2) { wlwin.minimize(); }
+        if (_kind == 3) { cocoa_macos.minimize(); }
+    }
+
+    vein toggle_maximize() -> void {
+        if (_kind == 1) { x11win.toggle_maximize(); }
+        if (_kind == 2) { wlwin.toggle_maximize(); }
+        if (_kind == 3) { cocoa_macos.toggle_maximize(); }
+    }
+
+    vein is_maximized() -> bool {
+        if (_kind == 1) { return x11win.is_maximized(); }
+        if (_kind == 2) { return wlwin.is_maximized(); }
+        if (_kind == 3) { return cocoa_macos.is_maximized(); }
+        return false;
+    }
+
+    // Texto da area de transferencia ("" se vazia ou sem texto)
+    vein clipboard() -> obsidian {
+        if (_kind == 1) { return x11win.clipboard(); }
+        if (_kind == 2) { return wlwin.clipboard(); }
+        if (_kind == 3) { return cocoa_macos.clipboard(); }
+        return "";
+    }
+
+    // Poe texto na area de transferencia (true = a janela ficou dona). No X11 e no Wayland o
+    // texto e entregue pelo poll(): mantenha o laco de eventos rodando.
+    vein set_clipboard(t: obsidian) -> bool {
+        if (_kind == 1) { return x11win.set_clipboard(t); }
+        if (_kind == 2) { return wlwin.set_clipboard(t); }
+        if (_kind == 3) { return cocoa_macos.set_clipboard(t); }
+        return false;
+    }
+
+    vein set_title(t: obsidian) -> void {
+        if (_kind == 1) { x11win.set_title(t); }
+        if (_kind == 2) { wlwin.set_title(t); }
+        if (_kind == 3) { cocoa_macos.set_title(t); }
+    }
+
+    vein set_cursor(kind: stone) -> void {
+        if (_kind == 1) { x11win.set_cursor(kind); }
+        if (_kind == 2) { wlwin.set_cursor(kind); }
+        if (_kind == 3) { cocoa_macos.set_cursor(kind); }
+    }
+
+    vein set_icon(icon: Canvas) -> void {
+        if (_kind == 1) { x11win.set_icon(icon); }
+        if (_kind == 2) { wlwin.set_icon(icon); }
+        if (_kind == 3) { cocoa_macos.set_icon(icon); }
+    }
+
+    // true se a apresentacao usa memoria compartilhada (MIT-SHM no X11, wl_shm no Wayland)
+    vein shm_active() -> bool {
+        if (_kind == 1) { return x11win.shm_active(); }
+        if (_kind == 2) { return true; }
+        return false;
+    }
+
+    // Tempo e espera: iguais nos dois backends
+    vein now_ms() -> stone {
+        if (_kind == 2) { return wlwin.now_ms(); }
+        if (_kind == 3) { return cocoa_macos.now_ms(); }
+        return x11win.now_ms();
+    }
+
+    vein sleep_ms(ms: stone) -> void {
+        x11win.sleep_ms(ms);
+    }
+
+    vein present(cv: Canvas) -> void {
+        if (_kind == 1) { x11win.present(cv); }
+        if (_kind == 2) { wlwin.present(cv); }
+        if (_kind == 3) { cocoa_macos.present(cv); }
+    }
+
+    // Proximo evento (EV_*) ou EV_NONE. Copia os campos ev_* do backend.
+    vein poll() -> stone {
+        forge t = EV_NONE;
+        if (_kind == 1) {
+            t = x11win.poll();
+            ev_x = x11win.ev_x;
+            ev_y = x11win.ev_y;
+            ev_button = x11win.ev_button;
+            ev_key = x11win.ev_key;
+            ev_text = x11win.ev_text;
+            ev_mods = x11win.ev_mods;
+        } else if (_kind == 2) {
+            t = wlwin.poll();
+            ev_x = wlwin.ev_x;
+            ev_y = wlwin.ev_y;
+            ev_button = wlwin.ev_button;
+            ev_key = wlwin.ev_key;
+            ev_text = wlwin.ev_text;
+            ev_mods = wlwin.ev_mods;
+        } else if (_kind == 3) {
+            t = cocoa_macos.poll();
+            ev_x = cocoa_macos.ev_x;
+            ev_y = cocoa_macos.ev_y;
+            ev_button = cocoa_macos.ev_button;
+            ev_key = cocoa_macos.ev_key;
+            ev_text = cocoa_macos.ev_text;
+            ev_mods = cocoa_macos.ev_mods;
+        }
+        return t;
+    }
+}

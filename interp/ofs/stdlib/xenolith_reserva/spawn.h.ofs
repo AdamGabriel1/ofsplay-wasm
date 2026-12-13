@@ -1,0 +1,9 @@
+//! claim rift
+// reserva do xenolith (X4): so o que a stdlib usa de <spawn.h>, para o caso de o leitor nao
+// conseguir ler o cabecalho (nem o proprio nem o clang). Assinaturas iguais as que o mapeador
+// gera do cabecalho (attach {xenolith:spawn.h}). Nao edite a mao sem refazer a conferencia (docs/LANGUAGE_REFERENCE.md, secao xenolith).
+extern vein posix_spawnp(a0: *i32, a1: obsidian, a2: *stone, a3: *stone, a4: *obsidian, a5: *obsidian) -> i32
+extern vein posix_spawn_file_actions_init(a0: *stone) -> i32
+extern vein posix_spawn_file_actions_destroy(a0: *stone) -> i32
+extern vein posix_spawn_file_actions_adddup2(a0: *stone, a1: i32, a2: i32) -> i32
+extern vein posix_spawn_file_actions_addclose(a0: *stone, a1: i32) -> i32

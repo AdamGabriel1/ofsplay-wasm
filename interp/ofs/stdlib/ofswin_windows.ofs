@@ -1,0 +1,218 @@
+// OFS Standard Library — ofswin_windows: a variante do ofswin para o Windows.
+// `attach {ofswin}` escolhe este arquivo quando OFSCC_TARGET e windows (ver
+// target_variant_suffixes no ofscc). Mesma API de ofswin.ofs, com o backend Win32
+// (win32win.ofs): nao anexa x11win, wlwin nem cocoa_macos, entao o build para o
+// Windows nao precisa dos cabecalhos de X11 nem do Wayland.
+//
+//   attach {ofswin}
+//   ofswin.open("Meu App", 1280, 800)
+//   while (ofswin.is_open()) {
+//       forge ev = ofswin.poll()
+//       while (ev != 0) { ... ev = ofswin.poll() }
+//       ofswin.present(cv)
+//       ofswin.sleep_ms(8)
+//   }
+//
+// Se OFS_WINDOW pedir x11, wayland ou cocoa, aqui nao ha outro backend: open() falha.
+
+claim rift, abyss
+
+attach {F:win32win.ofs}
+attach {F:canvas.ofs}
+
+extern vein getenv(name: obsidian) -> obsidian
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+rift vein _ofw_GetModuleFileNameW(h: *stone, buf: *u16, n: u32) -> u32 bind "GetModuleFileNameW" abi c
+rift vein _ofw_W2M(cp: u32, flags: u32, src: *u16, srclen: i32, dst: *u8, dstlen: i32, def: *stone, used: *stone) -> i32 bind "WideCharToMultiByte" abi c
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+
+namespace ofswin {
+
+    // pasta de um caminho (sem a barra final); "" se nao houver barra
+    vein _exe_pai(p: obsidian) -> obsidian {
+        forge i = ofs_str_len(p) - 1;
+        while (i >= 0) {
+            forge c = ofs_str_char_at_known(p, i);
+            if (c == 47 || c == 92) { return ofs_str_substr(p, 0, i); }
+            i--;
+        }
+        return "";
+    }
+
+    // pasta do executavel (GetModuleFileNameW, em UTF-8), "" se nao der
+    vein exe_dir() -> obsidian {
+        forge out = "";
+        abyss {
+            forge w: *stone = ofs_alloc(65536);
+            forge n = _ofw_GetModuleFileNameW(null, w as *u16, 32760 as u32) as stone;
+            if (n > 0 && n < 32760) {
+                forge tam = _ofw_W2M(65001 as u32, 0 as u32, w as *u16, -1 as i32, null, 0 as i32, null, null) as stone;
+                if (tam > 0) {
+                    forge b: *stone = ofs_alloc(tam + 4);
+                    _ofw_W2M(65001 as u32, 0 as u32, w as *u16, -1 as i32, b as *u8, tam as i32, null, null);
+                    out = _exe_pai(((b as stone) as obsidian) + "");
+                    ofs_free(b);
+                }
+            }
+            ofs_free(w);
+        }
+        return out;
+    }
+
+    // Tipos de evento (iguais aos de x11win, wlwin e win32win)
+    forge EV_NONE: stone = 0;
+    forge EV_KEY: stone = 1;
+    forge EV_MOUSE_DOWN: stone = 2;
+    forge EV_MOUSE_UP: stone = 3;
+    forge EV_MOUSE_MOVE: stone = 4;
+    forge EV_WHEEL: stone = 5;
+    forge EV_RESIZE: stone = 6;
+    forge EV_CLOSE: stone = 7;
+    forge EV_EXPOSE: stone = 8;
+    forge EV_LEAVE: stone = 9;
+    // arquivo solto na janela: caminho em ev_text (UTF-8), posicao em ev_x/ev_y; um evento por arquivo
+    forge EV_DROP: stone = 10;
+
+    forge CURSOR_ARROW: stone = 0;
+    forge CURSOR_HAND: stone = 1;
+    forge CURSOR_TEXT: stone = 2;
+
+    // Dados do ultimo evento (copiados do backend em poll())
+    forge ev_x: stone = 0;
+    forge ev_y: stone = 0;
+    forge ev_button: stone = 0;
+    forge ev_key: stone = 0;
+    forge ev_text: obsidian = "";
+    forge ev_mods: stone = 0;
+
+    // Backend: o Win32, se a janela abriu
+    vein backend() -> obsidian {
+        if (win32win.is_open()) { return "win32"; }
+        return "none";
+    }
+
+    // Abre a janela Win32. false = nao abriu (ver mensagem do win32win).
+    vein open(title: obsidian, w: stone, h: stone) -> bool {
+        forge forced = getenv("OFS_WINDOW");
+        if (forced != null) {
+            if (ofs_str_eq(forced, "x11") || ofs_str_eq(forced, "wayland") || ofs_str_eq(forced, "cocoa")) {
+                echo("[ofswin] OFS_WINDOW=" + forced + " nao existe no Windows (use win32)");
+                return false;
+            }
+        }
+        return win32win.open(title, w, h);
+    }
+
+    vein close() -> void {
+        win32win.close();
+    }
+
+    vein is_open() -> bool {
+        return win32win.is_open();
+    }
+
+    vein width() -> stone {
+        return win32win.width();
+    }
+
+    vein height() -> stone {
+        return win32win.height();
+    }
+
+    // Escala: 1 (processo DPI-aware, ver win32win.ofs)
+    // Pontos por polegada (96 = 100%): GetDpiForWindow
+    vein dpi() -> stone {
+        return win32win.dpi();
+    }
+
+    vein scale() -> stone {
+        return 1;
+    }
+
+    // A barra de titulo e a do Windows
+    vein decor() -> obsidian {
+        return "wm";
+    }
+
+    // Codepoint -> texto UTF-8 (funcao pura, como utf8 do x11win)
+    vein utf8(cp: stone) -> obsidian {
+        return win32win.utf8(cp);
+    }
+
+    vein mouse_x() -> stone {
+        return win32win.mouse_x();
+    }
+
+    vein mouse_y() -> stone {
+        return win32win.mouse_y();
+    }
+
+    // Texto da area de transferencia ("" se vazia ou sem texto)
+    vein clipboard() -> obsidian {
+        return win32win.clipboard();
+    }
+
+    // Poe texto na area de transferencia (true = conseguiu)
+    vein set_clipboard(t: obsidian) -> bool {
+        return win32win.set_clipboard(t);
+    }
+
+    vein set_min_size(w: stone, h: stone) -> void {
+        win32win.set_min_size(w, h);
+    }
+
+    // janela sem borda (o app desenha a barra de titulo): chamar antes do open
+    vein set_frameless(on: bool) -> void { win32win.set_frameless(on); }
+    // app_id (Wayland): sem efeito no Windows
+    vein set_app_id(id: obsidian) -> void { }
+    // fundo transparente ainda nao suportado: o runtime pinta o fundo do tema
+    vein set_alpha(on: bool) -> void { }
+    vein alpha_ok() -> bool { return false; }
+    // comeca a arrastar a janela (no clique do botao esquerdo)
+    vein start_move() -> void { win32win.start_move(); }
+    vein minimize() -> void { win32win.minimize(); }
+    vein toggle_maximize() -> void { win32win.toggle_maximize(); }
+    vein is_maximized() -> bool { return win32win.is_maximized(); }
+
+    vein set_title(t: obsidian) -> void {
+        win32win.set_title(t);
+    }
+
+    vein set_cursor(kind: stone) -> void {
+        win32win.set_cursor(kind);
+    }
+
+    vein set_icon(icon: Canvas) -> void {
+        win32win.set_icon(icon);
+    }
+
+    // false: a apresentacao copia os pixels para um DIB (ver win32win.ofs)
+    vein shm_active() -> bool {
+        return false;
+    }
+
+    vein now_ms() -> stone {
+        return win32win.now_ms();
+    }
+
+    vein sleep_ms(ms: stone) -> void {
+        win32win.sleep_ms(ms);
+    }
+
+    vein present(cv: Canvas) -> void {
+        win32win.present(cv);
+    }
+
+    // Proximo evento (EV_*) ou EV_NONE. Copia os campos ev_* do win32win.
+    vein poll() -> stone {
+        forge t = win32win.poll();
+        ev_x = win32win.ev_x;
+        ev_y = win32win.ev_y;
+        ev_button = win32win.ev_button;
+        ev_key = win32win.ev_key;
+        ev_text = win32win.ev_text;
+        ev_mods = win32win.ev_mods;
+        return t;
+    }
+}

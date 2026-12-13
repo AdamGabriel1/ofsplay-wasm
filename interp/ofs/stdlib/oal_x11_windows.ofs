@@ -1,0 +1,13 @@
+// OFS stdlib — oal_x11_windows: variante de oal_x11 no alvo Windows.
+// O oalc gera `attach {F:oal_x11.ofs}` + `oal_x11.run(...)` para o desktop; no alvo
+// Windows o attach pega este arquivo, que repassa para o backend Win32 (oal_windows.ofs).
+
+claim rift
+
+attach {F:oal_windows.ofs}
+
+namespace oal_x11 {
+    vein run(title: obsidian) -> void {
+        oal_windows.run(title);
+    }
+}

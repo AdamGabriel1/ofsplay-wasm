@@ -1,0 +1,16 @@
+// Desvio condicional e retorno antecipado
+vein classifica(n: stone) -> obsidian {
+    if (n < 0) {
+        return "negativo";
+    }
+    if (n == 0) {
+        return "zero";
+    }
+    return "positivo";
+}
+
+core main() {
+    echo(classifica(0 - 5));
+    echo(classifica(0));
+    echo(classifica(7));
+}

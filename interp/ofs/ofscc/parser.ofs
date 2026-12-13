@@ -1,0 +1,2249 @@
+// OFS Compiler — Parser
+// Recursive descent parser with error recovery
+
+attach {F:tokens.ofs}
+attach {F:nodes.ofs}
+attach {F:ast.ofs}
+attach {F:reporter.ofs}
+
+namespace parser {
+    // ── Parser State ────────────────────────────────────────────────────
+    
+    forge _tokens: Array<Token> = [];
+    forge _pos: stone = 0;
+    forge _len: stone = 0;
+    // blocos `namespace X { }` do arquivo (ids): o pos-passo une os membros de
+    // blocos com o mesmo nome (`namespace X {}` partido em dois)
+    forge _ns_blocks: Array<stone> = [];
+    forge _error_count: stone = 0;
+    // operando de `*`/`&` unario: o `as` fica de fora (`*p as T` = `(*p) as T`)
+    forge _unary_nocast: bool = false;
+    // tipo implicito do parametro `self` sem anotacao dentro de `habit` ou `impl`
+    forge _default_self_type: obsidian = "";
+    
+    // ── Token Navigation ────────────────────────────────────────────────
+    
+    vein _cur() -> Token {
+        if (_pos >= _len) {
+            forge dummy: Token;
+            dummy.kind = TOK_EOF;
+            dummy.val = "";
+            dummy.line = 0;
+            dummy.col = 0;
+            return dummy;
+        }
+        return ofs_array_get(_tokens, _pos);
+    }
+    
+    vein _cur_kind() -> stone {
+        forge t: Token = _cur();
+        return t.kind;
+    }
+    
+    vein _cur_val() -> obsidian {
+        forge t: Token = _cur();
+        return t.val;
+    }
+    
+    vein _advance() -> Token {
+        forge t = _cur();
+        _pos++;
+        return t;
+    }
+
+    // ── `;` no fim da instrucao ─────────────────────────────────────────
+    // O `;` continua opcional para o parser. Quando falta, guarda a linha e a
+    // coluna do fim do token anterior (linha do fonte expandido); o ofscc
+    // avisa e coloca o `;` no arquivo (OFS_SEMI=warn so avisa, off desliga).
+    forge _semi_lines: Array<stone> = [];
+    forge _semi_cols: Array<stone> = [];
+
+    vein _semi_end() -> void {
+        if (_cur_kind() == TOK_SEMI) {
+            _advance();
+            return;
+        }
+        if (_pos <= 0 || _pos > _len) { return; }
+        forge p: Token = ofs_array_get(_tokens, _pos - 1);
+        if (p.kind == TOK_SEMI || p.line <= 0) { return; }
+        ofs_array_push(_semi_lines, p.line);
+        ofs_array_push(_semi_cols, p.ecol);
+    }
+
+    vein semi_count() -> stone {
+        return ofs_array_len(_semi_lines);
+    }
+
+    vein semi_line(i: stone) -> stone {
+        forge v: stone = ofs_array_get(_semi_lines, i);
+        return v;
+    }
+
+    vein semi_col(i: stone) -> stone {
+        forge v: stone = ofs_array_get(_semi_cols, i);
+        return v;
+    }
+    
+    vein _peek_kind() -> stone {
+        if (_pos + 1 >= _len) { return TOK_EOF; }
+        forge t: Token = ofs_array_get(_tokens, _pos + 1);
+        return t.kind;
+    }
+
+    vein _peek2_kind() -> stone {
+        if (_pos + 2 >= _len) { return TOK_EOF; }
+        forge t: Token = ofs_array_get(_tokens, _pos + 2);
+        return t.kind;
+    }
+    
+    // ── Blocos de baixo nivel (F4) ─────────────────────────────────────
+    // `fracture`/`bedrock`/`abyss`/`tectonic [X]` antes de `{` ou de `vein`.
+    // O bloco vira um NK_BLOCK com o nome do bloco no `val` ("" = bloco
+    // comum); o llvmgen e o interpretador executam igual a um bloco comum,
+    // o typeck usa o nome para liberar as operacoes de baixo nivel.
+
+    vein _is_fault_kw(k: stone) -> bool {
+        return k == TOK_FRACTURE || k == TOK_BEDROCK || k == TOK_ABYSS || k == TOK_TECTONIC;
+    }
+
+    vein _fault_kw_name(k: stone) -> obsidian {
+        if (k == TOK_FRACTURE) { return "fracture"; }
+        if (k == TOK_BEDROCK) { return "bedrock"; }
+        if (k == TOK_ABYSS) { return "abyss"; }
+        return "tectonic";
+    }
+
+    // consome `X` ou `tectonic X`/`X Y` e devolve o nome que vale: `abyss`
+    // se aparecer, senao o primeiro que nao for `tectonic`
+    vein _parse_fault_prefix() -> obsidian {
+        forge first = _fault_kw_name(_cur_kind());
+        _advance();
+        forge name = first;
+        if (_cur_kind() == TOK_FRACTURE || _cur_kind() == TOK_BEDROCK || _cur_kind() == TOK_ABYSS) {
+            forge second = _fault_kw_name(_cur_kind());
+            _advance();
+            if (ofs_str_eq(second, "abyss") || ofs_str_eq(first, "tectonic")) { name = second; }
+        }
+        return name;
+    }
+
+    vein _mark_fault_block(block_id: stone, fk: obsidian) -> void {
+        if (block_id < 0) { return; }
+        forge b: Node = node_get(block_id);
+        if (b.kind != NK_BLOCK) { return; }
+        b.val = fk;
+        node_set(block_id, b);
+    }
+
+    // `fracture vein f(...)` / `abyss vein f(...)` (ou `tectonic abyss vein`)
+    vein _is_fault_vein_start() -> bool {
+        if (!_is_fault_kw(_cur_kind())) { return false; }
+        forge k1 = _peek_kind();
+        if (k1 == TOK_VEIN || k1 == TOK_CORE) { return true; }
+        if (_is_fault_kw(k1)) {
+            forge k2 = _peek2_kind();
+            return k2 == TOK_VEIN || k2 == TOK_CORE;
+        }
+        return false;
+    }
+
+    // `>` que fecha um tipo generico: `>>` (Array<Array<T>>), `>=`
+    // (`Array<T>= []`) e `>>=` chegam do lexer como um token so; consome um
+    // `>` e deixa o resto (`>`, `=`, `>=`) no lugar
+    vein _expect_type_close() -> bool {
+        forge k = _cur_kind();
+        if (k == TOK_GT) {
+            _advance();
+            return true;
+        }
+        if (k != TOK_RSHIFT && k != TOK_GTE && k != TOK_RSHIFT_ASSIGN) { return false; }
+        forge t: Token = ofs_array_get(_tokens, _pos);
+        if (k == TOK_RSHIFT) {
+            t.kind = TOK_GT;
+            t.val = ">";
+        } else if (k == TOK_GTE) {
+            t.kind = TOK_EQ;
+            t.val = "=";
+        } else {
+            t.kind = TOK_GTE;
+            t.val = ">=";
+        }
+        t.col = t.col + 1;
+        ofs_array_set(_tokens, _pos, t);
+        return true;
+    }
+
+    vein _expect(kind: stone) -> bool {
+        if (_cur_kind() != kind) { return false; }
+        _advance();
+        return true;
+    }
+    
+    // ── Error Handling ──────────────────────────────────────────────────
+    
+    vein error_count() -> stone {
+        return _error_count;
+    }
+
+    vein _error(msg: obsidian) -> void {
+        _error_count = _error_count + 1;
+        forge t = _cur();
+        // arquivo:linha:coluna de verdade (tambem dentro de um `attach`),
+        // pelo mapa de linhas do fonte expandido
+        diag_at("ERRO SINTATICO", t.line, t.col, LEVEL_FAULT, msg, "  --> token encontrado: '" + t.val + "'", "confira delimitadores ({}, (), []), pontuacao ou palavras reservadas.", false);
+    }
+    
+    // Erro de "esperava um nome": se o token e palavra reservada (ex.:
+    // `forge anchor = 1`), diz isso em vez de so "expected identifier".
+    vein _error_name(msg: obsidian) -> void {
+        forge t = _cur();
+        forge kw = keyword_to_kind(t.val);
+        if (kw != TOK_IDENT) {
+            _error("`" + t.val + "` e palavra reservada e nao pode ser usada como nome (" + msg + "); renomeie");
+            return;
+        }
+        _error(msg);
+    }
+
+    vein _sync() -> void {
+        // advance to next statement boundary
+        while (_cur_kind() != TOK_SEMI &&
+               _cur_kind() != TOK_RBRACE &&
+               _cur_kind() != TOK_EOF) {
+            _advance();
+        }
+        if (_cur_kind() == TOK_SEMI) { _advance(); }
+    }
+    
+    // ── Operator Precedence ────────────────────────────────────────────
+    
+    vein _get_prec(kind: stone) -> stone {
+        // lowest to highest
+        if (kind == TOK_EQ)  { return 10; }   // assignment
+        if (kind == TOK_PLUS_ASSIGN || kind == TOK_MINUS_ASSIGN ||
+            kind == TOK_STAR_ASSIGN || kind == TOK_SLASH_ASSIGN) { return 10; }
+        if (kind == TOK_PERCENT_ASSIGN || kind == TOK_AMP_ASSIGN || kind == TOK_PIPE_ASSIGN ||
+            kind == TOK_CARET_ASSIGN || kind == TOK_LSHIFT_ASSIGN || kind == TOK_RSHIFT_ASSIGN) { return 10; }
+        if (kind == TOK_OROR)   { return 20; }
+        if (kind == TOK_ANDAND) { return 30; }
+        if (kind == TOK_EQEQ || kind == TOK_NEQ) { return 40; }
+        if (kind == TOK_LT || kind == TOK_LTE ||
+            kind == TOK_GT || kind == TOK_GTE) { return 50; }
+        if (kind == TOK_PIPE)  { return 60; }
+        if (kind == TOK_CARET) { return 70; }
+        if (kind == TOK_AMP)   { return 80; }
+        if (kind == TOK_LSHIFT || kind == TOK_RSHIFT) { return 90; }
+        if (kind == TOK_PLUS || kind == TOK_MINUS) { return 100; }
+        if (kind == TOK_STAR || kind == TOK_SLASH || kind == TOK_PERCENT) { return 110; }
+        return 0;
+    }
+    
+    // ── Expression Parsing (Pratt) ──────────────────────────────────────
+    
+    
+    vein parse_primary() -> stone {
+        forge t = _cur();
+        
+        // Literals
+        if (t.kind == TOK_INT) {
+            _advance();
+            return node_new(NK_LIT_INT, t.val, t.line, t.col);
+        }
+        if (t.kind == TOK_FLOAT) {
+            _advance();
+            return node_new(NK_LIT_FLOAT, t.val, t.line, t.col);
+        }
+        if (t.kind == TOK_STRING) {
+            _advance();
+            return node_new(NK_LIT_STRING, t.val, t.line, t.col);
+        }
+        if (t.kind == TOK_TRUE) {
+            _advance();
+            return node_new(NK_LIT_BOOL, "true", t.line, t.col);
+        }
+        if (t.kind == TOK_FALSE) {
+            _advance();
+            return node_new(NK_LIT_BOOL, "false", t.line, t.col);
+        }
+        if (t.kind == TOK_NULL) {
+            _advance();
+            return node_new(NK_LIT_NULL, "", t.line, t.col);
+        }
+        
+        // Unary prefix operators
+        if (t.kind == TOK_MINUS || t.kind == TOK_BANG ||
+            t.kind == TOK_TILDE || t.kind == TOK_AMP ||
+            t.kind == TOK_STAR) {
+            _advance();
+            forge op = t.val;
+            // O operando inclui os pos-fixos (chamada, campo, indice, cast):
+            // `!ns.fn(x)` e `!(ns.fn(x))`, nao `(!ns).fn(x)`. Em `*` e `&`
+            // o cast fica fora, como em C/Rust: `*p as T` e `(*p) as T`
+            // (antes `*(p as T)`, IR invalido).
+            forge saved_nc = _unary_nocast;
+            _unary_nocast = t.kind == TOK_STAR || t.kind == TOK_AMP;
+            forge operand = parse_postfix(parse_primary());
+            _unary_nocast = saved_nc;
+            forge n = node_new(NK_UNARY_OP, op, t.line, t.col);
+            node_set_child(n, 0, operand);
+            return n;
+        }
+        
+        // Parenthesized expression
+        if (t.kind == TOK_LPAREN) {
+            _advance();
+            forge expr = parse_expr(0);
+            if (!_expect(TOK_RPAREN)) {
+                _error("expected ')'");
+            }
+            return expr;
+        }
+
+        
+        // Array literal [...]
+        if (t.kind == TOK_LBRACKET) {
+            _advance();
+            forge n = node_new(NK_ARRAY_LIT, "", t.line, t.col);
+            while (_cur_kind() != TOK_RBRACKET && _cur_kind() != TOK_EOF) {
+                forge elem = parse_expr(0);
+                node_add_extra(n, elem);
+                if (_cur_kind() == TOK_COMMA) {
+                    _advance();
+                }
+            }
+            if (!_expect(TOK_RBRACKET)) {
+                _error("expected ']'");
+            }
+            return n;
+        }
+
+        // echo(...) is tokenized as a keyword, but lowers like a regular call.
+        if (t.kind == TOK_ECHO) {
+            _advance();
+            if (_cur_kind() == TOK_LPAREN) {
+                _advance();
+                forge call = node_new(NK_CALL, "echo", t.line, t.col);
+                while (_cur_kind() != TOK_RPAREN && _cur_kind() != TOK_EOF) {
+                    forge arg = parse_expr(0);
+                    node_add_extra(call, arg);
+                    if (_cur_kind() == TOK_COMMA) {
+                        _advance();
+                    }
+                }
+                if (!_expect(TOK_RPAREN)) {
+                    _error("expected ')'");
+                }
+                return call;
+            }
+            _error("expected '(' after echo");
+            return node_new(NK_IDENT, "echo", t.line, t.col);
+        }
+        
+        // geode (closure): `geode (x: T, ...) -> R { corpo }`
+        if (t.kind == TOK_IDENT && ofs_str_eq(t.val, "geode") && _is_geode_start()) {
+            return parse_geode();
+        }
+
+        // Identifier (might be function call)
+        if (t.kind == TOK_IDENT) {
+            _advance();
+            forge ident = node_new(NK_IDENT, t.val, t.line, t.col);
+            
+            // Function call?
+            if (_cur_kind() == TOK_LPAREN) {
+                _advance();
+                forge call = node_new(NK_CALL, t.val, t.line, t.col);
+                while (_cur_kind() != TOK_RPAREN && _cur_kind() != TOK_EOF) {
+                    forge arg = parse_expr(0);
+                    node_add_extra(call, arg);
+                    if (_cur_kind() == TOK_COMMA) {
+                        _advance();
+                    }
+                }
+                if (!_expect(TOK_RPAREN)) {
+                    _error("expected ')'");
+                }
+                return call;
+            }
+            
+            return ident;
+        }
+        
+        if (t.kind == TOK_CORE) {
+            _error("`core` e palavra reservada (marca o ponto de entrada `core main()`) e nao pode ser usada como nome");
+        } else if (t.kind == TOK_QUARTZ) {
+            _error("quartz e um comando (assembly inline), nao um valor: escreva 'quartz { ... } -> variavel' numa linha propria");
+        } else {
+            _error("expected expression");
+        }
+        if (t.kind != TOK_EOF) {
+            _advance();
+        }
+        return node_new(NK_LIT_INT, "0", t.line, t.col);
+    }
+    
+    // `geode` e palavra de contexto: so abre um geode quando vem `(`, a
+    // lista fecha e depois vem `->` ou `{` (uma chamada `geode(x)` de uma
+    // vein chamada geode segue valendo)
+    vein _is_geode_start() -> bool {
+        if (_peek_kind() != TOK_LPAREN) { return false; }
+        forge depth = 0;
+        forge i = _pos + 1;
+        while (i < _len) {
+            forge tk: Token = ofs_array_get(_tokens, i);
+            if (tk.kind == TOK_LPAREN) { depth++; }
+            if (tk.kind == TOK_RPAREN) {
+                depth--;
+                if (depth == 0) {
+                    if (i + 1 >= _len) { return false; }
+                    forge nx: Token = ofs_array_get(_tokens, i + 1);
+                    return nx.kind == TOK_ARROW || nx.kind == TOK_LBRACE;
+                }
+            }
+            if (tk.kind == TOK_EOF) { return false; }
+            i++;
+        }
+        return false;
+    }
+
+    // NK_LAMBDA: c0 = parametros (NK_BLOCK de NK_PARAM), c1 = tipo de
+    // retorno (-1 = void), c2 = corpo. O typeck acha as capturas e tira o
+    // corpo para uma vein `__geode_<vein>_<k>` (ver typeck, geode).
+    vein parse_geode() -> stone {
+        forge t = _advance();
+        forge n = node_new(NK_LAMBDA, "", t.line, t.col);
+        forge params = parse_fn_params();
+        forge ret_type: stone = -1;
+        if (_cur_kind() == TOK_ARROW) {
+            _advance();
+            ret_type = parse_type();
+        }
+        if (_cur_kind() != TOK_LBRACE) {
+            _error("expected '{' (corpo do geode)");
+            return n;
+        }
+        forge body = parse_block();
+        node_set_child(n, 0, params);
+        node_set_child(n, 1, ret_type);
+        node_set_child(n, 2, body);
+        return n;
+    }
+
+    // Lookahead puro (nao consome nem altera tokens) para `f<T, U>(...)`:
+    // so devolve true se a lista `<...>` balanceada fecha antes de `(` e so
+    // contem tokens de tipo. `x < y` continua sendo comparacao normal.
+    vein _looks_like_type_args_call() -> bool {
+        forge i = _pos;
+        if (i >= _len) { return false; }
+        forge t0: Token = ofs_array_get(_tokens, i);
+        if (t0.kind != TOK_LT) { return false; }
+        i = i + 1;
+        forge depth = 1;
+        forge pdepth = 0;
+        while (i < _len && depth > 0) {
+            forge tk_t: Token = ofs_array_get(_tokens, i);
+            forge k = tk_t.kind;
+            if (k == TOK_LT) {
+                depth = depth + 1;
+            } else if (k == TOK_GT) {
+                depth = depth - 1;
+            } else if (k == TOK_RSHIFT) {
+                if (pdepth > 0) { return false; }
+                depth = depth - 2;
+                if (depth < 0) { return false; }
+            } else if (k == TOK_LPAREN) {
+                pdepth = pdepth + 1;
+            } else if (k == TOK_RPAREN) {
+                pdepth = pdepth - 1;
+                if (pdepth < 0) { return false; }
+            } else if (k != TOK_IDENT && k != TOK_STAR && k != TOK_COMMA && k != TOK_VEIN && k != TOK_ARROW) {
+                return false;
+            }
+            i = i + 1;
+        }
+        if (depth != 0 || pdepth != 0 || i >= _len) { return false; }
+        forge nxt: Token = ofs_array_get(_tokens, i);
+        return nxt.kind == TOK_LPAREN;
+    }
+
+    vein parse_postfix(left: stone) -> stone {
+        forge t = _cur();
+
+        // Chamada com argumentos de tipo explicitos: `f<T, U>(args)` ou `ns.f<T>(args)`
+        if (t.kind == TOK_LT && _looks_like_type_args_call()) {
+            forge lk = node_kind_of(left);
+            if (lk == NK_IDENT || lk == NK_FIELD) {
+                _advance(); // consome '<'
+                forge targs_blk = node_new(NK_BLOCK, "", t.line, t.col);
+                while (_cur_kind() != TOK_GT && _cur_kind() != TOK_RSHIFT && _cur_kind() != TOK_EOF) {
+                    forge ta = parse_type();
+                    if (ta >= 0) { node_add_extra(targs_blk, ta); }
+                    if (_cur_kind() == TOK_COMMA) {
+                        _advance();
+                    } else {
+                        break;
+                    }
+                }
+                if (!_expect_type_close()) {
+                    _error("expected '>' after type arguments");
+                }
+                forge lp = _cur();
+                if (!_expect(TOK_LPAREN)) {
+                    _error("expected '(' after generic type arguments");
+                    return left;
+                }
+                forge gcall_name = "";
+                forge gcallee: Node = node_get(left);
+                if (gcallee.kind == NK_IDENT) {
+                    gcall_name = gcallee.val;
+                } else {
+                    forge gbase: Node = node_get(gcallee.c0);
+                    if (gbase.kind == NK_IDENT) {
+                        gcall_name = gbase.val + "__" + gcallee.val;
+                    } else {
+                        gcall_name = gcallee.val;
+                    }
+                }
+                forge gcall = node_new(NK_CALL, gcall_name, lp.line, lp.col);
+                node_set_child(gcall, 2, targs_blk);
+                while (_cur_kind() != TOK_RPAREN && _cur_kind() != TOK_EOF) {
+                    forge garg = parse_expr(0);
+                    node_add_extra(gcall, garg);
+                    if (_cur_kind() == TOK_COMMA) {
+                        _advance();
+                    }
+                }
+                if (!_expect(TOK_RPAREN)) {
+                    _error("expected ')'");
+                }
+                return parse_postfix(gcall);
+            }
+        }
+
+        // Call after any postfix expression. For namespace-style calls,
+        // lower ns.fn(...) to a flat symbol ns__fn(...).
+        if (t.kind == TOK_LPAREN) {
+            _advance();
+            forge call_name = "";
+            forge callee: Node = node_get(left);
+            if (callee.kind == NK_IDENT) {
+                call_name = callee.val;
+            } else if (callee.kind == NK_FIELD) {
+                forge base: Node = node_get(callee.c0);
+                if (base.kind == NK_IDENT) {
+                    call_name = base.val + "__" + callee.val;
+                } else {
+                    call_name = callee.val;
+                }
+            } else {
+                call_name = callee.val;
+            }
+
+            forge call = node_new(NK_CALL, call_name, t.line, t.col);
+            // F6: chamada de um valor que nao e nome (`a[i](x)`, `f(1)(2)`,
+            // `s.a.b(x)`): a expressao vai em c0 e o typeck decide (valor de
+            // vein ou, como antes, a vein/metodo pelo nome).
+            if (callee.kind != NK_IDENT) {
+                forge simple_field = false;
+                if (callee.kind == NK_FIELD) {
+                    forge fbase: Node = node_get(callee.c0);
+                    simple_field = fbase.kind == NK_IDENT;
+                }
+                if (!simple_field) { node_set_child(call, 0, left); }
+            }
+            while (_cur_kind() != TOK_RPAREN && _cur_kind() != TOK_EOF) {
+                forge arg = parse_expr(0);
+                node_add_extra(call, arg);
+                if (_cur_kind() == TOK_COMMA) {
+                    _advance();
+                }
+            }
+            if (!_expect(TOK_RPAREN)) {
+                _error("expected ')'");
+            }
+            return parse_postfix(call);
+        }
+        
+        // Array indexing
+        if (t.kind == TOK_LBRACKET) {
+            _advance();
+            forge index = parse_expr(0);
+            if (!_expect(TOK_RBRACKET)) {
+                _error("expected ']'");
+            }
+            forge n = node_new(NK_INDEX, "", t.line, t.col);
+            node_set_child(n, 0, left);
+            node_set_child(n, 1, index);
+            return parse_postfix(n);
+        }
+        
+        // Field access
+        if (t.kind == TOK_DOT) {
+            _advance();
+            if (_cur_kind() != TOK_IDENT) {
+                _error_name("expected field name");
+                return left;
+            }
+            forge field_name = _cur_val();
+            forge field_line = _cur().line;
+            forge field_col = _cur().col;
+            _advance();
+            
+            forge n = node_new(NK_FIELD, field_name, field_line, field_col);
+            node_set_child(n, 0, left);
+            return parse_postfix(n);
+        }
+        
+        if (t.kind == TOK_PLUSPLUS || t.kind == TOK_MINUSMINUS || t.kind == TOK_QUESTION) {
+            _advance();
+            forge n = node_new(NK_POST_OP, t.val, t.line, t.col);
+            node_set_child(n, 0, left);
+            return parse_postfix(n);
+        }
+
+        if (t.kind == TOK_AS) {
+            if (_unary_nocast) { return left; }
+            _advance();
+            forge target_type_node = parse_type();
+            forge type_n: Node = node_get(target_type_node);
+            forge n = node_new(NK_CAST, type_n.val, t.line, t.col);
+            node_set_child(n, 0, left);
+            return parse_postfix(n);
+        }
+        
+        return left;
+    }
+    
+    vein parse_expr(min_prec: stone) -> stone {
+        // subexpressao nova (parenteses, indice, argumento): cast volta a valer
+        forge saved_nc = _unary_nocast;
+        _unary_nocast = false;
+        forge left = parse_postfix(parse_primary());
+        
+        while (!(_cur_kind() == TOK_EOF ||
+                 _cur_kind() == TOK_SEMI ||
+                 _cur_kind() == TOK_RPAREN ||
+                 _cur_kind() == TOK_RBRACKET ||
+                 _cur_kind() == TOK_RBRACE ||
+                 _cur_kind() == TOK_COMMA)) {
+            
+            forge prec = _get_prec(_cur_kind());
+            if (prec == 0 || prec < min_prec) { break; }
+
+            // Operadores que tambem sao prefixos (*p, -x, &v) no inicio de uma
+            // nova linha iniciam um novo comando, nao continuam a expressao:
+            //   v = *p
+            //   *p = 0      <- antes virava "v = *p * p = 0"
+            forge opk = _cur_kind();
+            if ((opk == TOK_STAR || opk == TOK_MINUS || opk == TOK_AMP) && _pos > 0) {
+                forge prev_tok: Token = ofs_array_get(_tokens, _pos - 1);
+                if (_cur().line > prev_tok.line) { break; }
+            }
+
+            forge op = _advance();
+            forge right = parse_expr(prec + 1);
+            
+            forge n = node_new(NK_BIN_OP, op.val, op.line, op.col);
+            node_set_child(n, 0, left);
+            node_set_child(n, 1, right);
+            left = n;
+        }
+        
+        _unary_nocast = saved_nc;
+        return left;
+    }
+    
+    // ingot = stone, flux = f32, molten = bool, glyph = u8, rune = obsidian,
+    // dull = void (crystal mantem o nome)
+    vein _type_alias(name: obsidian) -> obsidian {
+        if (ofs_str_eq(name, "ingot")) { return "stone"; }
+        if (ofs_str_eq(name, "flux")) { return "f32"; }
+        if (ofs_str_eq(name, "molten")) { return "bool"; }
+        if (ofs_str_eq(name, "glyph")) { return "u8"; }
+        if (ofs_str_eq(name, "rune")) { return "obsidian"; }
+        if (ofs_str_eq(name, "dull")) { return "void"; }
+        return name;
+    }
+
+    vein parse_type() -> stone {
+        forge t = _cur();
+        if (t.kind == TOK_STAR) {
+            _advance();
+            forge inner = parse_type();
+            // F3: o texto inteiro do tipo apontado (`*Array<stone>`, nao `*Array`),
+            // igual ao que `&x` produz no typeck
+            forge ptr_type_name = "*" + type_node_text(inner);
+            return node_new(NK_TYPE, ptr_type_name, t.line, t.col);
+        }
+        // F6: tipo de funcao `vein(T1, T2) -> R` (sem `-> R`: void). O
+        // texto canonico, sem espacos, vai no `val` (e o type_str de toda
+        // expressao desse tipo): "vein(T1,T2)->R".
+        if (t.kind == TOK_VEIN) {
+            _advance();
+            forge fnt = node_new(NK_TYPE_FN, "", t.line, t.col);
+            if (!_expect(TOK_LPAREN)) {
+                _error("expected '(' after 'vein' in function type");
+                return fnt;
+            }
+            forge plist = "";
+            forge pcount = 0;
+            while (_cur_kind() != TOK_RPAREN && _cur_kind() != TOK_EOF) {
+                forge pt = parse_type();
+                if (pt < 0) { break; }
+                node_add_extra(fnt, pt);
+                if (pcount > 0) { plist = plist + ","; }
+                plist = plist + type_node_text(pt);
+                pcount++;
+                if (_cur_kind() == TOK_COMMA) {
+                    _advance();
+                } else if (_cur_kind() != TOK_RPAREN) {
+                    _error("expected ',' or ')' in function type");
+                    break;
+                }
+            }
+            if (!_expect(TOK_RPAREN)) {
+                _error("expected ')'");
+            }
+            forge fret = "void";
+            if (_cur_kind() == TOK_ARROW && ofs_str_eq(_cur_val(), "->")) {
+                _advance();
+                forge rt = parse_type();
+                node_set_child(fnt, 1, rt);
+                if (rt >= 0) { fret = type_node_text(rt); }
+            }
+            forge fn_node: Node = node_get(fnt);
+            fn_node.val = vein_type_make(plist, fret);
+            node_set(fnt, fn_node);
+            return fnt;
+        }
+        if (t.kind != TOK_IDENT) {
+            _error("expected type");
+            return -1;
+        }
+        
+        // nomes tematicos dos tipos (os antigos continuam valendo): viram o
+        // nome antigo ja aqui, entao typeck, interpretador e LLVM nao mudam.
+        // So valem na posicao de tipo: `rune`, `glyph`... nao sao reservados.
+        forge type_name = _type_alias(t.val);
+        forge line = t.line;
+        forge col = t.col;
+        _advance();
+        
+        // Check for Array<T> or generic Mono<T, ...>
+        if (ofs_str_eq(type_name, "Array") && _cur_kind() == TOK_LT) {
+            _advance();
+            forge elem_type = parse_type();
+            if (!_expect_type_close()) {
+                _error("expected '>'");
+            }
+            forge n = node_new(NK_TYPE_ARRAY, "Array", line, col);
+            node_set_child(n, 0, elem_type);
+            return n;
+        }
+        if (_cur_kind() == TOK_LT) {
+            _advance();
+            forge targs_str = "";
+            forge gn = node_new(NK_TYPE, "", line, col);
+            forge gidx = 0;
+            while (_cur_kind() != TOK_GT && _cur_kind() != TOK_RSHIFT && _cur_kind() != TOK_GTE && _cur_kind() != TOK_RSHIFT_ASSIGN && _cur_kind() != TOK_EOF) {
+                forge arg_tn = parse_type();
+                if (arg_tn < 0) { break; }
+                node_add_extra(gn, arg_tn);
+                if (gidx > 0) { targs_str = targs_str + ","; }
+                targs_str = targs_str + type_node_text(arg_tn);
+                gidx++;
+                if (_cur_kind() == TOK_COMMA) {
+                    _advance();
+                } else {
+                    break;
+                }
+            }
+            if (!_expect_type_close()) {
+                _error("expected '>'");
+            }
+            forge gno: Node = node_get(gn);
+            gno.val = type_name + "<" + targs_str + ">";
+            node_set(gn, gno);
+            return gn;
+        }
+        
+        return node_new(NK_TYPE, type_name, line, col);
+    }
+    
+    // ── Statement Parsing ──────────────────────────────────────────────
+    
+    
+    // ── quartz: assembly inline (F5) ────────────────────────────────
+    // quartz [intel] {
+    //     "instrucao" "instrucao" ...    (cada texto vira uma linha)
+    //     in "restricao" expressao       (entradas, em ordem)
+    //     melt "registrador" "memory"    (o que o trecho destroi)
+    // } [-> variavel ["restricao da saida", padrao "=r"]]
+    // Operandos no texto: $0 = destino (se houver), depois as entradas;
+    // um '$' literal e '$$' (regra do LLVM; AT&T: 'shlq $$32, %rdx').
+    vein _quartz_opt(val: obsidian, line: stone, col: stone) -> stone {
+        return node_new(NK_QUARTZ_OPT, val, line, col);
+    }
+
+    vein parse_quartz() -> stone {
+        forge t = _advance();
+        forge dialect = "";
+        if (_cur_kind() == TOK_IDENT && (ofs_str_eq(_cur_val(), "intel") || ofs_str_eq(_cur_val(), "att"))) {
+            if (ofs_str_eq(_cur_val(), "intel")) { dialect = "intel"; }
+            _advance();
+        }
+        if (_cur_kind() != TOK_LBRACE) {
+            _error("esperava '{' depois de quartz (assembly inline: quartz { \"nop\" }); `quartz` e palavra reservada e nao pode ser usada como nome");
+            return -1;
+        }
+        _advance();
+        forge n = node_new(NK_QUARTZ, "", t.line, t.col);
+        forge text = "";
+        forge lines = 0;
+        forge melts = "";
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            forge k = _cur_kind();
+            if (k == TOK_STRING) {
+                if (lines > 0) { text = text + "\n"; }
+                text = text + _cur_val();
+                lines++;
+                _advance();
+            } else if (k == TOK_IN) {
+                forge it = _advance();
+                if (_cur_kind() != TOK_STRING) {
+                    _error("'in' dentro de quartz espera a restricao entre aspas e o valor (ex.: in \"r\" x)");
+                    return -1;
+                }
+                forge cons = _cur_val();
+                _advance();
+                forge inp = node_new(NK_QUARTZ_IN, cons, it.line, it.col);
+                node_set_child(inp, 0, parse_expr(0));
+                node_add_extra(n, inp);
+            } else if (k == TOK_IDENT && ofs_str_eq(_cur_val(), "melt")) {
+                _advance();
+                if (_cur_kind() != TOK_STRING) {
+                    _error("'melt' dentro de quartz espera registradores entre aspas (ex.: melt \"rdx\" \"memory\")");
+                    return -1;
+                }
+                while (_cur_kind() == TOK_STRING) {
+                    if (ofs_str_len(melts) > 0) { melts = melts + ","; }
+                    melts = melts + _cur_val();
+                    _advance();
+                    if (_cur_kind() == TOK_COMMA) { _advance(); }
+                }
+            } else if (k == TOK_COMMA || k == TOK_SEMI) {
+                _advance();
+            } else {
+                _error("dentro de quartz { } valem so instrucoes entre aspas, 'in \"restricao\" valor' e 'melt \"registrador\"'");
+                return -1;
+            }
+        }
+        if (!_expect(TOK_RBRACE)) {
+            _error("esperava '}' fechando o quartz");
+            return -1;
+        }
+        if (lines == 0) {
+            _error("quartz sem instrucao: escreva ao menos um texto entre aspas (ex.: quartz { \"nop\" })");
+            return -1;
+        }
+        if (_cur_kind() == TOK_ARROW) {
+            _advance();
+            forge dt = _cur();
+            if (dt.kind != TOK_IDENT) {
+                _error("'->' depois de quartz espera o nome de uma variavel (ex.: quartz { \"rdtsc\" } -> t \"=A\")");
+                return -1;
+            }
+            _advance();
+            node_set_child(n, 0, node_new(NK_IDENT, dt.val, dt.line, dt.col));
+            forge out_cons = "=r";
+            forge ct = _cur();
+            if (ct.kind == TOK_STRING && ct.line == dt.line) {
+                out_cons = ct.val;
+                _advance();
+            }
+            node_set_child(n, 1, _quartz_opt(out_cons, dt.line, dt.col));
+        }
+        node_set_child(n, 2, _quartz_opt(melts, t.line, t.col));
+        node_set_child(n, 3, _quartz_opt(dialect, t.line, t.col));
+        forge qn: Node = node_get(n);
+        qn.val = text;
+        node_set(n, qn);
+        if (_cur_kind() == TOK_SEMI) { _advance(); }
+        return n;
+    }
+
+    // ── match (A8 w2a): lowering com flag `done`, na arvore ─────────────
+    // match (e) { P1 [if g] => B1 ... _ => D } vira (NK_MATCH.c0 = bloco):
+    //   forge __mt = e;  forge __md = false;
+    //   if (!__md && teste1) { binds1; if (g1) { __md = true; B1 } }
+    //   ...                  (sem guard: binds; __md = true; B1)
+    //   if (!__md) { D }     (padrao `_`)
+    // O discriminante e avaliado uma vez e os binds ficam no braco. Os NK_CASE
+    // do NK_MATCH (so val, sem filhos) dizem a cada braco o que cobre: "V:Nome"
+    // (variante sem guard), "G:Nome" (com guard), "D" (padrao), "X" (outro);
+    // o typeck usa isso para o aviso de variante faltando.
+    forge _mp_cat: obsidian = "";
+    forge _match_seq: stone = 0;
+
+    vein _mk_ident(name: obsidian, line: stone, col: stone) -> stone {
+        return node_new(NK_IDENT, name, line, col);
+    }
+
+    vein _mk_bin(op: obsidian, l: stone, r: stone, line: stone, col: stone) -> stone {
+        forge n = node_new(NK_BIN_OP, op, line, col);
+        node_set_child(n, 0, l);
+        node_set_child(n, 1, r);
+        return n;
+    }
+
+    vein _mk_call2(fname: obsidian, a: stone, b: stone, line: stone, col: stone) -> stone {
+        forge n = node_new(NK_CALL, fname, line, col);
+        node_add_extra(n, a);
+        node_add_extra(n, b);
+        return n;
+    }
+
+    vein _mk_and(a: stone, b: stone, line: stone, col: stone) -> stone {
+        if (a < 0) { return b; }
+        if (b < 0) { return a; }
+        return _mk_bin("&&", a, b, line, col);
+    }
+
+    vein _is_upper_name(name: obsidian) -> bool {
+        if (ofs_str_len(name) == 0) { return false; }
+        forge c = ofs_str_char_at(name, 0);
+        return c >= 65 && c <= 90;
+    }
+
+    // fonte do valor de um padrao: payload da variante `owner` (modo 0) ou
+    // campo `owner` do monolith (modo 1), sempre um no novo
+    vein _pat_src(tmp: obsidian, mode: stone, owner: obsidian, line: stone, col: stone) -> stone {
+        if (mode == 0) {
+            return _mk_call2("__ofs_payload", _mk_ident(tmp, line, col), _mk_ident(owner, line, col), line, col);
+        }
+        forge f = node_new(NK_FIELD, owner, line, col);
+        node_set_child(f, 0, _mk_ident(tmp, line, col));
+        return f;
+    }
+
+    // sub-padrao dentro de `V(...)` ou `Nome { campo: ... }`: `_`, nome (bind)
+    // ou literal (teste). Devolve o teste (-1 se nao testa nada).
+    vein _parse_sub_pattern(tmp: obsidian, mode: stone, owner: obsidian, binds: Array<stone>, line: stone, col: stone) -> stone {
+        if (_cur_kind() == TOK_IDENT && ofs_str_eq(_cur_val(), "_")) {
+            _advance();
+            return -1;
+        }
+        if (_cur_kind() == TOK_IDENT && !_is_upper_name(_cur_val())) {
+            forge bn = _cur_val();
+            _advance();
+            forge d = node_new(NK_VAR_DECL, bn, line, col);
+            node_set_child(d, 0, -1);
+            node_set_child(d, 1, _pat_src(tmp, mode, owner, line, col));
+            ofs_array_push(binds, d);
+            return -1;
+        }
+        forge lit = parse_expr(0);
+        return _mk_bin("==", _pat_src(tmp, mode, owner, line, col), lit, line, col);
+    }
+
+    // padrao de um braco; devolve o teste (-1 = `_`) e empurra os binds
+    vein _parse_match_pattern(tmp: obsidian, binds: Array<stone>, line: stone, col: stone) -> stone {
+        forge t = _cur();
+        if (t.kind == TOK_IDENT && ofs_str_eq(t.val, "_")) {
+            _advance();
+            _mp_cat = "D";
+            return -1;
+        }
+        if (t.kind == TOK_IDENT && _is_upper_name(t.val)) {
+            forge name = t.val;
+            _advance();
+            if (_cur_kind() == TOK_LPAREN) {
+                // variante com payload: V(sub)
+                _advance();
+                forge is_t = _mk_call2("__ofs_is", _mk_ident(tmp, line, col), _mk_ident(name, line, col), line, col);
+                forge sub = _parse_sub_pattern(tmp, 0, name, binds, line, col);
+                if (!_expect(TOK_RPAREN)) { _error("expected ')' in match pattern"); }
+                _mp_cat = "V:" + name;
+                return _mk_and(is_t, sub, line, col);
+            }
+            if (_cur_kind() == TOK_LBRACE) {
+                // monolith: Nome { campo: sub, campo }
+                _advance();
+                forge mtest: stone = -1;
+                while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+                    if (_cur_kind() != TOK_IDENT) {
+                        _error_name("expected field name in match pattern");
+                        _advance();
+                        continue;
+                    }
+                    forge fname = _cur_val();
+                    _advance();
+                    if (_cur_kind() == TOK_COLON) {
+                        _advance();
+                        forge fsub = _parse_sub_pattern(tmp, 1, fname, binds, line, col);
+                        mtest = _mk_and(mtest, fsub, line, col);
+                    } else {
+                        forge fd = node_new(NK_VAR_DECL, fname, line, col);
+                        node_set_child(fd, 0, -1);
+                        node_set_child(fd, 1, _pat_src(tmp, 1, fname, line, col));
+                        ofs_array_push(binds, fd);
+                    }
+                    if (_cur_kind() == TOK_COMMA) { _advance(); }
+                }
+                if (!_expect(TOK_RBRACE)) { _error("expected '}' in match pattern"); }
+                _mp_cat = "X";
+                return mtest;
+            }
+            // nome sem parenteses: constante ou variante sem payload
+            _mp_cat = "V:" + name;
+            return _mk_bin("==", _mk_ident(tmp, line, col), _mk_ident(name, line, col), line, col);
+        }
+        forge lit = parse_expr(0);
+        _mp_cat = "X";
+        return _mk_bin("==", _mk_ident(tmp, line, col), lit, line, col);
+    }
+
+    vein _parse_match() -> stone {
+        forge t = _cur();
+        _advance();
+        if (!_expect(TOK_LPAREN)) { _error("expected '(' after match"); return -1; }
+        forge scrut = parse_expr(0);
+        if (!_expect(TOK_RPAREN)) { _error("expected ')' after match"); return -1; }
+        if (!_expect(TOK_LBRACE)) { _error("expected '{' after match"); return -1; }
+
+        _match_seq++;
+        forge seq = ofs_stone_to_obsidian(_match_seq);
+        forge tmp = "__mt" + seq;
+        forge done = "__md" + seq;
+        forge blk = node_new(NK_BLOCK, "", t.line, t.col);
+        forge d_tmp = node_new(NK_VAR_DECL, tmp, t.line, t.col);
+        node_set_child(d_tmp, 0, -1);
+        node_set_child(d_tmp, 1, scrut);
+        node_add_extra(blk, d_tmp);
+        forge d_done = node_new(NK_VAR_DECL, done, t.line, t.col);
+        node_set_child(d_done, 0, -1);
+        node_set_child(d_done, 1, node_new(NK_LIT_BOOL, "false", t.line, t.col));
+        node_add_extra(blk, d_done);
+
+        forge mnode = node_new(NK_MATCH, "", t.line, t.col);
+        node_set_child(mnode, 0, blk);
+
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            if (_cur_kind() == TOK_SEMI) { _advance(); continue; }
+            forge al = _cur().line;
+            forge ac = _cur().col;
+            forge binds: Array<stone> = [];
+            _mp_cat = "X";
+            forge test = _parse_match_pattern(tmp, binds, al, ac);
+            forge cat = _mp_cat;
+            forge guard: stone = -1;
+            if (_cur_kind() == TOK_IF) {
+                _advance();
+                guard = parse_expr(0);
+                if (ofs_str_len(cat) > 2 && ofs_str_char_at(cat, 0) == 86) { cat = "G:" + ofs_str_substr(cat, 2, ofs_str_len(cat) - 2); }
+            }
+            if (!_expect(TOK_ARROW)) { _error("expected '=>' in match arm"); }
+
+            forge body: stone = -1;
+            if (_cur_kind() == TOK_LBRACE) {
+                body = parse_block();
+            } else {
+                body = parse_stmt();
+            }
+
+            forge mark = node_new(NK_CASE, cat, al, ac);
+            node_add_extra(mnode, mark);
+
+            forge set_done = node_new(NK_BIN_OP, "=", al, ac);
+            node_set_child(set_done, 0, _mk_ident(done, al, ac));
+            node_set_child(set_done, 1, node_new(NK_LIT_BOOL, "true", al, ac));
+            forge inner = node_new(NK_BLOCK, "", al, ac);
+            node_add_extra(inner, set_done);
+            node_add_extra(inner, body);
+
+            forge arm_then = node_new(NK_BLOCK, "", al, ac);
+            forge bi = 0;
+            while (bi < ofs_array_len(binds)) {
+                node_add_extra(arm_then, ofs_array_get(binds, bi));
+                bi++;
+            }
+            if (guard >= 0) {
+                forge gif = node_new(NK_IF, "", al, ac);
+                node_set_child(gif, 0, guard);
+                node_set_child(gif, 1, inner);
+                node_set_child(gif, 2, -1);
+                node_add_extra(arm_then, gif);
+            } else {
+                node_add_extra(arm_then, inner);
+            }
+
+            forge not_done = node_new(NK_UNARY_OP, "!", al, ac);
+            node_set_child(not_done, 0, _mk_ident(done, al, ac));
+            forge cond = not_done;
+            if (test >= 0) { cond = _mk_bin("&&", not_done, test, al, ac); }
+            forge aif = node_new(NK_IF, "", al, ac);
+            node_set_child(aif, 0, cond);
+            node_set_child(aif, 1, arm_then);
+            node_set_child(aif, 2, -1);
+            node_add_extra(blk, aif);
+        }
+
+        if (!_expect(TOK_RBRACE)) { _error("expected '}' after match"); }
+        return mnode;
+    }
+
+    vein parse_block() -> stone {
+        forge line = _cur().line;
+        forge col = _cur().col;
+        
+        if (!_expect(TOK_LBRACE)) {
+            _error("expected '{'");
+            return -1;
+        }
+        
+        forge block = node_new(NK_BLOCK, "", line, col);
+        
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            // `;` solto (ex.: `if (c) { x++ }; y++`) e separador vazio
+            if (_cur_kind() == TOK_SEMI) {
+                _advance();
+            } else {
+                forge stmt = parse_stmt();
+                if (stmt >= 0) {
+                    node_add_extra(block, stmt);
+                }
+            }
+        }
+
+        if (!_expect(TOK_RBRACE)) {
+            _error("expected '}'");
+        }
+
+        return block;
+    }
+    
+    vein parse_stmt() -> stone {
+        forge t = _cur();
+        forge line = t.line;
+        forge col = t.col;
+        
+        if (_is_fault_kw(t.kind)) {
+            // F4: bloco de baixo nivel = NK_BLOCK com o nome do bloco no val
+            forge fk = _parse_fault_prefix();
+            forge fblock = parse_block();
+            _mark_fault_block(fblock, fk);
+            return fblock;
+        }
+
+        if (t.kind == TOK_IF) {
+            _advance();
+            if (!_expect(TOK_LPAREN)) { _error("expected '('");  return -1; }
+            forge cond = parse_expr(0);
+            if (!_expect(TOK_RPAREN)) { _error("expected ')'"); return -1; }
+            forge then_block = parse_block();
+            forge else_block: stone = -1;
+            if (_cur_kind() == TOK_ELSE) {
+                _advance();
+                if (_cur_kind() == TOK_IF) {
+                    else_block = parse_stmt();
+                } else {
+                    else_block = parse_block();
+                }
+            }
+            forge n = node_new(NK_IF, "", line, col);
+            node_set_child(n, 0, cond);
+            node_set_child(n, 1, then_block);
+            node_set_child(n, 2, else_block);
+            return n;
+        }
+        
+        // while statement
+        if (t.kind == TOK_WHILE) {
+            _advance();
+            if (!_expect(TOK_LPAREN)) { _error("expected '('"); return -1; }
+            forge cond = parse_expr(0);
+            if (!_expect(TOK_RPAREN)) { _error("expected ')'"); return -1; }
+            forge body = parse_block();
+            forge n = node_new(NK_WHILE, "", line, col);
+            node_set_child(n, 0, cond);
+            node_set_child(n, 1, body);
+            return n;
+        }
+
+        if (t.kind == TOK_CYCLE || t.kind == TOK_MINE) {
+            _advance();
+            if (!_expect(TOK_LPAREN)) { _error("expected '('"); return -1; }
+            if (_cur_kind() == TOK_FORGE && _peek_kind() == TOK_IDENT && _peek2_kind() == TOK_IN) {
+                _advance();
+            }
+            if (_cur_kind() == TOK_IDENT && _peek_kind() == TOK_IN) {
+                forge var_name = _cur_val();
+                _advance();
+                _advance();
+                forge iter = parse_expr(0);
+                if (!_expect(TOK_RPAREN)) { _error("expected ')'"); return -1; }
+                forge body = parse_block();
+                forge n = node_new(NK_CYCLE_RANGE, var_name, line, col);
+                node_set_child(n, 0, iter);
+                node_set_child(n, 1, body);
+                return n;
+            }
+            if (t.kind == TOK_MINE) {
+                _error("expected 'item in iterable' in mine");
+                return -1;
+            }
+            forge init: stone = -1;
+            if (_cur_kind() != TOK_SEMI) {
+                init = parse_stmt();
+            } else {
+                _advance();
+            }
+            forge cond: stone = -1;
+            if (_cur_kind() != TOK_SEMI) {
+                cond = parse_expr(0);
+            }
+            if (!_expect(TOK_SEMI)) { _error("expected ';' in cycle"); }
+            forge step: stone = -1;
+            if (_cur_kind() != TOK_RPAREN) {
+                step = parse_expr(0);
+            }
+            if (!_expect(TOK_RPAREN)) { _error("expected ')'"); return -1; }
+            forge body = parse_block();
+            forge n = node_new(NK_CYCLE_C, "", line, col);
+            node_set_child(n, 0, init);
+            node_set_child(n, 1, cond);
+            node_set_child(n, 2, step);
+            node_set_child(n, 3, body);
+            return n;
+        }
+        
+        // return statement
+        if (t.kind == TOK_RETURN) {
+            _advance();
+            forge expr: stone = -1;
+            if (_cur_kind() != TOK_SEMI && _cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+                expr = parse_expr(0);
+            }
+            _semi_end();
+            forge n = node_new(NK_RETURN, "", line, col);
+            node_set_child(n, 0, expr);
+            return n;
+        }
+        
+        if (t.kind == TOK_MATCH) {
+            return _parse_match();
+        }
+
+        // break
+        if (t.kind == TOK_BREAK || t.kind == TOK_SHATTER) {
+            _advance();
+            _semi_end();
+            return node_new(NK_BREAK, "", line, col);
+        }
+        
+        // continue
+        if (t.kind == TOK_CONTINUE || t.kind == TOK_ERODE) {
+            _advance();
+            _semi_end();
+            return node_new(NK_CONTINUE, "", line, col);
+        }
+
+        if (t.kind == TOK_QUARTZ) {
+            return parse_quartz();
+        }
+
+        if (t.kind == TOK_ANCHOR) {
+            _advance();
+            forge action = parse_stmt();
+            forge n = node_new(NK_ANCHOR, "", line, col);
+            node_set_child(n, 0, action);
+            return n;
+        }
+        
+        // throw
+        if (t.kind == TOK_THROW) {
+            _advance();
+            forge expr = parse_expr(0);
+            _semi_end();
+            forge n = node_new(NK_THROW, "", line, col);
+            node_set_child(n, 0, expr);
+            return n;
+        }
+
+        // tremor { ... } catch (e: obsidian) { ... }
+        if (t.kind == TOK_TREMOR) {
+            _advance();
+            forge body = parse_block();
+
+            forge catch_ident: stone = -1;
+            forge catch_body: stone = -1;
+            if (_cur_kind() == TOK_CATCH) {
+                _advance();
+                if (!_expect(TOK_LPAREN)) { _error("expected '(' after catch"); }
+
+                if (_cur_kind() == TOK_IDENT) {
+                    forge catch_name = _cur_val();
+                    forge c_line = _cur().line;
+                    forge c_col = _cur().col;
+                    _advance();
+                    catch_ident = node_new(NK_IDENT, catch_name, c_line, c_col);
+                } else {
+                    _error("expected catch variable");
+                }
+
+                if (_cur_kind() == TOK_COLON) {
+                    _advance();
+                    // o tipo fica no c0 do identificador (typeck: so `obsidian`)
+                    forge ctype_id = parse_type();
+                    if (catch_ident >= 0 && ctype_id >= 0) { node_set_child(catch_ident, 0, ctype_id); }
+                }
+                if (!_expect(TOK_RPAREN)) { _error("expected ')' after catch variable"); }
+                catch_body = parse_block();
+            }
+
+            forge tr = node_new(NK_TREMOR, "", line, col);
+            node_set_child(tr, 0, body);
+            node_set_child(tr, 1, catch_ident);
+            node_set_child(tr, 2, catch_body);
+            return tr;
+        }
+        
+        // block
+        if (t.kind == TOK_LBRACE) {
+            return parse_block();
+        }
+        
+        if (t.kind == TOK_FORGE || t.kind == TOK_CONST || t.kind == TOK_SHARD) {
+            forge is_const = (t.kind == TOK_CONST);
+            _advance();
+            
+            if (_cur_kind() != TOK_IDENT) {
+                _error_name("expected identifier");
+                _sync();
+                return -1;
+            }
+            
+            forge var_name = _cur_val();
+            forge var_line = _cur().line;
+            forge var_tok = _cur();
+            forge var_col = var_tok.col;
+            _advance();
+            
+            forge type_node: stone = -1;
+            if (_cur_kind() == TOK_COLON) {
+                _advance();
+                type_node = parse_type();
+            }
+            
+            forge init: stone = -1;
+            if (_cur_kind() == TOK_EQ) {
+                _advance();
+                init = parse_expr(0);
+            }
+            
+            _semi_end();
+            
+            if (is_const) {
+                forge n = node_new(NK_CONST_DECL, var_name, var_line, var_col);
+                node_set_child(n, 0, type_node);
+                node_set_child(n, 1, init);
+                return n;
+            } else {
+                forge n = node_new(NK_VAR_DECL, var_name, var_line, var_col);
+                node_set_child(n, 0, type_node);
+                node_set_child(n, 1, init);
+                return n;
+            }
+        }
+        
+        // Expression statement
+        forge expr = parse_expr(0);
+        _semi_end();
+        return expr;
+    }
+    
+    // ── Top-level Parsing ──────────────────────────────────────────────
+    
+    vein parse_fn_params() -> stone {
+        forge params = node_new(NK_BLOCK, "", 0, 0);  // reuse block for param list
+        
+        if (_cur_kind() == TOK_LPAREN) {
+            _advance();
+            while (_cur_kind() != TOK_RPAREN && _cur_kind() != TOK_EOF) {
+                if (_cur_kind() != TOK_IDENT) {
+                    _error_name("expected parameter name");
+                    break;
+                }
+                forge param_name = _cur_val();
+                forge param_line = _cur().line;
+                _advance();
+
+                forge param_type = -1;
+                if (ofs_str_eq(param_name, "self") && _cur_kind() != TOK_COLON && !ofs_str_eq(_default_self_type, "")) {
+                    param_type = node_new(NK_TYPE, _default_self_type, param_line, 0);
+                } else {
+                    if (!_expect(TOK_COLON)) {
+                        _error("expected ':' in parameter");
+                        break;
+                    }
+                    param_type = parse_type();
+                }
+                forge param = node_new(NK_PARAM, param_name, param_line, 0);
+                node_set_child(param, 0, param_type);
+                // valor padrao (onda 4): `vein f(a: stone, b: stone = 3)`;
+                // o typeck exige um literal e completa as chamadas
+                if (_cur_kind() == TOK_EQ) {
+                    _advance();
+                    node_set_child(param, 1, parse_expr(0));
+                }
+                node_add_extra(params, param);
+                
+                if (_cur_kind() == TOK_COMMA) {
+                    _advance();
+                }
+            }
+            if (!_expect(TOK_RPAREN)) {
+                _error("expected ')'");
+            }
+        }
+        
+        return params;
+    }
+    
+    vein _parse_type_param_list() -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        _advance(); // consome '<'
+        while (_cur_kind() != TOK_GT && _cur_kind() != TOK_RSHIFT && _cur_kind() != TOK_GTE && _cur_kind() != TOK_RSHIFT_ASSIGN && _cur_kind() != TOK_EOF) {
+            if (_cur_kind() != TOK_IDENT) {
+                _error_name("expected type parameter name");
+                break;
+            }
+            forge tp = _cur_val();
+            _advance();
+            if (_cur_kind() == TOK_COLON) {
+                _advance();
+                if (_cur_kind() != TOK_IDENT) {
+                    _error_name("expected habit constraint after ':'");
+                    break;
+                }
+                tp = tp + ":" + _cur_val();
+                _advance();
+            }
+            ofs_array_push(out, tp);
+            if (_cur_kind() == TOK_COMMA) {
+                _advance();
+            } else {
+                break;
+            }
+        }
+        if (!_expect_type_close()) {
+            _error("expected '>' after type parameters");
+        }
+        return out;
+    }
+
+    vein _join_type_params(tparams: Array<obsidian>, strip_bounds: bool) -> obsidian {
+        forge res = "";
+        forge i = 0;
+        while (i < ofs_array_len(tparams)) {
+            if (i > 0) { res = res + ","; }
+            forge item: obsidian = ofs_array_get(tparams, i);
+            if (strip_bounds) {
+                forge ci = 0;
+                forge ilen = ofs_str_len(item);
+                while (ci < ilen && ofs_str_char_at(item, ci) != 58) { ci++; }
+                if (ci < ilen) { item = ofs_str_substr(item, 0, ci); }
+            }
+            res = res + item;
+            i++;
+        }
+        return res;
+    }
+
+    vein parse_fn_decl() -> stone {
+        // F4: `fracture vein`/`abyss vein` marca o corpo inteiro
+        forge fault_kind = "";
+        if (_is_fault_kw(_cur_kind())) { fault_kind = _parse_fault_prefix(); }
+        forge t = _cur();
+        forge line = t.line;
+        
+        _advance();  // skip 'vein' or 'core'
+        
+        if (_cur_kind() == TOK_CORE) {
+            // `core` declara o ponto de entrada (`core main()`); como nome de
+            // funcao o corpo era descartado. Erro claro e segue o parse com o
+            // nome para nao gerar uma cascata de erros.
+            _error("`core` e palavra reservada (marca o ponto de entrada `core main()`) e nao pode ser nome de funcao; renomeie a funcao");
+        } else {
+            if (_cur_kind() != TOK_IDENT) {
+                _error_name("expected function name");
+                return -1;
+            }
+        }
+        
+        forge fn_name = _cur_val();
+        _advance();
+
+        forge fn_tparams: Array<obsidian> = [];
+        if (_cur_kind() == TOK_LT) {
+            fn_tparams = _parse_type_param_list();
+        }
+        
+        forge params = parse_fn_params();
+        
+        forge ret_type: stone = -1;
+        if (_cur_kind() == TOK_ARROW) {
+            _advance();
+            ret_type = parse_type();
+        }
+
+        // A5.1: `bearing regra` (pre-condicao) e `settle regra` (pos-condicao),
+        // quantos quiser, antes do corpo; palavras de contexto (seguem nomes
+        // validos fora daqui)
+        forge contracts_blk: stone = -1;
+        while (_cur_kind() == TOK_IDENT && (ofs_str_eq(_cur_val(), "bearing") || ofs_str_eq(_cur_val(), "settle"))) {
+            forge ct = _advance();
+            if (contracts_blk < 0) { contracts_blk = node_new(NK_BLOCK, "", ct.line, ct.col); }
+            forge rule = parse_expr(0);
+            forge cn = node_new(NK_CONTRACT, ct.val, ct.line, ct.col);
+            node_set_child(cn, 0, rule);
+            node_add_extra(contracts_blk, cn);
+        }
+        
+        forge body = parse_block();
+        if (!ofs_str_eq(fault_kind, "")) { _mark_fault_block(body, fault_kind); }
+        
+        forge kind = NK_FN_DECL;
+        if (t.kind == TOK_CORE) {
+            kind = NK_CORE_DECL;
+        }
+        forge n = node_new(kind, fn_name, line, t.col);
+        node_set_child(n, 0, params);
+        node_set_child(n, 1, ret_type);
+        node_set_child(n, 2, body);
+        node_set_child(n, 3, contracts_blk);
+        forge ti = 0;
+        while (ti < ofs_array_len(fn_tparams)) {
+            forge tpv: obsidian = ofs_array_get(fn_tparams, ti);
+            node_add_extra(n, node_new(NK_IDENT, tpv, line, t.col));
+            ti++;
+        }
+        return n;
+    }
+
+    // A5.1: `mineral Nome = T grain regra [grain regra ...]` (tipo com regra;
+    // `value` e o valor conferido). `mineral` so e palavra aqui, no comeco
+    // de uma declaracao do nivel de cima seguida de nome e '='.
+    vein _is_mineral_start() -> bool {
+        if (_cur_kind() != TOK_IDENT || !ofs_str_eq(_cur_val(), "mineral")) { return false; }
+        return _peek_kind() == TOK_IDENT && _peek2_kind() == TOK_EQ;
+    }
+
+    vein parse_mineral_decl() -> stone {
+        forge t = _advance();
+        forge nt = _advance();
+        _advance();
+        forge base = parse_type();
+        forge n = node_new(NK_MINERAL, nt.val, nt.line, nt.col);
+        node_set_child(n, 0, base);
+        while (_cur_kind() == TOK_IDENT && ofs_str_eq(_cur_val(), "grain")) {
+            forge gt = _advance();
+            forge rule = parse_expr(0);
+            forge gn = node_new(NK_CONTRACT, "grain", gt.line, gt.col);
+            node_set_child(gn, 0, rule);
+            node_add_extra(n, gn);
+        }
+        if (_cur_kind() == TOK_SEMI) { _advance(); }
+        return n;
+    }
+
+    vein parse_extern_decl() -> stone {
+        forge t = _cur();
+        _advance();
+
+        if (!_expect(TOK_VEIN)) {
+            _error("expected 'vein' after extern");
+            return -1;
+        }
+
+        if (_cur_kind() != TOK_IDENT) {
+            _error_name("expected extern function name");
+            return -1;
+        }
+
+        forge fn_name = _cur_val();
+        forge fn_line = _cur().line;
+        forge fn_col = _cur().col;
+        _advance();
+
+        forge params = parse_fn_params();
+
+        forge ret_type: stone = -1;
+        if (_cur_kind() == TOK_ARROW) {
+            _advance();
+            ret_type = parse_type();
+        }
+
+        forge bind_sym = fn_name;
+        if (ofs_str_eq(_cur_val(), "bind")) {
+            _advance();
+            if (_cur_kind() == TOK_STRING) {
+                bind_sym = _cur_val();
+                _advance();
+            }
+        }
+        if (ofs_str_eq(_cur_val(), "abi")) {
+            _advance();
+            if (_cur_kind() == TOK_IDENT) {
+                _advance();
+            }
+        }
+
+        forge node_kind = NK_EXTERN_VN;
+        if (t.kind == TOK_RIFT) {
+            node_kind = NK_RIFT_VN;
+        }
+        forge n = node_new(node_kind, fn_name, fn_line, fn_col);
+        node_set_type(n, bind_sym);
+        node_set_child(n, 0, params);
+        node_set_child(n, 1, ret_type);
+        return n;
+    }
+
+    vein _parse_align_int(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        if (n <= 0 || n > 10) { return -1; }
+        forge v = 0;
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i);
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + (c - 48);
+            if (v > 536870912) { return -1; }
+            i++;
+        }
+        return v;
+    }
+
+    vein parse_monolith_decl() -> stone {
+        forge t = _cur();
+        _advance();
+
+        if (_cur_kind() != TOK_IDENT) {
+            _error_name("expected monolith name");
+            return -1;
+        }
+
+        forge type_name = _cur_val();
+        forge type_line = _cur().line;
+        forge type_col = _cur().col;
+        _advance();
+
+        forge mono_tparams = "";
+        if (_cur_kind() == TOK_LT) {
+            forge mtp = _parse_type_param_list();
+            mono_tparams = _join_type_params(mtp, false);
+        }
+
+        // monolith P layout(packed|c|align N) { ... }: o layout fica no c3
+        forge mono_layout = "";
+        if (_cur_kind() == TOK_LAYOUT) {
+            _advance();
+            if (!_expect(TOK_LPAREN)) {
+                _error("expected '(' after layout");
+                return -1;
+            }
+            if (_cur_kind() == TOK_IDENT) {
+                mono_layout = _cur_val();
+                _advance();
+            } else {
+                _error("expected layout(packed), layout(c) or layout(align N)");
+                return -1;
+            }
+            if (ofs_str_eq(mono_layout, "align")) {
+                if (_cur_kind() != TOK_INT) {
+                    _error("layout(align N) exige um inteiro potencia de 2 positiva (ex.: layout(align 16))");
+                    return -1;
+                }
+                forge al_str = _cur_val();
+                _advance();
+                forge al_v = _parse_align_int(al_str);
+                if (al_v <= 0 || (al_v & (al_v - 1)) != 0 || al_v > 536870912) {
+                    _error("layout(align " + al_str + "): o alinhamento precisa ser potencia de 2 positiva (ex.: 4, 8, 16, 64)");
+                    return -1;
+                }
+                mono_layout = "align:" + al_str;
+            } else if (!ofs_str_eq(mono_layout, "packed") && !ofs_str_eq(mono_layout, "c")) {
+                _error("layout desconhecido '" + mono_layout + "' (use packed, c ou align N)");
+                return -1;
+            }
+            if (!_expect(TOK_RPAREN)) {
+                _error("expected ')' after layout");
+                return -1;
+            }
+        }
+
+        if (!_expect(TOK_LBRACE)) {
+            _error("expected '{' after monolith name");
+            return -1;
+        }
+
+        forge mono = node_new(NK_MONOLITH, type_name, type_line, type_col);
+        if (!ofs_str_eq(mono_tparams, "")) {
+            node_set_child(mono, 0, node_new(NK_IDENT, mono_tparams, type_line, type_col));
+        }
+        if (!ofs_str_eq(mono_layout, "")) {
+            node_set_child(mono, 3, node_new(NK_IDENT, mono_layout, type_line, type_col));
+        }
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            if (_cur_kind() != TOK_IDENT) {
+                _error_name("expected field name");
+                _advance();
+                continue;
+            }
+
+            forge field_name = _cur_val();
+            forge field_line = _cur().line;
+            forge field_col = _cur().col;
+            _advance();
+
+            if (!_expect(TOK_COLON)) {
+                _error("expected ':' in field declaration");
+                continue;
+            }
+
+            forge field_type = parse_type();
+            forge field = node_new(NK_FIELD_DECL, field_name, field_line, field_col);
+            node_set_child(field, 0, field_type);
+            node_add_extra(mono, field);
+
+            if (_cur_kind() == TOK_SEMI || _cur_kind() == TOK_COMMA) {
+                _advance();
+            }
+        }
+
+        if (!_expect(TOK_RBRACE)) {
+            _error("expected '}' in monolith");
+        }
+
+        return mono;
+    }
+
+    vein parse_habit_decl() -> stone {
+        forge t = _cur();
+        _advance(); // consome 'habit'
+
+        if (_cur_kind() != TOK_IDENT) {
+            _error_name("expected habit name");
+            return -1;
+        }
+        forge hname = _cur_val();
+        forge hline = _cur().line;
+        forge hcol = _cur().col;
+        _advance();
+
+        if (!_expect(TOK_LBRACE)) {
+            _error("expected '{' after habit name");
+            return -1;
+        }
+
+        forge hab = node_new(NK_HABIT, hname, hline, hcol);
+        forge saved_self = _default_self_type;
+        _default_self_type = "Self";
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            if (_cur_kind() == TOK_SEMI) {
+                _advance();
+                continue;
+            }
+            if (_cur_kind() == TOK_VEIN || _is_fault_vein_start()) {
+                forge fault_kind = "";
+                if (_is_fault_kw(_cur_kind())) { fault_kind = _parse_fault_prefix(); }
+                forge ft = _cur();
+                _advance(); // consome 'vein'
+                if (_cur_kind() != TOK_IDENT) {
+                    _error_name("expected method name in habit");
+                    break;
+                }
+                forge mname = _cur_val();
+                _advance();
+                forge params = parse_fn_params();
+                forge ret_type: stone = -1;
+                if (_cur_kind() == TOK_ARROW) {
+                    _advance();
+                    ret_type = parse_type();
+                }
+                forge sig = node_new(NK_FN_DECL, mname, ft.line, ft.col);
+                node_set_child(sig, 0, params);
+                node_set_child(sig, 1, ret_type);
+                node_set_child(sig, 2, -1);
+                node_set_child(sig, 3, -1);
+                node_add_extra(hab, sig);
+                if (_cur_kind() == TOK_SEMI) { _advance(); }
+            } else {
+                _error("expected vein signature in habit");
+                _advance();
+            }
+        }
+        _default_self_type = saved_self;
+        if (!_expect(TOK_RBRACE)) {
+            _error("expected '}' in habit");
+        }
+        return hab;
+    }
+
+    vein parse_impl_decl() -> stone {
+        forge t = _cur();
+        _advance();
+
+        if (_cur_kind() != TOK_IDENT) {
+            _error("expected impl target type");
+            return -1;
+        }
+
+        forge first_name = _cur_val();
+        forge type_line = _cur().line;
+        forge type_col = _cur().col;
+        _advance();
+
+        forge habit_name = "";
+        forge type_name = _type_alias(first_name);
+        if (_cur_kind() == TOK_IDENT && ofs_str_eq(_cur_val(), "for")) {
+            _advance(); // consome 'for'
+            if (_cur_kind() != TOK_IDENT) {
+                _error_name("expected target type after 'for' in impl");
+                return -1;
+            }
+            habit_name = first_name;
+            type_name = _type_alias(_cur_val());
+            _advance();
+        }
+
+        forge impl_tparams = "";
+        forge impl_targs_only = "";
+        if (_cur_kind() == TOK_LT) {
+            forge itp = _parse_type_param_list();
+            impl_tparams = _join_type_params(itp, false);
+            impl_targs_only = _join_type_params(itp, true);
+        }
+
+        if (!_expect(TOK_LBRACE)) {
+            _error("expected '{' after impl type");
+            return -1;
+        }
+
+        forge imp = node_new(NK_IMPL, type_name, type_line, type_col);
+        if (!ofs_str_eq(impl_tparams, "")) {
+            node_set_child(imp, 0, node_new(NK_IDENT, impl_tparams, type_line, type_col));
+        }
+        if (!ofs_str_eq(habit_name, "")) {
+            node_set_child(imp, 1, node_new(NK_IDENT, habit_name, type_line, type_col));
+        }
+        forge saved_self = _default_self_type;
+        if (!ofs_str_eq(impl_targs_only, "")) {
+            _default_self_type = type_name + "<" + impl_targs_only + ">";
+        } else {
+            _default_self_type = type_name;
+        }
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            if (_cur_kind() == TOK_SEMI) {
+                _advance();
+                continue;
+            }
+            if (_cur_kind() == TOK_VEIN || _cur_kind() == TOK_CORE || _is_fault_vein_start()) {
+                forge method_id = parse_fn_decl();
+                if (method_id >= 0) {
+                    // flatten method names in Phase B: Type__method
+                    forge m: Node = node_get(method_id);
+                    m.val = type_name + "__" + m.val;
+                    node_set(method_id, m);
+                    node_add_extra(imp, method_id);
+                }
+            } else {
+                _error("expected method declaration in impl");
+                _advance();
+            }
+        }
+        _default_self_type = saved_self;
+
+        if (!_expect(TOK_RBRACE)) {
+            _error("expected '}' in impl");
+        }
+
+        return imp;
+    }
+
+    vein _name_in_list(name: obsidian, names: Array<obsidian>) -> bool {
+        forge i = 0;
+        while (i < ofs_array_len(names)) {
+            forge item: obsidian = ofs_array_get(names, i);
+            if (ofs_str_eq(item, name)) { return true; }
+            i++;
+        }
+        return false;
+    }
+
+    // Nomes declarados localmente numa funcao (parametros, forge, const).
+    vein _collect_locals(id: stone, out: Array<obsidian>) -> void {
+        if (id < 0) { return; }
+        forge n: Node = node_get(id);
+        if (n.kind == NK_PARAM || n.kind == NK_VAR_DECL || n.kind == NK_CONST_DECL) {
+            ofs_array_push(out, n.val);
+        }
+        _collect_locals(n.c0, out);
+        _collect_locals(n.c1, out);
+        _collect_locals(n.c2, out);
+        _collect_locals(n.c3, out);
+        forge i = 0;
+        while (i < node_extra_len(id)) {
+            _collect_locals(node_get_extra(id, i), out);
+            i++;
+        }
+    }
+
+    vein _prefix_namespace_refs(id: stone, ns_name: obsidian, names: Array<obsidian>) -> void {
+        if (id < 0) { return; }
+        forge n: Node = node_get(id);
+
+        if (n.kind == NK_CALL) {
+            if (_name_in_list(n.val, names)) {
+                n.val = ns_name + "__" + n.val;
+                node_set(id, n);
+            }
+        }
+
+        if (n.kind == NK_IDENT) {
+            if (_name_in_list(n.val, names)) {
+                n.val = ns_name + "__" + n.val;
+                node_set(id, n);
+            }
+        }
+
+        _prefix_namespace_refs(n.c0, ns_name, names);
+        _prefix_namespace_refs(n.c1, ns_name, names);
+        _prefix_namespace_refs(n.c2, ns_name, names);
+        _prefix_namespace_refs(n.c3, ns_name, names);
+
+        forge i = 0;
+        while (i < node_extra_len(id)) {
+            _prefix_namespace_refs(node_get_extra(id, i), ns_name, names);
+            i++;
+        }
+    }
+
+    vein parse_namespace_decl() -> stone {
+        forge t = _cur();
+        _advance();
+
+        if (_cur_kind() != TOK_IDENT) {
+            _error_name("expected namespace name");
+            return -1;
+        }
+
+        forge ns_name = _cur_val();
+        forge ns_line = _cur().line;
+        forge ns_col = _cur().col;
+        _advance();
+
+        if (!_expect(TOK_LBRACE)) {
+            _error("expected '{' after namespace name");
+            return -1;
+        }
+
+        forge ns = node_new(NK_NAMESPACE, ns_name, ns_line, ns_col);
+        forge local_names: Array<obsidian> = [];
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            forge member: stone = -1;
+            // `;` solto dentro do namespace e separador vazio
+            if (_cur_kind() == TOK_SEMI) {
+                _advance();
+                continue;
+            }
+            if (_cur_kind() == TOK_VEIN || _cur_kind() == TOK_CORE || _is_fault_vein_start()) {
+                member = parse_fn_decl();
+                if (member >= 0) {
+                    forge m: Node = node_get(member);
+                    ofs_array_push(local_names, m.val);
+                    m.val = ns_name + "__" + m.val;
+                    node_set(member, m);
+                }
+            } else if (_cur_kind() == TOK_FORGE || _cur_kind() == TOK_CONST) {
+                member = parse_stmt();
+                if (member >= 0) {
+                    forge vm: Node = node_get(member);
+                    ofs_array_push(local_names, vm.val);
+                    vm.val = ns_name + "__" + vm.val;
+                    node_set(member, vm);
+                }
+            } else if (_cur_kind() == TOK_MONOLITH) {
+                member = parse_monolith_decl();
+            } else if (_cur_kind() == TOK_EXTERN) {
+                member = parse_extern_decl();
+            } else if (_cur_kind() == TOK_IMPL) {
+                member = parse_impl_decl();
+            } else if (_cur_kind() == TOK_HABIT) {
+                member = parse_habit_decl();
+            } else if (_cur_kind() == TOK_STRATA) {
+                member = parse_strata_decl();
+            } else {
+                _error("unexpected token inside namespace");
+                _advance();
+            }
+
+            if (member >= 0) {
+                node_add_extra(ns, member);
+            }
+        }
+
+        if (!_expect(TOK_RBRACE)) {
+            _error("expected '}' in namespace");
+        }
+
+        forge i = 0;
+        while (i < node_extra_len(ns)) {
+            forge mid = node_get_extra(ns, i);
+            forge mk = node_kind_of(mid);
+            if (mk == NK_FN_DECL || mk == NK_CORE_DECL) {
+                // Parametros e variaveis locais sombreiam globais do namespace:
+                // antes `forge bg = ...` dentro de uma funcao virava o global
+                // ns__bg (lia e sobrescrevia o global).
+                forge locals: Array<obsidian> = [];
+                _collect_locals(mid, locals);
+                forge visible: Array<obsidian> = [];
+                forge j = 0;
+                while (j < ofs_array_len(local_names)) {
+                    forge nm: obsidian = ofs_array_get(local_names, j);
+                    if (!_name_in_list(nm, locals)) { ofs_array_push(visible, nm); }
+                    j++;
+                }
+                _prefix_namespace_refs(mid, ns_name, visible);
+            } else {
+                _prefix_namespace_refs(mid, ns_name, local_names);
+            }
+            i++;
+        }
+
+        ofs_array_push(_ns_blocks, ns);
+        return ns;
+    }
+
+    // Nomes curtos de cada namespace valem para TODOS os blocos com aquele nome.
+    // O rewrite do fim de cada bloco so via os membros do proprio bloco: uma
+    // chamada do bloco 1 para vein do bloco 2 dava "funcao nao existe".
+    vein _ns_short_names(nsid: stone, out: Array<obsidian>) -> void {
+        forge pre = node_get(nsid).val + "__";
+        forge plen = ofs_str_len(pre);
+        forge k = 0;
+        while (k < node_extra_len(nsid)) {
+            forge mid = node_get_extra(nsid, k);
+            forge mn: Node = node_get(mid);
+            if (mn.kind == NK_FN_DECL || mn.kind == NK_CORE_DECL || mn.kind == NK_VAR_DECL || mn.kind == NK_CONST_DECL) {
+                if (ofs_str_len(mn.val) > plen && ofs_str_eq(ofs_str_substr(mn.val, 0, plen), pre)) {
+                    forge sn = ofs_str_substr(mn.val, plen, ofs_str_len(mn.val) - plen);
+                    if (!_name_in_list(sn, out)) { ofs_array_push(out, sn); }
+                }
+            }
+            k++;
+        }
+    }
+
+    vein _fix_split_namespaces() -> void {
+        forge nb = ofs_array_len(_ns_blocks);
+        forge a = 0;
+        while (a < nb) {
+            forge aid: stone = ofs_array_get(_ns_blocks, a);
+            forge ns_name: obsidian = node_get(aid).val;
+            // so o primeiro bloco de cada nome faz o trabalho
+            forge first = true;
+            forge b = 0;
+            while (b < a) {
+                forge bid: stone = ofs_array_get(_ns_blocks, b);
+                if (ofs_str_eq(node_get(bid).val, ns_name)) { first = false; }
+                b++;
+            }
+            if (first) {
+                forge all: Array<obsidian> = [];
+                forge c = 0;
+                while (c < nb) {
+                    forge cid: stone = ofs_array_get(_ns_blocks, c);
+                    if (ofs_str_eq(node_get(cid).val, ns_name)) { _ns_short_names(cid, all); }
+                    c++;
+                }
+                c = 0;
+                while (c < nb) {
+                    forge cid2: stone = ofs_array_get(_ns_blocks, c);
+                    if (ofs_str_eq(node_get(cid2).val, ns_name)) {
+                        forge k = 0;
+                        while (k < node_extra_len(cid2)) {
+                            forge mid = node_get_extra(cid2, k);
+                            if (node_kind_of(mid) == NK_FN_DECL || node_kind_of(mid) == NK_CORE_DECL) {
+                                forge locals: Array<obsidian> = [];
+                                _collect_locals(mid, locals);
+                                forge visible: Array<obsidian> = [];
+                                forge j = 0;
+                                while (j < ofs_array_len(all)) {
+                                    forge nm: obsidian = ofs_array_get(all, j);
+                                    if (!_name_in_list(nm, locals)) { ofs_array_push(visible, nm); }
+                                    j++;
+                                }
+                                _prefix_namespace_refs(mid, ns_name, visible);
+                            }
+                            k++;
+                        }
+                    }
+                    c++;
+                }
+            }
+            a++;
+        }
+    }
+
+    vein parse_strata_decl() -> stone {
+        forge t = _cur();
+        _advance();
+
+        if (_cur_kind() != TOK_IDENT) {
+            _error_name("expected strata name");
+            return -1;
+        }
+
+        forge strata_name = _cur_val();
+        forge s_line = _cur().line;
+        forge s_col = _cur().col;
+        _advance();
+
+        if (!_expect(TOK_LBRACE)) {
+            _error("expected '{' after strata name");
+            return -1;
+        }
+
+        forge st = node_new(NK_STRATA, strata_name, s_line, s_col);
+        while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+            if (_cur_kind() != TOK_IDENT) {
+                _error_name("expected variant name");
+                _advance();
+                continue;
+            }
+
+            forge v_name = _cur_val();
+            forge v_line = _cur().line;
+            forge v_col = _cur().col;
+            _advance();
+
+            forge variant = node_new(NK_VARIANT, v_name, v_line, v_col);
+            if (_cur_kind() == TOK_LPAREN) {
+                _advance();
+                forge v_type = parse_type();
+                node_set_child(variant, 0, v_type);
+                if (!_expect(TOK_RPAREN)) {
+                    _error("expected ')' in variant");
+                }
+            }
+
+            node_add_extra(st, variant);
+            if (_cur_kind() == TOK_COMMA || _cur_kind() == TOK_SEMI) {
+                _advance();
+            }
+        }
+
+        if (!_expect(TOK_RBRACE)) {
+            _error("expected '}' in strata");
+        }
+
+        return st;
+    }
+    
+    vein parse_program() -> stone {
+        forge program = node_new(NK_PROGRAM, "", 1, 1);
+        forge pulse_count = 0;
+        
+        while (_cur_kind() != TOK_EOF) {
+            pulse_count++;
+            if (pulse_count % 16 == 0) { reporter_anim_pulse(); }
+            forge t = _cur();
+            
+            // `;` solto no nivel do arquivo (ex.: `extern vein f() -> stone;`,
+            // com o `;` padrao) e separador vazio
+            if (t.kind == TOK_SEMI) {
+                _advance();
+                continue;
+            }
+            if (t.kind == TOK_VEIN || t.kind == TOK_CORE || _is_fault_vein_start()) {
+                forge decl = parse_fn_decl();
+                if (decl >= 0) {
+                    node_add_extra(program, decl);
+                }
+            } else if (t.kind == TOK_MONOLITH) {
+                forge decl = parse_monolith_decl();
+                if (decl >= 0) {
+                    node_add_extra(program, decl);
+                }
+            } else if (t.kind == TOK_IMPL) {
+                forge decl = parse_impl_decl();
+                if (decl >= 0) {
+                    node_add_extra(program, decl);
+                }
+            } else if (t.kind == TOK_HABIT) {
+                forge decl = parse_habit_decl();
+                if (decl >= 0) {
+                    node_add_extra(program, decl);
+                }
+            } else if (t.kind == TOK_NAMESPACE) {
+                forge decl = parse_namespace_decl();
+                if (decl >= 0) {
+                    node_add_extra(program, decl);
+                }
+            } else if (t.kind == TOK_STRATA) {
+                forge decl = parse_strata_decl();
+                if (decl >= 0) {
+                    node_add_extra(program, decl);
+                }
+            } else if (t.kind == TOK_EXTERN || t.kind == TOK_RIFT) {
+                forge decl = parse_extern_decl();
+                if (decl >= 0) {
+                    node_add_extra(program, decl);
+                }
+            } else if (t.kind == TOK_FORGE || t.kind == TOK_CONST || t.kind == TOK_SHARD) {
+                forge stmt = parse_stmt();
+                if (stmt >= 0) {
+                    node_add_extra(program, stmt);
+                }
+            } else if (_is_mineral_start()) {
+                node_add_extra(program, parse_mineral_decl());
+            } else if (t.kind == TOK_ATTACH) {
+                _advance();
+                if (!_expect(TOK_LBRACE)) { _error("expected '{'"); }
+                forge path_val: obsidian = "";
+                while (_cur_kind() != TOK_RBRACE && _cur_kind() != TOK_EOF) {
+                    path_val = path_val + _cur_val();
+                    _advance();
+                }
+                if (!_expect(TOK_RBRACE)) { _error("expected '}'"); }
+                forge attach_node = node_new(NK_ATTACH, path_val, t.line, t.col);
+                node_add_extra(program, attach_node);
+            } else if (t.kind == TOK_EOF) {
+                break;
+            } else {
+                _error("unexpected token at top-level");
+                _advance();
+            }
+        }
+        
+        return program;
+    }
+    
+    // ── Public Parse Function ──────────────────────────────────────────
+    
+    vein parse(tokens: Array<Token>) -> stone {
+        _tokens = tokens;
+        _pos = 0;
+        _len = ofs_array_len(tokens);
+        _error_count = 0;
+        _default_self_type = "";
+        _semi_lines = [];
+        _semi_cols = [];
+        _ns_blocks = [];
+        forge prog = parse_program();
+        _fix_split_namespaces();
+        return prog;
+    }
+}

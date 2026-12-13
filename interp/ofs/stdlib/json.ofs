@@ -1,0 +1,691 @@
+// OFS Standard Library — json: leitura e escrita de JSON em OFS puro
+//
+// Port do modulo json.ofs do M.O.O.N (so o que e JSON; nada de Moon aqui).
+// Um valor e um id (stone) num pool de nos guardado em arrays paralelos
+// (estilo "struct of arrays"). -1 = ausente/invalido. Um no pertence a um
+// unico pai: para reusar, crie um no novo (`clone`).
+//
+//   attach {json}
+//   forge o = json.obj();
+//   json.put(o, "nome", json.str("Ana"));
+//   json.put(o, "idade", json.int(31));
+//   echo(json.stringify(o));                  // {"nome":"Ana","idade":31}
+//
+//   forge v = json.parse("[1, 2.5, \"x\\u00e9\"]");
+//   if (v < 0) { echo(json.last_error()); }
+//   echo(json.as_num(json.at(v, 1)));         // 2.5
+//   json.reset();                             // libera o pool inteiro
+//
+// Erros: parse devolve -1 e json.last_error() diz o que e onde (posicao em
+// bytes). Strings OFS nao guardam NUL: \u0000 e descartado.
+
+attach {strbuf}
+
+claim rift
+
+extern vein strtod(s: obsidian, endptr: *obsidian) -> crystal
+extern vein strtoll(s: obsidian, endptr: *obsidian, base: i32) -> stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+
+namespace json {
+    // tipos de no
+    forge K_NULL: stone = 0;
+    forge K_FALSE: stone = 1;
+    forge K_TRUE: stone = 2;
+    forge K_INT: stone = 3;
+    forge K_FLOAT: stone = 4;
+    forge K_STR: stone = 5;
+    forge K_ARR: stone = 6;
+    forge K_OBJ: stone = 7;
+
+    forge _kind: Array<stone> = [];
+    forge _num: Array<stone> = [];
+    // textos guardados como ponteiros (stone): Array<obsidian> com muitas
+    // insercoes trava o interpretador (ofs run); a leitura faz `as obsidian`
+    forge _str: Array<stone> = [];
+    forge _key: Array<stone> = [];
+    forge _first: Array<stone> = [];
+    forge _last: Array<stone> = [];
+    forge _next: Array<stone> = [];
+    forge _cnt: Array<stone> = [];
+    forge _err: obsidian = "";
+
+    vein _ok(id: stone) -> bool {
+        return id >= 0 && id < ofs_array_len(_kind);
+    }
+
+    // no novo: k = tipo; n = inteiro; s = texto (K_STR, e o texto original
+    // de K_FLOAT: o valor sai dele com strtod). Sem Array<crystal>: o
+    // interpretador trava com arrays crystal grandes.
+    vein _new(k: stone, n: stone, s: obsidian) -> stone {
+        ofs_array_push(_kind, k);
+        ofs_array_push(_num, n);
+        ofs_array_push(_str, s as stone);
+        ofs_array_push(_key, "" as stone);
+        ofs_array_push(_first, -1);
+        ofs_array_push(_last, -1);
+        ofs_array_push(_next, -1);
+        ofs_array_push(_cnt, 0);
+        return ofs_array_len(_kind) - 1;
+    }
+
+    // ── construtores ─────────────────────────────────────────────────────
+    vein nul() -> stone { return _new(K_NULL, 0, ""); }
+
+    vein boolean(b: bool) -> stone {
+        if (b) { return _new(K_TRUE, 1, ""); }
+        return _new(K_FALSE, 0, "");
+    }
+
+    vein int(v: stone) -> stone { return _new(K_INT, v, ""); }
+
+    // Inteiro exato (|x| < 1e15) vira K_INT; o resto vira K_FLOAT com %.15g.
+    // NaN e infinito nao existem em JSON: viram null.
+    vein num(x: crystal) -> stone {
+        // x - x e 0 so para numero finito (NaN e infinito dao NaN)
+        if (x != x || x - x != 0.0) { return nul(); }
+        if (x < 1000000000000000.0 && x > -1000000000000000.0 && x == (x as stone) as crystal) {
+            return _new(K_INT, x as stone, "");
+        }
+        return _new(K_FLOAT, 0, ofs_crystal_to_obsidian(x));
+    }
+
+    vein str(s: obsidian) -> stone { return _new(K_STR, 0, s); }
+    vein arr() -> stone { return _new(K_ARR, 0, ""); }
+    vein obj() -> stone { return _new(K_OBJ, 0, ""); }
+
+    // ── leitura ──────────────────────────────────────────────────────────
+    vein kind(id: stone) -> stone {
+        if (!_ok(id)) { return -1; }
+        return ofs_array_get(_kind, id);
+    }
+    vein is_null(id: stone) -> bool { return kind(id) == K_NULL; }
+    vein is_bool(id: stone) -> bool {
+        forge k = kind(id);
+        return k == K_TRUE || k == K_FALSE;
+    }
+    vein is_num(id: stone) -> bool {
+        forge k = kind(id);
+        return k == K_INT || k == K_FLOAT;
+    }
+    vein is_str(id: stone) -> bool { return kind(id) == K_STR; }
+    vein is_arr(id: stone) -> bool { return kind(id) == K_ARR; }
+    vein is_obj(id: stone) -> bool { return kind(id) == K_OBJ; }
+
+    // numero de filhos (arrays e objetos); 0 para os demais
+    vein len(id: stone) -> stone {
+        if (!_ok(id)) { return 0; }
+        return ofs_array_get(_cnt, id);
+    }
+    vein first(id: stone) -> stone {
+        if (!_ok(id)) { return -1; }
+        return ofs_array_get(_first, id);
+    }
+    vein next(id: stone) -> stone {
+        if (!_ok(id)) { return -1; }
+        return ofs_array_get(_next, id);
+    }
+    // chave de um no filho de objeto ("" fora de objeto)
+    vein key(id: stone) -> obsidian {
+        if (!_ok(id)) { return ""; }
+        return (ofs_array_get(_key, id) as obsidian);
+    }
+
+    vein as_bool(id: stone) -> bool {
+        forge k = kind(id);
+        if (k == K_TRUE) { return true; }
+        if (k == K_INT) { return ofs_array_get(_num, id) != 0; }
+        if (k == K_FLOAT) { return as_num(id) != 0.0; }
+        if (k == K_STR) { return (ofs_array_get(_str, id) as obsidian) != ""; }
+        return false;
+    }
+    // inteiro (float trunca; texto e lido com strtoll; demais: 0)
+    vein as_int(id: stone) -> stone {
+        forge k = kind(id);
+        if (k == K_INT) { return ofs_array_get(_num, id); }
+        if (k == K_FLOAT) { return strtod((ofs_array_get(_str, id) as obsidian), null) as stone; }
+        if (k == K_TRUE) { return 1; }
+        if (k == K_STR) { return strtoll((ofs_array_get(_str, id) as obsidian), null, 10); }
+        return 0;
+    }
+    vein as_num(id: stone) -> crystal {
+        forge k = kind(id);
+        if (k == K_INT) { return ofs_array_get(_num, id) as crystal; }
+        if (k == K_FLOAT) { return strtod((ofs_array_get(_str, id) as obsidian), null); }
+        if (k == K_TRUE) { return 1.0; }
+        if (k == K_STR) { return strtod((ofs_array_get(_str, id) as obsidian), null); }
+        return 0.0;
+    }
+    // texto: K_STR devolve o texto; K_FLOAT o texto original; K_INT o
+    // numero escrito; true/false; demais: ""
+    vein as_str(id: stone) -> obsidian {
+        forge k = kind(id);
+        if (k == K_STR || k == K_FLOAT) { return (ofs_array_get(_str, id) as obsidian); }
+        if (k == K_INT) { return ofs_stone_to_obsidian(ofs_array_get(_num, id)); }
+        if (k == K_TRUE) { return "true"; }
+        if (k == K_FALSE) { return "false"; }
+        return "";
+    }
+
+    // no do filho de chave `k` num objeto, ou -1
+    vein get(o: stone, k: obsidian) -> stone {
+        if (kind(o) != K_OBJ) { return -1; }
+        forge c = ofs_array_get(_first, o);
+        while (c >= 0) {
+            if (ofs_str_eq((ofs_array_get(_key, c) as obsidian), k)) { return c; }
+            c = ofs_array_get(_next, c);
+        }
+        return -1;
+    }
+    vein has(o: stone, k: obsidian) -> bool { return get(o, k) >= 0; }
+
+    // filho de indice i num array (ou -1)
+    vein at(a: stone, i: stone) -> stone {
+        if (kind(a) != K_ARR || i < 0) { return -1; }
+        forge c = ofs_array_get(_first, a);
+        forge j = 0;
+        while (c >= 0 && j < i) {
+            c = ofs_array_get(_next, c);
+            j++;
+        }
+        return c;
+    }
+
+    // chaves de um objeto, na ordem em que foram inseridas
+    vein keys(o: stone) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        if (kind(o) != K_OBJ) { return out; }
+        forge c = ofs_array_get(_first, o);
+        while (c >= 0) {
+            ofs_array_push(out, (ofs_array_get(_key, c) as obsidian));
+            c = ofs_array_get(_next, c);
+        }
+        return out;
+    }
+
+    // ── escrita ──────────────────────────────────────────────────────────
+    vein _append(p: stone, v: stone) -> void {
+        forge l = ofs_array_get(_last, p);
+        if (l < 0) {
+            ofs_array_set(_first, p, v);
+        } else {
+            ofs_array_set(_next, l, v);
+        }
+        ofs_array_set(_last, p, v);
+        ofs_array_set(_next, v, -1);
+        ofs_array_set(_cnt, p, ofs_array_get(_cnt, p) + 1);
+    }
+
+    // Acrescenta v ao array a (no sem pai).
+    vein push(a: stone, v: stone) -> stone {
+        if (kind(a) != K_ARR || !_ok(v)) { return a; }
+        ofs_array_set(_key, v, "" as stone);
+        _append(a, v);
+        return a;
+    }
+
+    // Define/substitui a chave mantendo a posicao (ordem de insercao).
+    vein put(o: stone, k: obsidian, v: stone) -> stone {
+        if (kind(o) != K_OBJ || !_ok(v)) { return o; }
+        ofs_array_set(_key, v, k as stone);
+        forge prev = -1;
+        forge c = ofs_array_get(_first, o);
+        while (c >= 0) {
+            if (ofs_str_eq((ofs_array_get(_key, c) as obsidian), k)) {
+                forge nx = ofs_array_get(_next, c);
+                ofs_array_set(_next, v, nx);
+                if (prev < 0) { ofs_array_set(_first, o, v); } else { ofs_array_set(_next, prev, v); }
+                if (ofs_array_get(_last, o) == c) { ofs_array_set(_last, o, v); }
+                return o;
+            }
+            prev = c;
+            c = ofs_array_get(_next, c);
+        }
+        _append(o, v);
+        return o;
+    }
+
+    // Remove a chave (no fica no pool; reset() libera tudo).
+    vein remove(o: stone, k: obsidian) -> void {
+        if (kind(o) != K_OBJ) { return; }
+        forge prev = -1;
+        forge c = ofs_array_get(_first, o);
+        while (c >= 0) {
+            forge nx = ofs_array_get(_next, c);
+            if (ofs_str_eq((ofs_array_get(_key, c) as obsidian), k)) {
+                if (prev < 0) { ofs_array_set(_first, o, nx); } else { ofs_array_set(_next, prev, nx); }
+                if (ofs_array_get(_last, o) == c) { ofs_array_set(_last, o, prev); }
+                ofs_array_set(_cnt, o, ofs_array_get(_cnt, o) - 1);
+                return;
+            }
+            prev = c;
+            c = nx;
+        }
+    }
+
+    // Copia profunda de um no (filhos novos no pool).
+    vein clone(id: stone) -> stone {
+        forge k = kind(id);
+        if (k < 0) { return -1; }
+        forge n = _new(k, ofs_array_get(_num, id), (ofs_array_get(_str, id) as obsidian));
+        if (k == K_ARR || k == K_OBJ) {
+            forge c = ofs_array_get(_first, id);
+            while (c >= 0) {
+                forge cc = clone(c);
+                ofs_array_set(_key, cc, ofs_array_get(_key, c));
+                _append(n, cc);
+                c = ofs_array_get(_next, c);
+            }
+        }
+        return n;
+    }
+
+    // ── pool ─────────────────────────────────────────────────────────────
+    // Esvazia o pool: todos os ids anteriores deixam de valer.
+    vein reset() -> void {
+        while (ofs_array_len(_kind) > 0) {
+            ofs_array_pop(_kind);
+            ofs_array_pop(_num);
+            ofs_array_pop(_str);
+            ofs_array_pop(_key);
+            ofs_array_pop(_first);
+            ofs_array_pop(_last);
+            ofs_array_pop(_next);
+            ofs_array_pop(_cnt);
+        }
+        _err = "";
+    }
+    vein node_count() -> stone { return ofs_array_len(_kind); }
+
+    // ── parser ───────────────────────────────────────────────────────────
+    forge _s: obsidian = "";
+    forge _n: stone = 0;
+    forge _p: stone = 0;
+    forge _bad: bool = false;
+
+    vein last_error() -> obsidian { return _err; }
+
+    // byte na posicao i da entrada (-1 fora do texto)
+    vein _b(i: stone) -> stone {
+        if (i < 0 || i >= _n) { return -1; }
+        return ofs_str_char_at_known(_s, i);
+    }
+    // copia _s[st .. st+n) para uma string nova (ofs_str_substr mede a
+    // entrada inteira a cada chamada: quadratico num documento grande)
+    vein _slice(st: stone, n: stone) -> obsidian {
+        fracture {
+            forge p: *stone = ofs_alloc(n + 1);
+            if (n > 0) { memcpy(p, (_s as stone + st) as *stone, n); }
+            forge z: *u8 = (p as stone + n) as *u8;
+            fracture { *z = 0 as u8; }
+            return p as obsidian;
+        }
+    }
+    vein _digit(c: stone) -> bool { return c >= 48 && c <= 57; }
+
+    vein _fail(msg: obsidian) -> stone {
+        if (!_bad) { _err = msg + " na posicao " + ofs_stone_to_obsidian(_p); }
+        _bad = true;
+        return -1;
+    }
+    vein _ws() -> void {
+        while (_p < _n) {
+            forge c = _b(_p);
+            if (c == 32 || c == 9 || c == 10 || c == 13) { _p++; } else { return; }
+        }
+    }
+    // valor de um digito hexadecimal, ou -1
+    vein _hex(c: stone) -> stone {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        return -1;
+    }
+    // le 4 digitos hex (\uXXXX); -1 e erro
+    vein _u4() -> stone {
+        forge v = 0;
+        forge i = 0;
+        while (i < 4) {
+            forge h = _hex(_b(_p));
+            if (h < 0) {
+                _fail("\\u sem 4 digitos hex");
+                return -1;
+            }
+            v = (v << 4) | h;
+            _p++;
+            i++;
+        }
+        return v;
+    }
+    // codepoint -> UTF-8 no buffer (0 e descartado: strings OFS nao tem NUL)
+    vein _utf8(b: StrBuf, cp: stone) -> void {
+        if (cp <= 0) { return; }
+        if (cp < 128) {
+            strbuf.append_char(b, cp);
+        } else if (cp < 2048) {
+            strbuf.append_char(b, 192 | (cp >> 6));
+            strbuf.append_char(b, 128 | (cp & 63));
+        } else if (cp < 65536) {
+            strbuf.append_char(b, 224 | (cp >> 12));
+            strbuf.append_char(b, 128 | ((cp >> 6) & 63));
+            strbuf.append_char(b, 128 | (cp & 63));
+        } else {
+            strbuf.append_char(b, 240 | (cp >> 18));
+            strbuf.append_char(b, 128 | ((cp >> 12) & 63));
+            strbuf.append_char(b, 128 | ((cp >> 6) & 63));
+            strbuf.append_char(b, 128 | (cp & 63));
+        }
+    }
+    // string JSON; _p aponta para a aspa de abertura
+    vein _string() -> obsidian {
+        _p++;
+        forge st = _p;
+        // caminho rapido: sem escapes nem controles
+        while (_p < _n) {
+            forge c = _b(_p);
+            if (c == 34) {
+                forge r = _slice(st, _p - st);
+                _p++;
+                return r;
+            }
+            if (c == 92) { break; }
+            if (c < 32) {
+                _fail("caractere de controle na string");
+                return "";
+            }
+            _p++;
+        }
+        forge b: StrBuf = strbuf.create(_p - st + 16);
+        strbuf.append(b, _slice(st, _p - st));
+        while (_p < _n) {
+            forge c2 = _b(_p);
+            if (c2 == 34) {
+                _p++;
+                forge out = strbuf.to_obsidian(b);
+                strbuf.release(b);
+                return out;
+            }
+            if (c2 == 92) {
+                _p++;
+                forge e = _b(_p);
+                _p++;
+                if (e == 34) { strbuf.append_char(b, 34); }
+                else if (e == 92) { strbuf.append_char(b, 92); }
+                else if (e == 47) { strbuf.append_char(b, 47); }
+                else if (e == 98) { strbuf.append_char(b, 8); }
+                else if (e == 102) { strbuf.append_char(b, 12); }
+                else if (e == 110) { strbuf.append_char(b, 10); }
+                else if (e == 114) { strbuf.append_char(b, 13); }
+                else if (e == 116) { strbuf.append_char(b, 9); }
+                else if (e == 117) {
+                    forge cp = _u4();
+                    if (_bad) {
+                        strbuf.release(b);
+                        return "";
+                    }
+                    if (cp >= 55296 && cp <= 56319) {
+                        // alto surrogate: so forma par com um baixo logo depois
+                        forge save = _p;
+                        if (_b(_p) == 92 && _b(_p + 1) == 117) {
+                            _p = _p + 2;
+                            forge lo = _u4();
+                            if (_bad) {
+                                strbuf.release(b);
+                                return "";
+                            }
+                            if (lo >= 56320 && lo <= 57343) {
+                                cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
+                            } else {
+                                _p = save;
+                                cp = 65533;
+                            }
+                        } else {
+                            cp = 65533;
+                        }
+                    } else if (cp >= 56320 && cp <= 57343) {
+                        cp = 65533;
+                    }
+                    _utf8(b, cp);
+                }
+                else {
+                    _fail("escape invalido na string");
+                    strbuf.release(b);
+                    return "";
+                }
+            } else if (c2 < 32) {
+                _fail("caractere de controle na string");
+                strbuf.release(b);
+                return "";
+            } else {
+                strbuf.append_char(b, c2);
+                _p++;
+            }
+        }
+        strbuf.release(b);
+        _fail("string sem fim");
+        return "";
+    }
+    // numero JSON: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+    vein _number() -> stone {
+        forge st = _p;
+        forge isf = false;
+        if (_b(_p) == 45) { _p++; }
+        forge c = _b(_p);
+        if (c == 48) {
+            _p++;
+        } else if (c >= 49 && c <= 57) {
+            while (_digit(_b(_p))) { _p++; }
+        } else {
+            return _fail("numero invalido");
+        }
+        if (_b(_p) == 46) {
+            isf = true;
+            _p++;
+            if (!_digit(_b(_p))) { return _fail("numero invalido"); }
+            while (_digit(_b(_p))) { _p++; }
+        }
+        if (_b(_p) == 101 || _b(_p) == 69) {
+            isf = true;
+            _p++;
+            if (_b(_p) == 43 || _b(_p) == 45) { _p++; }
+            if (!_digit(_b(_p))) { return _fail("numero invalido"); }
+            while (_digit(_b(_p))) { _p++; }
+        }
+        forge t = _slice(st, _p - st);
+        // inteiro com ate 18 digitos cabe em stone; o resto vira crystal
+        if (!isf && _p - st <= 18) {
+            return int(strtoll(t, null, 10));
+        }
+        return _new(K_FLOAT, 0, t);
+    }
+    vein _lit(w: obsidian) -> bool {
+        forge n2 = ofs_str_len(w);
+        if (_p + n2 > _n) { return false; }
+        forge i2 = 0;
+        while (i2 < n2) {
+            if (_b(_p + i2) != ofs_str_char_at_known(w, i2)) { return false; }
+            i2++;
+        }
+        _p = _p + n2;
+        return true;
+    }
+    vein _value() -> stone {
+        _ws();
+        if (_p >= _n) { return _fail("fim inesperado"); }
+        forge c = _b(_p);
+        if (c == 123) {
+            _p++;
+            forge o = obj();
+            _ws();
+            if (_b(_p) == 125) {
+                _p++;
+                return o;
+            }
+            while (true) {
+                _ws();
+                if (_b(_p) != 34) { return _fail("esperava chave"); }
+                forge k = _string();
+                if (_bad) { return -1; }
+                _ws();
+                if (_b(_p) != 58) { return _fail("esperava ':'"); }
+                _p++;
+                forge v = _value();
+                if (v < 0) { return -1; }
+                ofs_array_set(_key, v, k as stone);
+                _append(o, v);
+                _ws();
+                forge d = _b(_p);
+                if (d == 125) {
+                    _p++;
+                    return o;
+                }
+                if (d != 44) { return _fail("esperava ',' ou '}'"); }
+                _p++;
+            }
+            return -1;
+        }
+        if (c == 91) {
+            _p++;
+            forge a = arr();
+            _ws();
+            if (_b(_p) == 93) {
+                _p++;
+                return a;
+            }
+            while (true) {
+                forge v2 = _value();
+                if (v2 < 0) { return -1; }
+                _append(a, v2);
+                _ws();
+                forge d2 = _b(_p);
+                if (d2 == 93) {
+                    _p++;
+                    return a;
+                }
+                if (d2 != 44) { return _fail("esperava ',' ou ']'"); }
+                _p++;
+            }
+            return -1;
+        }
+        if (c == 34) {
+            forge s = _string();
+            if (_bad) { return -1; }
+            return str(s);
+        }
+        if (c == 45 || _digit(c)) { return _number(); }
+        if (_lit("true")) { return boolean(true); }
+        if (_lit("false")) { return boolean(false); }
+        if (_lit("null")) { return nul(); }
+        return _fail("valor invalido");
+    }
+
+    // Le um documento. Devolve o id da raiz ou -1 (ver last_error()).
+    vein parse(text: obsidian) -> stone {
+        _s = text;
+        _n = ofs_str_len(text);
+        _p = 0;
+        _bad = false;
+        _err = "";
+        // BOM UTF-8
+        if (_n >= 3 && _b(0) == 239 && _b(1) == 187 && _b(2) == 191) { _p = 3; }
+        forge v = _value();
+        if (_bad) { return -1; }
+        _ws();
+        if (_p < _n) {
+            _fail("lixo depois do valor");
+            return -1;
+        }
+        return v;
+    }
+
+    // ── escritor ─────────────────────────────────────────────────────────
+    vein _hexdig(v: stone) -> stone {
+        if (v < 10) { return 48 + v; }
+        return 87 + v;
+    }
+    // string JSON com escapes (", \, controles como \n, \t, \uXXXX)
+    vein _esc(b: StrBuf, s: obsidian) -> void {
+        strbuf.append_char(b, 34);
+        forge n2 = ofs_str_len(s);
+        forge i = 0;
+        while (i < n2) {
+            forge c = ofs_str_char_at_known(s, i);
+            if (c == 34) { strbuf.append(b, "\\\""); }
+            else if (c == 92) { strbuf.append(b, "\\\\"); }
+            else if (c == 10) { strbuf.append(b, "\\n"); }
+            else if (c == 13) { strbuf.append(b, "\\r"); }
+            else if (c == 9) { strbuf.append(b, "\\t"); }
+            else if (c == 8) { strbuf.append(b, "\\b"); }
+            else if (c == 12) { strbuf.append(b, "\\f"); }
+            else if (c < 32) {
+                strbuf.append(b, "\\u00");
+                strbuf.append_char(b, _hexdig(c / 16));
+                strbuf.append_char(b, _hexdig(c % 16));
+            }
+            else { strbuf.append_char(b, c); }
+            i++;
+        }
+        strbuf.append_char(b, 34);
+    }
+    vein _ind(b: StrBuf, ind: obsidian, lvl: stone) -> void {
+        forge i = 0;
+        while (i < lvl) {
+            strbuf.append(b, ind);
+            i++;
+        }
+    }
+    vein _write(b: StrBuf, id: stone, ind: obsidian, lvl: stone) -> void {
+        forge k = kind(id);
+        forge pretty = ofs_str_len(ind) > 0;
+        if (k == K_TRUE) { strbuf.append(b, "true"); }
+        else if (k == K_FALSE) { strbuf.append(b, "false"); }
+        else if (k == K_INT) { strbuf.append_int(b, ofs_array_get(_num, id)); }
+        else if (k == K_FLOAT) { strbuf.append(b, (ofs_array_get(_str, id) as obsidian)); }
+        else if (k == K_STR) { _esc(b, (ofs_array_get(_str, id) as obsidian)); }
+        else if (k == K_ARR || k == K_OBJ) {
+            forge c = ofs_array_get(_first, id);
+            if (c < 0) {
+                if (k == K_ARR) { strbuf.append(b, "[]"); } else { strbuf.append(b, "{}"); }
+                return;
+            }
+            if (k == K_ARR) { strbuf.append_char(b, 91); } else { strbuf.append_char(b, 123); }
+            if (pretty) { strbuf.append_char(b, 10); }
+            forge firstc = true;
+            while (c >= 0) {
+                if (!firstc) {
+                    strbuf.append_char(b, 44);
+                    if (pretty) { strbuf.append_char(b, 10); }
+                }
+                firstc = false;
+                if (pretty) { _ind(b, ind, lvl + 1); }
+                if (k == K_OBJ) {
+                    _esc(b, (ofs_array_get(_key, c) as obsidian));
+                    strbuf.append_char(b, 58);
+                    if (pretty) { strbuf.append_char(b, 32); }
+                }
+                _write(b, c, ind, lvl + 1);
+                c = ofs_array_get(_next, c);
+            }
+            if (pretty) {
+                strbuf.append_char(b, 10);
+                _ind(b, ind, lvl);
+            }
+            if (k == K_ARR) { strbuf.append_char(b, 93); } else { strbuf.append_char(b, 125); }
+        }
+        else { strbuf.append(b, "null"); }
+    }
+    // JSON compacto ({"a":1,"b":[1,2]})
+    vein stringify(id: stone) -> obsidian {
+        return stringify_indent(id, "");
+    }
+    // Com `ind` vazio e compacto; com indentacao (ex.: "  " ou "\t") cada
+    // filho sai numa linha, "chave": valor, no estilo do JSON.stringify.
+    vein stringify_indent(id: stone, ind: obsidian) -> obsidian {
+        forge b: StrBuf = strbuf.create(256);
+        _write(b, id, ind, 0);
+        forge s = strbuf.to_obsidian(b);
+        strbuf.release(b);
+        return s;
+    }
+}

@@ -1,0 +1,166 @@
+claim rift
+
+// xenolith nativo (X2): alocador proprio do runtime. Escolha documentada:
+//  - cada bloco tem um cabecalho de 16 bytes logo antes do ponteiro devolvido:
+//    [capacidade em bytes, marca]. A marca diz de quem e o bloco:
+//      POOL (1234567891): bloco de classe pequena, da nossa slab;
+//      BIG  (1234567892): bloco grande, do calloc/realloc/free da libc;
+//      outra marca: ponteiro que nao e nosso (a libc o alocou); xen_free
+//      e xen_realloc repassam esses blocos a libc, como antes.
+//  - classes pequenas de 16 em 16 bytes ate 256 (16 classes). Cada classe
+//    tem uma lista livre encadeada (o primeiro byte util guarda o proximo).
+//    Os blocos novos saem de uma slab de 64 KiB (malloc) por bump.
+//  - contrato: um bloco de xen_alloc so se libera com xen_free (ou xen_realloc).
+//    ofs_free NAO serve para ele (o runtime libera com free da libc). O inverso
+//    vale: xen_free/xen_realloc recebem blocos da libc (marca diferente) e os
+//    repassam. Trocar o alocador do ofs_alloc custou 16 -> 21 ms no bench (free
+//    via xen_free em -O0, no magma de Linux), por isso o runtime segue com calloc/free.
+//  - maior que 256 bytes: calloc da libc com o mesmo cabecalho. Nao ha
+//    reaproveitamento proprio (a libc ja faz isso bem); mmap direto fica
+//    para a parte 2 (camada de syscall).
+//  - estado por thread: a lista livre (__xen_heads) e a slab atual sao
+//    `thread_local` (llvmgen, is_tls_global). Sem contencao entre plumes.
+//    Um bloco liberado por outra thread entra na lista dela (migra); a
+//    lista de uma thread que termina nao e devolvida (vazamento limitado
+//    ao que ela tinha livre). Nada e devolvido a libc nas classes pequenas.
+//  - memoria sempre zerada na entrega (como o calloc que substitui).
+//  - alinhamento: 16 bytes (cabecalho de 16 e classes em multiplos de 16).
+
+extern vein calloc(num: stone, size: stone) -> *stone
+extern vein malloc(size: stone) -> *stone
+extern vein free(ptr: *stone) -> void
+extern vein realloc(ptr: *stone, size: stone) -> *stone
+
+forge __xen_heads: *stone = null;
+forge __xen_slab_cur: stone = 0;
+forge __xen_slab_end: stone = 0;
+
+vein __xen_get(p: stone) -> stone {
+    fracture {
+        forge w: *stone = p as *stone;
+        return *w;
+    }
+    return 0;
+}
+
+vein __xen_put(p: stone, v: stone) -> void {
+    fracture {
+        forge w: *stone = p as *stone;
+        *w = v;
+    }
+}
+
+// vetor de 16 cabecas, uma por classe (calloc: tudo nulo no primeiro uso)
+vein __xen_heads_get() -> stone {
+    if (__xen_heads == null) {
+        __xen_heads = calloc(16, 8);
+    }
+    fracture {
+        return __xen_heads as stone;
+    }
+    return 0;
+}
+
+vein __xen_alloc_big(size: stone) -> *stone {
+    fracture {
+        forge b: *stone = calloc(1, size + 16);
+        if (b == null) { return null; }
+        forge bs: stone = b as stone;
+        __xen_put(bs, size);
+        __xen_put(bs + 8, 1234567892);
+        return (bs + 16) as *stone;
+    }
+    return null;
+}
+
+// bloco zerado de pelo menos `size` bytes; null se a memoria acabar
+vein xen_alloc(size: stone) -> *stone {
+    if (size <= 0) { size = 1; }
+    if (size > 256) { return __xen_alloc_big(size); }
+    forge k: stone = (size + 15) / 16;
+    forge cap: stone = k * 16;
+    forge heads: stone = __xen_heads_get();
+    if (heads == 0) { return null; }
+    forge slot: stone = heads + (k - 1) * 8;
+    forge hp: stone = __xen_get(slot);
+    fracture {
+        if (hp != 0) {
+            __xen_put(slot, __xen_get(hp));
+            xen_memset(hp as *stone, 0, cap);
+            return hp as *stone;
+        }
+    }
+    forge need: stone = cap + 16;
+    if (__xen_slab_cur + need > __xen_slab_end) {
+        forge sl: *stone = malloc(65536);
+        if (sl == null) { return null; }
+        fracture {
+            __xen_slab_cur = sl as stone;
+        }
+        __xen_slab_end = __xen_slab_cur + 65536;
+    }
+    forge base: stone = __xen_slab_cur;
+    __xen_slab_cur = base + need;
+    __xen_put(base, cap);
+    __xen_put(base + 8, 1234567891);
+    fracture {
+        forge pay: stone = base + 16;
+        xen_memset(pay as *stone, 0, cap);
+        return pay as *stone;
+    }
+    return null;
+}
+
+// libera um bloco de xen_alloc (ou de calloc/realloc da libc: a marca decide)
+vein xen_free(ptr: *stone) -> void {
+    if (ptr == null) { return; }
+    fracture {
+        forge pv: stone = ptr as stone;
+        forge base: stone = pv - 16;
+        forge cap: stone = __xen_get(base);
+        forge mk: stone = __xen_get(base + 8);
+        if (mk == 1234567891) {
+            forge heads: stone = __xen_heads_get();
+            forge slot: stone = heads + (cap / 16 - 1) * 8;
+            __xen_put(pv, __xen_get(slot));
+            __xen_put(slot, pv);
+            return;
+        }
+        if (mk == 1234567892) {
+            free(base as *stone);
+            return;
+        }
+        free(ptr);
+    }
+}
+
+// bloco com pelo menos `size` bytes, preservando o conteudo antigo (ate o
+// tamanho antigo). ptr null se comporta como xen_alloc.
+vein xen_realloc(ptr: *stone, size: stone) -> *stone {
+    if (ptr == null) { return xen_alloc(size); }
+    if (size <= 0) { size = 1; }
+    fracture {
+        forge pv: stone = ptr as stone;
+        forge base: stone = pv - 16;
+        forge cap: stone = __xen_get(base);
+        forge mk: stone = __xen_get(base + 8);
+        if (mk == 1234567892) {
+            forge nb: *stone = realloc(base as *stone, size + 16);
+            if (nb == null) { return null; }
+            forge nbs: stone = nb as stone;
+            __xen_put(nbs, size);
+            __xen_put(nbs + 8, 1234567892);
+            return (nbs + 16) as *stone;
+        }
+        if (mk == 1234567891) {
+            if (size <= cap) { return ptr; }
+            forge np: *stone = xen_alloc(size);
+            if (np == null) { return null; }
+            xen_memcpy(np, ptr, cap);
+            xen_free(ptr);
+            return np;
+        }
+        return realloc(ptr, size);
+    }
+    return null;
+}

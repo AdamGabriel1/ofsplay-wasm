@@ -1,0 +1,1289 @@
+// OFS Compiler — Monomorfizacao de Genericos (Onda 3)
+// Executa logo apos o parser e antes de contracts/typeck.
+// Expande `monolith M<T>`, `impl M<T>`, `impl H for M<T>` e `vein f<T>`
+// em declaracoes concretas (limite de 64 instancias por generico).
+
+attach {F:nodes.ofs}
+attach {F:ast.ofs}
+
+namespace mono {
+    forge MAX_INSTANCES: stone = 64;
+    forge _err_count: stone = 0;
+
+    // ── Templates de monolith generico ───────────────────────────────────
+    forge _tm_name: Array<obsidian> = [];
+    forge _tm_tparams: Array<obsidian> = []; // "T,U" (sem bounds)
+    forge _tm_bounds: Array<obsidian> = [];  // "T:Forma,U" (com bounds)
+    forge _tm_node: Array<stone> = [];
+    forge _tm_count: Array<stone> = [];
+
+    // ── Templates de impl generico associados a um monolith ──────────────
+    forge _ti_mono: Array<obsidian> = [];
+    forge _ti_tparams: Array<obsidian> = [];
+    forge _ti_bounds: Array<obsidian> = [];
+    forge _ti_habit: Array<obsidian> = [];
+    forge _ti_node: Array<stone> = [];
+
+    // ── Templates de vein generica ───────────────────────────────────────
+    forge _tf_name: Array<obsidian> = [];
+    forge _tf_tparams: Array<obsidian> = [];
+    forge _tf_bounds: Array<obsidian> = [];
+    forge _tf_node: Array<stone> = [];
+    forge _tf_count: Array<stone> = [];
+
+    // ── Instancias concretas ja criadas / na fila ────────────────────────
+    forge _im_mangled: Array<obsidian> = [];
+    forge _im_base: Array<obsidian> = [];
+    forge _im_args: Array<obsidian> = []; // "T1,T2"
+    forge _im_done: Array<bool> = [];
+    forge _im_out: Array<stone> = [];     // novos NK_MONOLITH e NK_IMPL gerados
+
+    forge _if_mangled: Array<obsidian> = [];
+    forge _if_base: Array<obsidian> = [];
+    forge _if_args: Array<obsidian> = [];
+    forge _if_done: Array<bool> = [];
+    forge _if_out: Array<stone> = [];     // novas NK_FN_DECL geradas
+
+    // ── Metadados para bounds e inferencia de tipos ──────────────────────
+    forge _hab_names: Array<obsidian> = [];
+    forge _impl_h: Array<obsidian> = [];
+    forge _impl_t: Array<obsidian> = [];
+
+    forge _fn_ret_names: Array<obsidian> = [];
+    forge _fn_ret_types: Array<obsidian> = [];
+
+    forge _fld_owners: Array<obsidian> = [];
+    forge _fld_names: Array<obsidian> = [];
+    forge _fld_types: Array<obsidian> = [];
+
+    // ── Escopo para inferencia de variaveis ──────────────────────────────
+    forge _env_names: Array<obsidian> = [];
+    forge _env_types: Array<obsidian> = [];
+    forge _env_marks: Array<stone> = [];
+
+    vein error_count() -> stone { return _err_count; }
+
+    vein reset() -> void {
+        _err_count = 0;
+        _tm_name = [];
+        _tm_tparams = [];
+        _tm_bounds = [];
+        _tm_node = [];
+        _tm_count = [];
+        _ti_mono = [];
+        _ti_tparams = [];
+        _ti_bounds = [];
+        _ti_habit = [];
+        _ti_node = [];
+        _tf_name = [];
+        _tf_tparams = [];
+        _tf_bounds = [];
+        _tf_node = [];
+        _tf_count = [];
+        _im_mangled = [];
+        _im_base = [];
+        _im_args = [];
+        _im_done = [];
+        _im_out = [];
+        _if_mangled = [];
+        _if_base = [];
+        _if_args = [];
+        _if_done = [];
+        _if_out = [];
+        _hab_names = [];
+        _impl_h = [];
+        _impl_t = [];
+        _fn_ret_names = [];
+        _fn_ret_types = [];
+        _fld_owners = [];
+        _fld_names = [];
+        _fld_types = [];
+        _env_names = [];
+        _env_types = [];
+        _env_marks = [];
+    }
+
+    vein _error(id: stone, msg: obsidian) -> void {
+        _err_count = _err_count + 1;
+        forge n: Node = node_get(id);
+        diag_at("ERRO DE GENERICO", n.line, n.col, LEVEL_FAULT, msg, "", "", false);
+    }
+
+    // ── Utilitarios de lista e string de tipos ───────────────────────────
+    vein _split_csv(s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        if (s == null || ofs_str_len(s) == 0) { return out; }
+        forge len = ofs_str_len(s);
+        forge start = 0;
+        forge d_ang = 0;
+        forge d_par = 0;
+        forge i = 0;
+        while (i <= len) {
+            forge c = 44;
+            if (i < len) { c = ofs_str_char_at(s, i); }
+            if (c == 60) { d_ang++; }
+            else if (c == 62) { d_ang--; }
+            else if (c == 40) { d_par++; }
+            else if (c == 41) { d_par--; }
+            if (c == 44 && d_ang == 0 && d_par == 0) {
+                ofs_array_push(out, ofs_str_substr(s, start, i - start));
+                start = i + 1;
+            }
+            i++;
+        }
+        return out;
+    }
+
+    vein _join_csv(items: Array<obsidian>) -> obsidian {
+        forge res = "";
+        forge i = 0;
+        while (i < ofs_array_len(items)) {
+            if (i > 0) { res = res + ","; }
+            forge item: obsidian = ofs_array_get(items, i);
+            res = res + item;
+            i++;
+        }
+        return res;
+    }
+
+    vein _strip_bound(tp: obsidian) -> obsidian {
+        forge n = ofs_str_len(tp);
+        forge i = 0;
+        while (i < n) {
+            if (ofs_str_char_at(tp, i) == 58) { return ofs_str_substr(tp, 0, i); }
+            i++;
+        }
+        return tp;
+    }
+
+    vein _bound_of(tp: obsidian) -> obsidian {
+        forge n = ofs_str_len(tp);
+        forge i = 0;
+        while (i < n) {
+            if (ofs_str_char_at(tp, i) == 58) { return ofs_str_substr(tp, i + 1, n - i - 1); }
+            i++;
+        }
+        return "";
+    }
+
+    vein _strip_bounds_csv(s: obsidian) -> obsidian {
+        forge parts: Array<obsidian> = _split_csv(s);
+        forge clean: Array<obsidian> = [];
+        forge i = 0;
+        while (i < ofs_array_len(parts)) {
+            ofs_array_push(clean, _strip_bound(ofs_array_get(parts, i)));
+            i++;
+        }
+        return _join_csv(clean);
+    }
+
+    vein _find_tm(name: obsidian) -> stone {
+        forge i = 0;
+        while (i < ofs_array_len(_tm_name)) {
+            if (ofs_str_eq(ofs_array_get(_tm_name, i), name)) { return i; }
+            i++;
+        }
+        return -1;
+    }
+
+    vein _find_tf(name: obsidian) -> stone {
+        forge i = 0;
+        while (i < ofs_array_len(_tf_name)) {
+            if (ofs_str_eq(ofs_array_get(_tf_name, i), name)) { return i; }
+            i++;
+        }
+        return -1;
+    }
+
+    vein _find_im(mangled: obsidian) -> stone {
+        forge i = 0;
+        while (i < ofs_array_len(_im_mangled)) {
+            if (ofs_str_eq(ofs_array_get(_im_mangled, i), mangled)) { return i; }
+            i++;
+        }
+        return -1;
+    }
+
+    vein _find_if(mangled: obsidian) -> stone {
+        forge i = 0;
+        while (i < ofs_array_len(_if_mangled)) {
+            if (ofs_str_eq(ofs_array_get(_if_mangled, i), mangled)) { return i; }
+            i++;
+        }
+        return -1;
+    }
+
+    vein _has_habit_impl(hab: obsidian, typ: obsidian) -> bool {
+        forge i = 0;
+        while (i < ofs_array_len(_impl_h)) {
+            if (ofs_str_eq(ofs_array_get(_impl_h, i), hab) && ofs_str_eq(ofs_array_get(_impl_t, i), typ)) {
+                return true;
+            }
+            i++;
+        }
+        return false;
+    }
+
+    vein _add_habit_impl(hab: obsidian, typ: obsidian) -> void {
+        if (!ofs_str_eq(hab, "") && !_has_habit_impl(hab, typ)) {
+            ofs_array_push(_impl_h, hab);
+            ofs_array_push(_impl_t, typ);
+        }
+    }
+
+    vein _reg_fn_ret(name: obsidian, ret: obsidian) -> void {
+        forge i = 0;
+        while (i < ofs_array_len(_fn_ret_names)) {
+            if (ofs_str_eq(ofs_array_get(_fn_ret_names, i), name)) {
+                ofs_array_set(_fn_ret_types, i, ret);
+                return;
+            }
+            i++;
+        }
+        ofs_array_push(_fn_ret_names, name);
+        ofs_array_push(_fn_ret_types, ret);
+    }
+
+    vein _get_fn_ret(name: obsidian) -> obsidian {
+        forge i = 0;
+        while (i < ofs_array_len(_fn_ret_names)) {
+            if (ofs_str_eq(ofs_array_get(_fn_ret_names, i), name)) {
+                return ofs_array_get(_fn_ret_types, i);
+            }
+            i++;
+        }
+        return "";
+    }
+
+    vein _reg_field(owner: obsidian, name: obsidian, t: obsidian) -> void {
+        ofs_array_push(_fld_owners, owner);
+        ofs_array_push(_fld_names, name);
+        ofs_array_push(_fld_types, t);
+    }
+
+    vein _get_field_type(owner: obsidian, name: obsidian) -> obsidian {
+        forge i = 0;
+        while (i < ofs_array_len(_fld_owners)) {
+            if (ofs_str_eq(ofs_array_get(_fld_owners, i), owner) && ofs_str_eq(ofs_array_get(_fld_names, i), name)) {
+                return ofs_array_get(_fld_types, i);
+            }
+            i++;
+        }
+        return "";
+    }
+
+    // ── Mangling de tipos e instancias ───────────────────────────────────
+    // Caixa<stone> -> Caixa__stone ; *T -> ptr_T ; vein(A)->B -> fn_A_B
+    vein mangle_type(t: obsidian) -> obsidian {
+        if (t == null || ofs_str_len(t) == 0) { return "unknown"; }
+        forge len = ofs_str_len(t);
+        if (ofs_str_char_at(t, 0) == 42) {
+            return "ptr_" + mangle_type(ofs_str_substr(t, 1, len - 1));
+        }
+        if (vein_type_is(t)) {
+            forge ps = vein_type_params(t);
+            forge rt = vein_type_ret(t);
+            forge res = "fn";
+            forge plist: Array<obsidian> = _split_csv(ps);
+            forge i = 0;
+            while (i < ofs_array_len(plist)) {
+                res = res + "_" + mangle_type(ofs_array_get(plist, i));
+                i++;
+            }
+            return res + "__" + mangle_type(rt);
+        }
+        forge lt = -1;
+        forge k = 0;
+        while (k < len) {
+            if (ofs_str_char_at(t, k) == 60) { lt = k; break; }
+            k++;
+        }
+        if (lt > 0 && ofs_str_char_at(t, len - 1) == 62) {
+            forge base = ofs_str_substr(t, 0, lt);
+            forge inner = ofs_str_substr(t, lt + 1, len - lt - 2);
+            forge args: Array<obsidian> = _split_csv(inner);
+            forge res = base;
+            forge i = 0;
+            while (i < ofs_array_len(args)) {
+                res = res + "__" + mangle_type(ofs_array_get(args, i));
+                i++;
+            }
+            return res;
+        }
+        return t;
+    }
+
+    vein mangle_inst(base: obsidian, args: Array<obsidian>) -> obsidian {
+        forge res = base;
+        forge i = 0;
+        while (i < ofs_array_len(args)) {
+            res = res + "__" + mangle_type(ofs_array_get(args, i));
+            i++;
+        }
+        return res;
+    }
+
+    // Verifica se `t` contem algum parametro livre de `tparams`
+    vein _has_free_tparam(t: obsidian, tparams: Array<obsidian>) -> bool {
+        if (ofs_array_len(tparams) == 0 || t == null || ofs_str_len(t) == 0) { return false; }
+        forge i = 0;
+        while (i < ofs_array_len(tparams)) {
+            if (ofs_str_eq(t, ofs_array_get(tparams, i))) { return true; }
+            i++;
+        }
+        forge len = ofs_str_len(t);
+        if (ofs_str_char_at(t, 0) == 42) {
+            return _has_free_tparam(ofs_str_substr(t, 1, len - 1), tparams);
+        }
+        if (vein_type_is(t)) {
+            forge ps: Array<obsidian> = _split_csv(vein_type_params(t));
+            forge j = 0;
+            while (j < ofs_array_len(ps)) {
+                if (_has_free_tparam(ofs_array_get(ps, j), tparams)) { return true; }
+                j++;
+            }
+            return _has_free_tparam(vein_type_ret(t), tparams);
+        }
+        forge lt = -1;
+        forge k = 0;
+        while (k < len) {
+            if (ofs_str_char_at(t, k) == 60) { lt = k; break; }
+            k++;
+        }
+        if (lt > 0 && ofs_str_char_at(t, len - 1) == 62) {
+            forge inner = ofs_str_substr(t, lt + 1, len - lt - 2);
+            forge args: Array<obsidian> = _split_csv(inner);
+            forge j = 0;
+            while (j < ofs_array_len(args)) {
+                if (_has_free_tparam(ofs_array_get(args, j), tparams)) { return true; }
+                j++;
+            }
+        }
+        return false;
+    }
+
+    // Enfileira instancia de `monolith M<...>` se ainda nao existe
+    vein _enqueue_mono(base: obsidian, args: Array<obsidian>, ref_id: stone) -> obsidian {
+        forge mi = _find_tm(base);
+        if (mi < 0) { return base + "<" + _join_csv(args) + ">"; }
+        forge exp_tps: Array<obsidian> = _split_csv(ofs_array_get(_tm_tparams, mi));
+        if (ofs_array_len(args) != ofs_array_len(exp_tps)) {
+            _error(ref_id, "'" + base + "' espera " + ofs_stone_to_obsidian(ofs_array_len(exp_tps)) + " argumento(s) de tipo, mas recebeu " + ofs_stone_to_obsidian(ofs_array_len(args)));
+            return base;
+        }
+        forge mangled = mangle_inst(base, args);
+        if (_find_im(mangled) >= 0) { return mangled; }
+        forge bnds: Array<obsidian> = _split_csv(ofs_array_get(_tm_bounds, mi));
+        forge bi = 0;
+        while (bi < ofs_array_len(bnds)) {
+            forge req_h = _bound_of(ofs_array_get(bnds, bi));
+            forge ct: obsidian = ofs_array_get(args, bi);
+            if (!ofs_str_eq(req_h, "") && !_has_habit_impl(req_h, ct)) {
+                _error(ref_id, "tipo '" + ct + "' nao implementa o habit '" + req_h + "' exigido por '" + base + "'");
+                return mangled;
+            }
+            bi++;
+        }
+        forge cnt: stone = ofs_array_get(_tm_count, mi);
+        if (cnt >= MAX_INSTANCES) {
+            _error(ref_id, "limite de 64 instancias atingido para o monolith generico '" + base + "'");
+            return mangled;
+        }
+        ofs_array_set(_tm_count, mi, cnt + 1);
+        ofs_array_push(_im_mangled, mangled);
+        ofs_array_push(_im_base, base);
+        ofs_array_push(_im_args, _join_csv(args));
+        ofs_array_push(_im_done, false);
+        return mangled;
+    }
+
+    // Enfileira instancia de `vein f<...>` se ainda nao existe
+    vein _enqueue_fn(base: obsidian, args: Array<obsidian>, ref_id: stone) -> obsidian {
+        forge fi = _find_tf(base);
+        if (fi < 0) { return base; }
+        forge exp_tps: Array<obsidian> = _split_csv(ofs_array_get(_tf_tparams, fi));
+        if (ofs_array_len(args) != ofs_array_len(exp_tps)) {
+            _error(ref_id, "'" + base + "' espera " + ofs_stone_to_obsidian(ofs_array_len(exp_tps)) + " argumento(s) de tipo, mas recebeu " + ofs_stone_to_obsidian(ofs_array_len(args)));
+            return base;
+        }
+        forge mangled = mangle_inst(base, args);
+        if (_find_if(mangled) >= 0) { return mangled; }
+        forge bnds: Array<obsidian> = _split_csv(ofs_array_get(_tf_bounds, fi));
+        forge bi = 0;
+        while (bi < ofs_array_len(bnds)) {
+            forge req_h = _bound_of(ofs_array_get(bnds, bi));
+            forge ct: obsidian = ofs_array_get(args, bi);
+            if (!ofs_str_eq(req_h, "") && !_has_habit_impl(req_h, ct)) {
+                _error(ref_id, "tipo '" + ct + "' nao implementa o habit '" + req_h + "' exigido por '" + base + "'");
+                return mangled;
+            }
+            bi++;
+        }
+        forge cnt: stone = ofs_array_get(_tf_count, fi);
+        if (cnt >= MAX_INSTANCES) {
+            _error(ref_id, "limite de 64 instancias atingido para a vein generica '" + base + "'");
+            return mangled;
+        }
+        ofs_array_set(_tf_count, fi, cnt + 1);
+        ofs_array_push(_if_mangled, mangled);
+        ofs_array_push(_if_base, base);
+        ofs_array_push(_if_args, _join_csv(args));
+        ofs_array_push(_if_done, false);
+        return mangled;
+    }
+
+    // Substitui `tparams -> targs` dentro de uma string de tipo e opcionalmente
+    // instancia aplicacoes concretas `M<...>`
+    vein subst_type_str(ts: obsidian, tparams: Array<obsidian>, targs: Array<obsidian>, instantiate: bool, ref_id: stone) -> obsidian {
+        if (ts == null || ofs_str_len(ts) == 0) { return ts; }
+        forge i = 0;
+        while (i < ofs_array_len(tparams)) {
+            if (ofs_str_eq(ts, ofs_array_get(tparams, i))) {
+                return ofs_array_get(targs, i);
+            }
+            i++;
+        }
+        forge len = ofs_str_len(ts);
+        if (ofs_str_char_at(ts, 0) == 42) {
+            return "*" + subst_type_str(ofs_str_substr(ts, 1, len - 1), tparams, targs, instantiate, ref_id);
+        }
+        if (vein_type_is(ts)) {
+            forge ps: Array<obsidian> = _split_csv(vein_type_params(ts));
+            forge nps: Array<obsidian> = [];
+            forge pi = 0;
+            while (pi < ofs_array_len(ps)) {
+                ofs_array_push(nps, subst_type_str(ofs_array_get(ps, pi), tparams, targs, instantiate, ref_id));
+                pi++;
+            }
+            forge nrt = subst_type_str(vein_type_ret(ts), tparams, targs, instantiate, ref_id);
+            return vein_type_make(_join_csv(nps), nrt);
+        }
+        forge lt = -1;
+        forge k = 0;
+        while (k < len) {
+            if (ofs_str_char_at(ts, k) == 60) { lt = k; break; }
+            k++;
+        }
+        if (lt > 0 && ofs_str_char_at(ts, len - 1) == 62) {
+            forge base = ofs_str_substr(ts, 0, lt);
+            forge inner = ofs_str_substr(ts, lt + 1, len - lt - 2);
+            forge args: Array<obsidian> = _split_csv(inner);
+            forge nargs: Array<obsidian> = [];
+            forge ai = 0;
+            while (ai < ofs_array_len(args)) {
+                ofs_array_push(nargs, subst_type_str(ofs_array_get(args, ai), tparams, targs, instantiate, ref_id));
+                ai++;
+            }
+            if (ofs_str_eq(base, "Array")) {
+                return "Array<" + _join_csv(nargs) + ">";
+            }
+            if (_find_tm(base) >= 0) {
+                if (instantiate) {
+                    return _enqueue_mono(base, nargs, ref_id);
+                }
+                return base + "<" + _join_csv(nargs) + ">";
+            }
+            return base + "<" + _join_csv(nargs) + ">";
+        }
+        return ts;
+    }
+
+    // ── Avaliador em tempo de monomorfizacao para `__ofs_type_eq<A, B>()` ─
+    // Devolve 1 (true), 0 (false) ou -1 (nao constante de tipo)
+    vein _eval_ct_cond(cond_id: stone, tparams: Array<obsidian>, targs: Array<obsidian>) -> stone {
+        if (cond_id < 0) { return -1; }
+        forge n: Node = node_get(cond_id);
+        if (n.kind == NK_CALL && ofs_str_eq(n.val, "__ofs_type_eq")) {
+            if (n.c2 >= 0 && node_extra_len(n.c2) == 2) {
+                forge a0 = type_node_text(node_get_extra(n.c2, 0));
+                forge a1 = type_node_text(node_get_extra(n.c2, 1));
+                forge s0 = subst_type_str(a0, tparams, targs, false, cond_id);
+                forge s1 = subst_type_str(a1, tparams, targs, false, cond_id);
+                if (ofs_str_eq(s0, s1)) { return 1; }
+                return 0;
+            }
+            return -1;
+        }
+        if (n.kind == NK_UNARY_OP && ofs_str_eq(n.val, "!")) {
+            forge v = _eval_ct_cond(n.c0, tparams, targs);
+            if (v == 1) { return 0; }
+            if (v == 0) { return 1; }
+            return -1;
+        }
+        if (n.kind == NK_BIN_OP) {
+            if (ofs_str_eq(n.val, "||")) {
+                forge l = _eval_ct_cond(n.c0, tparams, targs);
+                if (l == 1) { return 1; }
+                forge r = _eval_ct_cond(n.c1, tparams, targs);
+                if (r == 1) { return 1; }
+                if (l == 0 && r == 0) { return 0; }
+                return -1;
+            }
+            if (ofs_str_eq(n.val, "&&")) {
+                forge l2 = _eval_ct_cond(n.c0, tparams, targs);
+                if (l2 == 0) { return 0; }
+                forge r2 = _eval_ct_cond(n.c1, tparams, targs);
+                if (r2 == 0) { return 0; }
+                if (l2 == 1 && r2 == 1) { return 1; }
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    // Clona a subarvore `id` substituindo `tparams -> targs`, dobrando `if` com
+    // `__ofs_type_eq` e reescrevendo `NK_TYPE*`/`NK_CAST`
+    vein clone_sub(id: stone, tparams: Array<obsidian>, targs: Array<obsidian>) -> stone {
+        if (id < 0) { return -1; }
+        forge n: Node = node_get(id);
+
+        if (n.kind == NK_IF) {
+            forge cv = _eval_ct_cond(n.c0, tparams, targs);
+            if (cv == 1) {
+                if (n.c1 >= 0) { return clone_sub(n.c1, tparams, targs); }
+                return node_new(NK_BLOCK, "", n.line, n.col);
+            }
+            if (cv == 0) {
+                if (n.c2 >= 0) { return clone_sub(n.c2, tparams, targs); }
+                return node_new(NK_BLOCK, "", n.line, n.col);
+            }
+        }
+
+        forge nid = node_new(n.kind, n.val, n.line, n.col);
+        forge nc0 = clone_sub(n.c0, tparams, targs);
+        forge nc1 = clone_sub(n.c1, tparams, targs);
+        forge nc2 = clone_sub(n.c2, tparams, targs);
+        forge nc3 = clone_sub(n.c3, tparams, targs);
+        node_set_child(nid, 0, nc0);
+        node_set_child(nid, 1, nc1);
+        node_set_child(nid, 2, nc2);
+        node_set_child(nid, 3, nc3);
+
+        forge i = 0;
+        forge el = ofs_array_len(n.extra);
+        while (i < el) {
+            forge ch = ofs_array_get(n.extra, i);
+            node_add_extra(nid, clone_sub(ch, tparams, targs));
+            i++;
+        }
+
+        forge nn: Node = node_get(nid);
+        if (nn.kind == NK_TYPE) {
+            nn.val = subst_type_str(n.val, tparams, targs, true, nid);
+            nn.extra = [];
+            node_set(nid, nn);
+        } else if (nn.kind == NK_TYPE_ARRAY) {
+            if (nn.c0 >= 0) {
+                forge inner = subst_type_str(type_node_text(nn.c0), tparams, targs, true, nid);
+                forge tn = node_new(NK_TYPE, inner, nn.line, nn.col);
+                nn.c0 = tn;
+                node_set(nid, nn);
+            }
+        } else if (nn.kind == NK_TYPE_FN) {
+            forge ps = "";
+            forge pi = 0;
+            forge pn = ofs_array_len(nn.extra);
+            while (pi < pn) {
+                if (pi > 0) { ps = ps + ","; }
+                ps = ps + type_node_text(ofs_array_get(nn.extra, pi));
+                pi++;
+            }
+            forge rt = "void";
+            if (nn.c1 >= 0) { rt = type_node_text(nn.c1); }
+            nn.val = vein_type_make(ps, rt);
+            node_set(nid, nn);
+        } else if (nn.kind == NK_CAST) {
+            nn.val = subst_type_str(n.val, tparams, targs, true, nid);
+            node_set(nid, nn);
+        }
+        return nid;
+    }
+
+    // ── Escopo e inferencia de tipos para chamadas genericas sem `<...>` ─
+    vein _push_scope() -> void { ofs_array_push(_env_marks, ofs_array_len(_env_names)); }
+
+    vein _pop_scope() -> void {
+        forge m = ofs_array_pop(_env_marks);
+        while (ofs_array_len(_env_names) > m) {
+            ofs_array_pop(_env_names);
+            ofs_array_pop(_env_types);
+        }
+    }
+
+    vein _bind_var(name: obsidian, t: obsidian) -> void {
+        if (t == null || ofs_str_len(t) == 0) { return; }
+        ofs_array_push(_env_names, name);
+        ofs_array_push(_env_types, t);
+    }
+
+    vein _lookup_var(name: obsidian) -> obsidian {
+        forge i = ofs_array_len(_env_names) - 1;
+        while (i >= 0) {
+            if (ofs_str_eq(ofs_array_get(_env_names, i), name)) {
+                return ofs_array_get(_env_types, i);
+            }
+            i--;
+        }
+        return "";
+    }
+
+    vein _infer_expr(id: stone) -> obsidian {
+        if (id < 0) { return ""; }
+        forge n: Node = node_get(id);
+        if (!ofs_str_eq(n.type_str, "")) { return n.type_str; }
+        if (n.kind == NK_LIT_INT) { return "stone"; }
+        if (n.kind == NK_LIT_FLOAT) { return "crystal"; }
+        if (n.kind == NK_LIT_STRING) { return "obsidian"; }
+        if (n.kind == NK_LIT_BOOL) { return "bool"; }
+        if (n.kind == NK_LIT_NULL) { return "null"; }
+        if (n.kind == NK_CAST) { return subst_type_str(n.val, [], [], false, id); }
+        if (n.kind == NK_IDENT) { return _lookup_var(n.val); }
+        if (n.kind == NK_UNARY_OP) {
+            forge it = _infer_expr(n.c0);
+            if (ofs_str_eq(n.val, "!")) { return "bool"; }
+            if (ofs_str_eq(n.val, "*") && ofs_str_len(it) > 1 && ofs_str_char_at(it, 0) == 42) {
+                return ofs_str_substr(it, 1, ofs_str_len(it) - 1);
+            }
+            if (ofs_str_eq(n.val, "&") && !ofs_str_eq(it, "")) { return "*" + it; }
+            return it;
+        }
+        if (n.kind == NK_POST_OP) { return _infer_expr(n.c0); }
+        if (n.kind == NK_BIN_OP) {
+            if (ofs_str_eq(n.val, "==") || ofs_str_eq(n.val, "!=") ||
+                ofs_str_eq(n.val, "<") || ofs_str_eq(n.val, "<=") ||
+                ofs_str_eq(n.val, ">") || ofs_str_eq(n.val, ">=") ||
+                ofs_str_eq(n.val, "&&") || ofs_str_eq(n.val, "||")) {
+                return "bool";
+            }
+            forge lt = _infer_expr(n.c0);
+            forge rt = _infer_expr(n.c1);
+            if (ofs_str_eq(lt, "obsidian") || ofs_str_eq(rt, "obsidian")) { return "obsidian"; }
+            if (ofs_str_eq(lt, "crystal") || ofs_str_eq(rt, "crystal")) { return "crystal"; }
+            if (!ofs_str_eq(lt, "")) { return lt; }
+            return rt;
+        }
+        if (n.kind == NK_ARRAY_LIT) {
+            if (ofs_array_len(n.extra) > 0) {
+                forge et = _infer_expr(ofs_array_get(n.extra, 0));
+                if (!ofs_str_eq(et, "")) { return "Array<" + et + ">"; }
+            }
+            return "";
+        }
+        if (n.kind == NK_INDEX) {
+            forge bt = _infer_expr(n.c0);
+            forge bl = ofs_str_len(bt);
+            if (bl > 7 && ofs_str_eq(ofs_str_substr(bt, 0, 6), "Array<") && ofs_str_char_at(bt, bl - 1) == 62) {
+                return ofs_str_substr(bt, 6, bl - 7);
+            }
+            if (bl > 1 && ofs_str_char_at(bt, 0) == 42) {
+                return ofs_str_substr(bt, 1, bl - 1);
+            }
+            return "";
+        }
+        if (n.kind == NK_FIELD) {
+            forge ot = _infer_expr(n.c0);
+            if (ofs_str_len(ot) > 1 && ofs_str_char_at(ot, 0) == 42) {
+                ot = ofs_str_substr(ot, 1, ofs_str_len(ot) - 1);
+            }
+            return _get_field_type(ot, n.val);
+        }
+        if (n.kind == NK_CALL) {
+            forge r = _get_fn_ret(n.val);
+            if (!ofs_str_eq(r, "")) { return r; }
+            if (ofs_str_eq(n.val, "ofs_stone_to_obsidian") || ofs_str_eq(n.val, "ofs_crystal_to_obsidian") ||
+                ofs_str_eq(n.val, "ofs_str_concat") || ofs_str_eq(n.val, "ofs_str_substr")) {
+                return "obsidian";
+            }
+            if (ofs_str_eq(n.val, "ofs_obsidian_to_stone") || ofs_str_eq(n.val, "ofs_str_len") || ofs_str_eq(n.val, "ofs_array_len")) {
+                return "stone";
+            }
+            if (ofs_str_eq(n.val, "ofs_obsidian_to_crystal")) { return "crystal"; }
+            // Metodo `recv__meth` em variavel tipada (tenta primeiro `__` cujo prefixo esta no escopo)
+            forge nl = ofs_str_len(n.val);
+            forge sep = -1;
+            forge k = 1;
+            while (k + 2 < nl && sep < 0) {
+                if (ofs_str_char_at(n.val, k) == 95 && ofs_str_char_at(n.val, k + 1) == 95) {
+                    if (!ofs_str_eq(_lookup_var(ofs_str_substr(n.val, 0, k)), "")) { sep = k; }
+                }
+                k++;
+            }
+            if (sep > 0 && sep + 2 < nl) {
+                forge vn = ofs_str_substr(n.val, 0, sep);
+                forge mn = ofs_str_substr(n.val, sep + 2, nl - sep - 2);
+                forge vt = _lookup_var(vn);
+                if (ofs_str_len(vt) > 1 && ofs_str_char_at(vt, 0) == 42) {
+                    vt = ofs_str_substr(vt, 1, ofs_str_len(vt) - 1);
+                }
+                if (!ofs_str_eq(vt, "")) {
+                    return _get_fn_ret(vt + "__" + mn);
+                }
+            }
+        }
+        return "";
+    }
+
+    vein _unify_param(pat: obsidian, actual: obsidian, tparams: Array<obsidian>, bound_vals: Array<obsidian>, call_id: stone) -> bool {
+        if (actual == null || ofs_str_eq(actual, "") || ofs_str_eq(actual, "unknown") || ofs_str_eq(actual, "null")) {
+            return true;
+        }
+        forge i = 0;
+        while (i < ofs_array_len(tparams)) {
+            if (ofs_str_eq(pat, ofs_array_get(tparams, i))) {
+                forge cur: obsidian = ofs_array_get(bound_vals, i);
+                if (ofs_str_eq(cur, "")) {
+                    ofs_array_set(bound_vals, i, actual);
+                    return true;
+                }
+                if (ofs_str_eq(cur, actual)) { return true; }
+                if ((ofs_str_eq(cur, "stone") && ofs_str_eq(actual, "crystal")) ||
+                    (ofs_str_eq(cur, "crystal") && ofs_str_eq(actual, "stone"))) {
+                    ofs_array_set(bound_vals, i, "crystal");
+                    return true;
+                }
+                _error(call_id, "nao foi possivel inferir tipo para '" + pat + "': tipos conflitantes '" + cur + "' e '" + actual + "'");
+                return false;
+            }
+            i++;
+        }
+        forge plen = ofs_str_len(pat);
+        forge alen = ofs_str_len(actual);
+        if (plen > 1 && alen > 1 && ofs_str_char_at(pat, 0) == 42 && ofs_str_char_at(actual, 0) == 42) {
+            return _unify_param(ofs_str_substr(pat, 1, plen - 1), ofs_str_substr(actual, 1, alen - 1), tparams, bound_vals, call_id);
+        }
+        if (plen > 7 && alen > 7 && ofs_str_eq(ofs_str_substr(pat, 0, 6), "Array<") && ofs_str_eq(ofs_str_substr(actual, 0, 6), "Array<") &&
+            ofs_str_char_at(pat, plen - 1) == 62 && ofs_str_char_at(actual, alen - 1) == 62) {
+            return _unify_param(ofs_str_substr(pat, 6, plen - 7), ofs_str_substr(actual, 6, alen - 7), tparams, bound_vals, call_id);
+        }
+        // Unifica `Caixa<T>` com instancia mangled `Caixa__stone`
+        forge plt = -1;
+        forge k = 0;
+        while (k < plen) {
+            if (ofs_str_char_at(pat, k) == 60) { plt = k; break; }
+            k++;
+        }
+        if (plt > 0 && ofs_str_char_at(pat, plen - 1) == 62) {
+            forge pbase = ofs_str_substr(pat, 0, plt);
+            forge pargs: Array<obsidian> = _split_csv(ofs_str_substr(pat, plt + 1, plen - plt - 2));
+            forge imi = _find_im(actual);
+            if (imi >= 0 && ofs_str_eq(ofs_array_get(_im_base, imi), pbase)) {
+                forge iargs: Array<obsidian> = _split_csv(ofs_array_get(_im_args, imi));
+                if (ofs_array_len(pargs) == ofs_array_len(iargs)) {
+                    forge j = 0;
+                    while (j < ofs_array_len(pargs)) {
+                        if (!_unify_param(ofs_array_get(pargs, j), ofs_array_get(iargs, j), tparams, bound_vals, call_id)) {
+                            return false;
+                        }
+                        j++;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Caminha uma subarvore NAO-generica: reescreve tipos concretos `M<...>`
+    // e chamadas a veins genericas (explicitas e inferidas), bottom-up.
+    vein rewrite_concrete(id: stone) -> void {
+        if (id < 0) { return; }
+        forge n: Node = node_get(id);
+
+        if (n.kind == NK_TYPE) {
+            forge nt = subst_type_str(n.val, [], [], true, id);
+            if (!ofs_str_eq(nt, n.val)) {
+                n.val = nt;
+                n.extra = [];
+                node_set(id, n);
+            }
+            return;
+        }
+        if (n.kind == NK_TYPE_ARRAY) {
+            if (n.c0 >= 0) {
+                forge inner = subst_type_str(type_node_text(n.c0), [], [], true, id);
+                forge cn: Node = node_get(n.c0);
+                if (!ofs_str_eq(inner, cn.val)) {
+                    cn.val = inner;
+                    cn.extra = [];
+                    node_set(n.c0, cn);
+                }
+            }
+            return;
+        }
+        if (n.kind == NK_TYPE_FN) {
+            forge i = 0;
+            forge ps = "";
+            forge el = ofs_array_len(n.extra);
+            while (i < el) {
+                forge pt = ofs_array_get(n.extra, i);
+                rewrite_concrete(pt);
+                if (i > 0) { ps = ps + ","; }
+                ps = ps + type_node_text(pt);
+                i++;
+            }
+            forge rt = "void";
+            if (n.c1 >= 0) {
+                rewrite_concrete(n.c1);
+                rt = type_node_text(n.c1);
+            }
+            n = node_get(id);
+            n.val = vein_type_make(ps, rt);
+            node_set(id, n);
+            return;
+        }
+        if (n.kind == NK_CAST) {
+            forge nct = subst_type_str(n.val, [], [], true, id);
+            if (!ofs_str_eq(nct, n.val)) {
+                n.val = nct;
+                node_set(id, n);
+            }
+            rewrite_concrete(n.c0);
+            return;
+        }
+        if (n.kind == NK_BLOCK) {
+            _push_scope();
+            forge i = 0;
+            while (i < ofs_array_len(n.extra)) {
+                rewrite_concrete(ofs_array_get(n.extra, i));
+                i++;
+            }
+            _pop_scope();
+            return;
+        }
+        if (n.kind == NK_FN_DECL || n.kind == NK_CORE_DECL) {
+            _push_scope();
+            rewrite_concrete(n.c0);
+            rewrite_concrete(n.c1);
+            rewrite_concrete(n.c3);
+            rewrite_concrete(n.c2);
+            _pop_scope();
+            return;
+        }
+        if (n.kind == NK_PARAM) {
+            rewrite_concrete(n.c0);
+            rewrite_concrete(n.c1);
+            if (n.c0 >= 0) { _bind_var(n.val, type_node_text(n.c0)); }
+            return;
+        }
+        if (n.kind == NK_VAR_DECL || n.kind == NK_CONST_DECL) {
+            rewrite_concrete(n.c0);
+            rewrite_concrete(n.c1);
+            forge vt = "";
+            if (n.c0 >= 0) { vt = type_node_text(n.c0); }
+            else if (n.c1 >= 0) { vt = _infer_expr(n.c1); }
+            _bind_var(n.val, vt);
+            return;
+        }
+        if (n.kind == NK_CALL) {
+            // 1) Reescreve argumentos e c2 primeiro (bottom-up para inferencia)
+            rewrite_concrete(n.c0);
+            rewrite_concrete(n.c2);
+            forge ai = 0;
+            while (ai < ofs_array_len(n.extra)) {
+                rewrite_concrete(ofs_array_get(n.extra, ai));
+                ai++;
+            }
+            n = node_get(id);
+            forge fi = _find_tf(n.val);
+            if (n.c2 >= 0 && !ofs_str_eq(n.val, "__habit_call") && !ofs_str_eq(n.val, "__habit_box") && !ofs_str_eq(n.val, "__ofs_type_eq")) {
+                if (fi < 0) {
+                    _error(id, "'" + n.val + "' nao e uma vein generica");
+                    return;
+                }
+                forge targs: Array<obsidian> = [];
+                forge ti = 0;
+                forge tc = node_extra_len(n.c2);
+                while (ti < tc) {
+                    ofs_array_push(targs, type_node_text(node_get_extra(n.c2, ti)));
+                    ti++;
+                }
+                forge mangled = _enqueue_fn(n.val, targs, id);
+                n.val = mangled;
+                n.c2 = -1;
+                node_set(id, n);
+                return;
+            }
+            if (fi >= 0) {
+                forge tparams: Array<obsidian> = _split_csv(ofs_array_get(_tf_tparams, fi));
+                forge bound_vals: Array<obsidian> = [];
+                forge k = 0;
+                while (k < ofs_array_len(tparams)) {
+                    ofs_array_push(bound_vals, "");
+                    k++;
+                }
+                forge fnode = ofs_array_get(_tf_node, fi);
+                forge fparams = node_child(fnode, 0);
+                forge pn = 0;
+                if (fparams >= 0) { pn = node_extra_len(fparams); }
+                forge argc = ofs_array_len(n.extra);
+                forge pi = 0;
+                while (pi < pn && pi < argc) {
+                    forge pd = node_get_extra(fparams, pi);
+                    forge pat = type_node_text(node_child(pd, 0));
+                    forge act = _infer_expr(ofs_array_get(n.extra, pi));
+                    if (!_unify_param(pat, act, tparams, bound_vals, id)) { return; }
+                    pi++;
+                }
+                forge bi = 0;
+                while (bi < ofs_array_len(tparams)) {
+                    if (ofs_str_eq(ofs_array_get(bound_vals, bi), "")) {
+                        _error(id, "nao foi possivel inferir o tipo de '" + ofs_array_get(tparams, bi) + "' na chamada de '" + n.val + "'; informe explicitamente com " + n.val + "<...>(...)");
+                        return;
+                    }
+                    bi++;
+                }
+                forge mangled2 = _enqueue_fn(n.val, bound_vals, id);
+                n.val = mangled2;
+                node_set(id, n);
+                return;
+            }
+            return;
+        }
+
+        // Demais nos: visita filhos e extras em ordem
+        rewrite_concrete(n.c0);
+        rewrite_concrete(n.c1);
+        rewrite_concrete(n.c2);
+        rewrite_concrete(n.c3);
+        forge j = 0;
+        while (j < ofs_array_len(n.extra)) {
+            rewrite_concrete(ofs_array_get(n.extra, j));
+            j++;
+        }
+    }
+
+    // Materializa um `monolith` concreto (e seus `impl`) na fila
+    vein _instantiate_mono_idx(idx: stone) -> void {
+        if (ofs_array_get(_im_done, idx)) { return; }
+        ofs_array_set(_im_done, idx, true);
+
+        forge mangled: obsidian = ofs_array_get(_im_mangled, idx);
+        forge base: obsidian = ofs_array_get(_im_base, idx);
+        forge args: Array<obsidian> = _split_csv(ofs_array_get(_im_args, idx));
+
+        forge mi = _find_tm(base);
+        forge tparams: Array<obsidian> = _split_csv(ofs_array_get(_tm_tparams, mi));
+        forge tmpl_id: stone = ofs_array_get(_tm_node, mi);
+        forge orig: Node = node_get(tmpl_id);
+
+        forge cm = node_new(NK_MONOLITH, mangled, orig.line, orig.col);
+        node_set_child(cm, 0, -1); // concreto (nao mais generico)
+        node_set_child(cm, 3, clone_sub(orig.c3, tparams, args));
+        forge fi = 0;
+        while (fi < ofs_array_len(orig.extra)) {
+            forge fld = clone_sub(ofs_array_get(orig.extra, fi), tparams, args);
+            node_add_extra(cm, fld);
+            forge fn: Node = node_get(fld);
+            _reg_field(mangled, fn.val, type_node_text(fn.c0));
+            fi++;
+        }
+        ofs_array_push(_im_out, cm);
+
+        // Instancia todos os `impl` genericos deste monolith
+        forge ii = 0;
+        while (ii < ofs_array_len(_ti_mono)) {
+            if (ofs_str_eq(ofs_array_get(_ti_mono, ii), base)) {
+                forge itps: Array<obsidian> = _split_csv(ofs_array_get(_ti_tparams, ii));
+                if (ofs_array_len(itps) == ofs_array_len(args)) {
+                    forge imp_id: stone = ofs_array_get(_ti_node, ii);
+                    forge imp_n: Node = node_get(imp_id);
+                    forge hab: obsidian = ofs_array_get(_ti_habit, ii);
+                    forge cimp = node_new(NK_IMPL, mangled, imp_n.line, imp_n.col);
+                    node_set_child(cimp, 0, -1);
+                    if (!ofs_str_eq(hab, "")) {
+                        node_set_child(cimp, 1, node_new(NK_IDENT, hab, imp_n.line, imp_n.col));
+                        _add_habit_impl(hab, mangled);
+                    }
+                    forge bpre = base + "__";
+                    forge bplen = ofs_str_len(bpre);
+                    forge mci = 0;
+                    while (mci < ofs_array_len(imp_n.extra)) {
+                        forge mid = ofs_array_get(imp_n.extra, mci);
+                        forge cmid = clone_sub(mid, itps, args);
+                        forge mn: Node = node_get(cmid);
+                        forge mname = mn.val;
+                        if (ofs_str_len(mname) > bplen && ofs_str_eq(ofs_str_substr(mname, 0, bplen), bpre)) {
+                            mname = mangled + "__" + ofs_str_substr(mname, bplen, ofs_str_len(mname) - bplen);
+                        } else {
+                            mname = mangled + "__" + mname;
+                        }
+                        mn.val = mname;
+                        mn.extra = [];
+                        node_set(cmid, mn);
+                        forge ret_t = "void";
+                        if (mn.c1 >= 0) { ret_t = type_node_text(mn.c1); }
+                        _reg_fn_ret(mname, ret_t);
+                        rewrite_concrete(cmid);
+                        node_add_extra(cimp, cmid);
+                        mci++;
+                    }
+                    ofs_array_push(_im_out, cimp);
+                }
+            }
+            ii++;
+        }
+    }
+
+    // Materializa uma `vein` concreta na fila
+    vein _instantiate_fn_idx(idx: stone) -> void {
+        if (ofs_array_get(_if_done, idx)) { return; }
+        ofs_array_set(_if_done, idx, true);
+
+        forge mangled: obsidian = ofs_array_get(_if_mangled, idx);
+        forge base: obsidian = ofs_array_get(_if_base, idx);
+        forge args: Array<obsidian> = _split_csv(ofs_array_get(_if_args, idx));
+
+        forge fi = _find_tf(base);
+        forge tparams: Array<obsidian> = _split_csv(ofs_array_get(_tf_tparams, fi));
+        forge tmpl_id: stone = ofs_array_get(_tf_node, fi);
+
+        forge cf = clone_sub(tmpl_id, tparams, args);
+        forge fn: Node = node_get(cf);
+        fn.val = mangled;
+        fn.extra = [];
+        node_set(cf, fn);
+
+        forge ret_t = "void";
+        if (fn.c1 >= 0) { ret_t = type_node_text(fn.c1); }
+        _reg_fn_ret(mangled, ret_t);
+        rewrite_concrete(cf);
+        ofs_array_push(_if_out, cf);
+    }
+
+    vein _is_generic_decl(id: stone) -> bool {
+        forge n: Node = node_get(id);
+        if (n.kind == NK_MONOLITH || n.kind == NK_IMPL) { return n.c0 >= 0; }
+        if (n.kind == NK_FN_DECL) { return ofs_array_len(n.extra) > 0; }
+        return false;
+    }
+
+    vein _collect_from_decl(id: stone) -> void {
+        forge n: Node = node_get(id);
+        if (n.kind == NK_MONOLITH) {
+            if (n.c0 >= 0) {
+                forge bnds = node_val_of(n.c0);
+                ofs_array_push(_tm_name, n.val);
+                ofs_array_push(_tm_bounds, bnds);
+                ofs_array_push(_tm_tparams, _strip_bounds_csv(bnds));
+                ofs_array_push(_tm_node, id);
+                ofs_array_push(_tm_count, 0);
+            } else {
+                forge i = 0;
+                while (i < ofs_array_len(n.extra)) {
+                    forge fid = ofs_array_get(n.extra, i);
+                    forge f: Node = node_get(fid);
+                    _reg_field(n.val, f.val, type_node_text(f.c0));
+                    i++;
+                }
+            }
+            return;
+        }
+        if (n.kind == NK_HABIT) {
+            ofs_array_push(_hab_names, n.val);
+            return;
+        }
+        if (n.kind == NK_IMPL) {
+            forge hab = "";
+            if (n.c1 >= 0) { hab = node_val_of(n.c1); }
+            if (n.c0 >= 0) {
+                forge bnds2 = node_val_of(n.c0);
+                ofs_array_push(_ti_mono, n.val);
+                ofs_array_push(_ti_bounds, bnds2);
+                ofs_array_push(_ti_tparams, _strip_bounds_csv(bnds2));
+                ofs_array_push(_ti_habit, hab);
+                ofs_array_push(_ti_node, id);
+            } else {
+                if (!ofs_str_eq(hab, "")) { _add_habit_impl(hab, n.val); }
+                forge j = 0;
+                while (j < ofs_array_len(n.extra)) {
+                    forge mid = ofs_array_get(n.extra, j);
+                    forge mn: Node = node_get(mid);
+                    forge ret_t = "void";
+                    if (mn.c1 >= 0) { ret_t = type_node_text(mn.c1); }
+                    _reg_fn_ret(mn.val, ret_t);
+                    j++;
+                }
+            }
+            return;
+        }
+        if (n.kind == NK_FN_DECL || n.kind == NK_CORE_DECL) {
+            if (n.kind == NK_FN_DECL && ofs_array_len(n.extra) > 0) {
+                forge bnds3 = "";
+                forge ti = 0;
+                while (ti < ofs_array_len(n.extra)) {
+                    if (ti > 0) { bnds3 = bnds3 + ","; }
+                    bnds3 = bnds3 + node_val_of(ofs_array_get(n.extra, ti));
+                    ti++;
+                }
+                ofs_array_push(_tf_name, n.val);
+                ofs_array_push(_tf_bounds, bnds3);
+                ofs_array_push(_tf_tparams, _strip_bounds_csv(bnds3));
+                ofs_array_push(_tf_node, id);
+                ofs_array_push(_tf_count, 0);
+            } else {
+                forge ret_t2 = "void";
+                if (n.c1 >= 0) { ret_t2 = type_node_text(n.c1); }
+                _reg_fn_ret(n.val, ret_t2);
+            }
+            return;
+        }
+        if (n.kind == NK_EXTERN_VN || n.kind == NK_RIFT_VN) {
+            forge ret_t3 = "void";
+            if (n.c1 >= 0) { ret_t3 = type_node_text(n.c1); }
+            _reg_fn_ret(n.val, ret_t3);
+            return;
+        }
+        if (n.kind == NK_VAR_DECL || n.kind == NK_CONST_DECL) {
+            if (n.c0 >= 0) { _bind_var(n.val, type_node_text(n.c0)); }
+            return;
+        }
+        if (n.kind == NK_NAMESPACE) {
+            forge k = 0;
+            while (k < ofs_array_len(n.extra)) {
+                _collect_from_decl(ofs_array_get(n.extra, k));
+                k++;
+            }
+        }
+    }
+
+    vein _filter_decls(list: Array<stone>) -> Array<stone> {
+        forge kept: Array<stone> = [];
+        forge i = 0;
+        while (i < ofs_array_len(list)) {
+            forge id = ofs_array_get(list, i);
+            forge n: Node = node_get(id);
+            if (_is_generic_decl(id)) {
+                i++;
+                continue;
+            }
+            if (n.kind == NK_NAMESPACE) {
+                n.extra = _filter_decls(n.extra);
+                node_set(id, n);
+            }
+            ofs_array_push(kept, id);
+            i++;
+        }
+        return kept;
+    }
+
+    vein _rewrite_non_generic(id: stone) -> void {
+        forge n: Node = node_get(id);
+        if (_is_generic_decl(id)) { return; }
+        if (n.kind == NK_NAMESPACE) {
+            forge i = 0;
+            while (i < ofs_array_len(n.extra)) {
+                _rewrite_non_generic(ofs_array_get(n.extra, i));
+                i++;
+            }
+            return;
+        }
+        if (n.kind == NK_IMPL) {
+            forge j = 0;
+            while (j < ofs_array_len(n.extra)) {
+                rewrite_concrete(ofs_array_get(n.extra, j));
+                j++;
+            }
+            return;
+        }
+        rewrite_concrete(id);
+    }
+
+    // Verifica tambem campos de monoliths concretos que usam outros monoliths genericos
+    vein _rewrite_concrete_mono_fields(list: Array<stone>) -> void {
+        forge i = 0;
+        while (i < ofs_array_len(list)) {
+            forge id = ofs_array_get(list, i);
+            forge n: Node = node_get(id);
+            if (n.kind == NK_MONOLITH && n.c0 < 0) {
+                rewrite_concrete(id);
+                forge fi = 0;
+                while (fi < ofs_array_len(n.extra)) {
+                    forge fid = ofs_array_get(n.extra, fi);
+                    forge fn: Node = node_get(fid);
+                    _reg_field(n.val, fn.val, type_node_text(fn.c0));
+                    fi++;
+                }
+            } else if (n.kind == NK_NAMESPACE) {
+                _rewrite_concrete_mono_fields(n.extra);
+            }
+            i++;
+        }
+    }
+
+    vein process(root_id: stone) -> void {
+        reset();
+        if (root_id < 0) { return; }
+        forge prog: Node = node_get(root_id);
+
+        // 1) Coleta templates, impls, retornos e globais
+        forge i = 0;
+        while (i < ofs_array_len(prog.extra)) {
+            _collect_from_decl(ofs_array_get(prog.extra, i));
+            i++;
+        }
+
+        // Atalho rapido: sem nenhum generico no programa
+        if (ofs_array_len(_tm_name) == 0 && ofs_array_len(_tf_name) == 0 && ofs_array_len(_ti_mono) == 0) {
+            return;
+        }
+
+        // 2) Reescreve campos de monoliths concretos e depois declaracoes concretas
+        _rewrite_concrete_mono_fields(prog.extra);
+        i = 0;
+        while (i < ofs_array_len(prog.extra)) {
+            _rewrite_non_generic(ofs_array_get(prog.extra, i));
+            i++;
+        }
+
+        // 3) Esvazia a fila de trabalho ate fechar ponto fixo
+        forge progress = true;
+        while (progress) {
+            progress = false;
+            forge mi = 0;
+            while (mi < ofs_array_len(_im_mangled)) {
+                if (!ofs_array_get(_im_done, mi)) {
+                    _instantiate_mono_idx(mi);
+                    progress = true;
+                }
+                mi++;
+            }
+            forge fi = 0;
+            while (fi < ofs_array_len(_if_mangled)) {
+                if (!ofs_array_get(_if_done, fi)) {
+                    _instantiate_fn_idx(fi);
+                    progress = true;
+                }
+                fi++;
+            }
+        }
+
+        // 4) Remove os templates da AST e insere as instancias concretas:
+        // primeiro todos os monoliths (tipos visiveis), depois impls e veins
+        prog = node_get(root_id);
+        forge kept: Array<stone> = _filter_decls(prog.extra);
+        forge final_decls: Array<stone> = [];
+        forge k = 0;
+        while (k < ofs_array_len(_im_out)) {
+            forge oid = ofs_array_get(_im_out, k);
+            if (node_kind_of(oid) == NK_MONOLITH) { ofs_array_push(final_decls, oid); }
+            k++;
+        }
+        k = 0;
+        while (k < ofs_array_len(_im_out)) {
+            forge oid2 = ofs_array_get(_im_out, k);
+            if (node_kind_of(oid2) != NK_MONOLITH) { ofs_array_push(final_decls, oid2); }
+            k++;
+        }
+        k = 0;
+        while (k < ofs_array_len(_if_out)) {
+            ofs_array_push(final_decls, ofs_array_get(_if_out, k));
+            k++;
+        }
+        k = 0;
+        while (k < ofs_array_len(kept)) {
+            ofs_array_push(final_decls, ofs_array_get(kept, k));
+            k++;
+        }
+        prog.extra = final_decls;
+        node_set(root_id, prog);
+    }
+}

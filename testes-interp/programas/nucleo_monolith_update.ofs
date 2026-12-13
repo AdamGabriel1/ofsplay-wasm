@@ -1,0 +1,21 @@
+// Monolith com campos alterados num laco
+monolith Ponto {
+    x: stone
+    y: stone
+}
+
+vein desloca(p: Ponto, dx: stone) -> void {
+    p.x = p.x + dx;
+    p.y = p.y * 2;
+}
+
+core main() {
+    forge p: Ponto;
+    p.x = 1;
+    p.y = 1;
+    cycle (forge i = 0; i < 4; i++) {
+        desloca(p, i);
+    }
+    echo(p.x);
+    echo(p.y);
+}

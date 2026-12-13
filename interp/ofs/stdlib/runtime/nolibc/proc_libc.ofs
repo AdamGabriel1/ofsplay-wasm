@@ -1,0 +1,324 @@
+claim rift
+
+// OFS sem libc (roadmap secao 6, L5): processos e ambiente. fork (clone com SIGCHLD), execve,
+// waitpid/wait4, pipe/pipe2, dup2/dup3 e posix_spawn/posix_spawnp (fork + acoes + execve, pela
+// syscall). setenv/unsetenv refazem o vetor de ambiente que o getenv e o spawn usam.
+// Limites declarados:
+//  - fork num programa com threads: o filho so faz syscalls e acoes do spawn (sem alocar),
+//    mas se outra thread estava com a trava do alocador, o filho nao deve chamar malloc;
+//  - posix_spawnp procura o comando no PATH antes do fork (access X_OK), entao comando que
+//    nao existe volta como erro sem criar filho;
+//  - dlopen/dlsym: sem carregador ELF. dlopen(NULL) e dlsym(NULL, "environ") funcionam (o
+//    ambiente, que process.ofs usa); qualquer outro carregamento devolve erro (dlerror).
+
+const NL_PR_SIGCHLD: stone = 17;
+
+// ---------------------------------------------------------------- processos
+vein fork() -> i32 {
+    forge r = _sd_sc6(SYS_clone, NL_PR_SIGCHLD, 0, 0, 0, 0, 0);
+    if (r < 0 && r > -4096) { return -1; }
+    return r as i32;
+}
+
+// endereco de um ponteiro tipado (o `as` de ponteiro so vale dentro de fracture)
+vein _pr_pi(p: *i32) -> stone {
+    forge x: stone = 0;
+    fracture { x = p as stone; }
+    return x;
+}
+
+vein _pr_po(p: *obsidian) -> stone {
+    forge x: stone = 0;
+    fracture { x = p as stone; }
+    return x;
+}
+
+vein execve(path: obsidian, argv: *obsidian, envp: *obsidian) -> i32 {
+    return _nl_ret(_sd_execve(path as stone, _pr_po(argv), _pr_po(envp))) as i32;
+}
+
+vein wait4(pid: i32, status: *i32, opts: i32, ru: *stone) -> i32 {
+    return _nl_ret(_sd_wait4(pid as stone, _pr_pi(status), opts as stone, _nl_ptr_s(ru))) as i32;
+}
+
+vein waitpid(pid: i32, status: *i32, opts: i32) -> i32 {
+    return wait4(pid, status, opts, null);
+}
+
+vein pipe2(fds: *i32, flags: i32) -> i32 {
+    return _nl_ret(_sd_pipe2(_pr_pi(fds), flags as stone)) as i32;
+}
+
+vein pipe(fds: *i32) -> i32 {
+    return pipe2(fds, 0);
+}
+
+vein dup3(old: i32, new: i32, flags: i32) -> i32 {
+    return _nl_ret(_sd_dup3(old as stone, new as stone, flags as stone)) as i32;
+}
+
+vein dup2(old: i32, new: i32) -> i32 {
+    if (old == new) {
+        if (_sd_sc6(SYS_fcntl, old as stone, 1, 0, 0, 0, 0) < 0) { return -1; }
+        return new;
+    }
+    return dup3(old, new, 0);
+}
+
+vein getppid() -> i32 {
+    return _sd_sc6(SYS_getppid, 0, 0, 0, 0, 0, 0) as i32;
+}
+
+vein kill(pid: i32, sig: i32) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_kill, pid as stone, sig as stone, 0, 0, 0, 0)) as i32;
+}
+
+// ---------------------------------------------------------------- posix_spawn
+// posix_spawn_file_actions_t (de quem chama, >= 24 bytes): +0 vetor de acoes, +8 quantidade,
+// +16 capacidade. Acao (40 bytes): +0 tipo (1 dup2, 2 close, 3 open), +8 fd, +16 novo fd ou
+// flags, +24 caminho (open), +32 modo (open).
+vein posix_spawn_file_actions_init(fa: *stone) -> i32 {
+    forge p = _nl_ptr_s(fa);
+    _nl_put_u64(p, 0);
+    _nl_put_u64(p + 8, 0);
+    _nl_put_u64(p + 16, 0);
+    return 0;
+}
+
+// acrescenta uma acao; devolve 0 ou 12 (ENOMEM)
+vein _pr_add(fa: stone, tipo: stone, fd: stone, arg: stone, path: stone, modo: stone) -> i32 {
+    forge n = _nl_u64(fa + 8);
+    forge cap = _nl_u64(fa + 16);
+    if (n >= cap) {
+        forge ncap = cap * 2 + 8;
+        forge nv: stone = calloc(ncap, 40) as stone;
+        forge old = _nl_u64(fa);
+        if (n > 0) { _nl_copy_bytes(nv, old, n * 40); }
+        if (old != 0) { free(_nl_ptr(old)); }
+        _nl_put_u64(fa, nv);
+        _nl_put_u64(fa + 16, ncap);
+    }
+    forge r = _nl_u64(fa) + n * 40;
+    _nl_put_u64(r, tipo);
+    _nl_put_u64(r + 8, fd);
+    _nl_put_u64(r + 16, arg);
+    _nl_put_u64(r + 24, path);
+    _nl_put_u64(r + 32, modo);
+    _nl_put_u64(fa + 8, n + 1);
+    return 0;
+}
+
+vein posix_spawn_file_actions_adddup2(fa: *stone, fd: i32, newfd: i32) -> i32 {
+    return _pr_add(_nl_ptr_s(fa), 1, fd as stone, newfd as stone, 0, 0);
+}
+
+vein posix_spawn_file_actions_addclose(fa: *stone, fd: i32) -> i32 {
+    return _pr_add(_nl_ptr_s(fa), 2, fd as stone, 0, 0, 0);
+}
+
+vein posix_spawn_file_actions_addopen(fa: *stone, fd: i32, path: obsidian, oflag: i32, mode: u32) -> i32 {
+    forge n = strlen(path);
+    forge cp: stone = calloc(1, n + 1) as stone;
+    _nl_copy_bytes(cp, path as stone, n);
+    return _pr_add(_nl_ptr_s(fa), 3, fd as stone, oflag as stone, cp, mode as stone);
+}
+
+vein posix_spawn_file_actions_destroy(fa: *stone) -> i32 {
+    forge p = _nl_ptr_s(fa);
+    forge v = _nl_u64(p);
+    if (v != 0) { free(_nl_ptr(v)); }
+    _nl_put_u64(p, 0);
+    _nl_put_u64(p + 8, 0);
+    _nl_put_u64(p + 16, 0);
+    return 0;
+}
+
+// aplica as acoes no filho (so syscalls: nada de alocacao aqui)
+vein _pr_acoes(fa: stone) -> void {
+    if (fa == 0) { return; }
+    forge v = _nl_u64(fa);
+    forge n = _nl_u64(fa + 8);
+    forge i: stone = 0;
+    while (i < n) {
+        forge r = v + i * 40;
+        forge tipo = _nl_u64(r);
+        if (tipo == 1) {
+            if (_nl_u64(r + 8) != _nl_u64(r + 16)) { _sd_dup3(_nl_u64(r + 8), _nl_u64(r + 16), 0); }
+        } else if (tipo == 2) {
+            _sd_close(_nl_u64(r + 8));
+        } else if (tipo == 3) {
+            forge fd = _sd_openat(-100, _nl_u64(r + 24), _nl_u64(r + 16), _nl_u64(r + 32));
+            if (fd >= 0 && fd != _nl_u64(r + 8)) {
+                _sd_dup3(fd, _nl_u64(r + 8), 0);
+                _sd_close(fd);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// caminho do comando: com "/" vale ele; senao, a primeira entrada do PATH em que existe e e
+// executavel (access X_OK). Devolve o texto (alocado) ou 0.
+vein _pr_busca(file: obsidian) -> stone {
+    forge nf = strlen(file);
+    forge pure = true;
+    forge i: stone = 0;
+    while (i < nf) {
+        if (_nl_u8((file as stone) + i) == 47) { pure = false; }
+        i = i + 1;
+    }
+    if (!pure) {
+        if (_sd_sc6(SYS_faccessat, -100, file as stone, 1, 0, 0) != 0) { return 0; }
+        forge c: stone = calloc(1, nf + 1) as stone;
+        _nl_copy_bytes(c, file as stone, nf);
+        return c;
+    }
+    forge pv: obsidian = getenv("PATH");
+    if (pv == null) { pv = "/usr/local/bin:/usr/bin:/bin"; }
+    forge pn = strlen(pv);
+    forge ini: stone = 0;
+    forge k: stone = 0;
+    while (k <= pn) {
+        if (k == pn || _nl_u8((pv as stone) + k) == 58) {
+            forge dn = k - ini;
+            forge tam = dn + 1 + nf;
+            forge c: stone = calloc(1, tam + 1) as stone;
+            if (dn > 0) { _nl_copy_bytes(c, (pv as stone) + ini, dn); }
+            _nl_put_u8(c + dn, 47);
+            _nl_copy_bytes(c + dn + 1, file as stone, nf);
+            if (_sd_sc6(SYS_faccessat, -100, c, 1, 0, 0) == 0) { return c; }
+            free(_nl_ptr(c));
+            ini = k + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// posix_spawn com o caminho pronto (cand): fork, acoes no filho, execve. 0 ou erro (errno).
+vein _pr_spawn(pid: *i32, cand: stone, fa: stone, argv: stone, envp: stone) -> i32 {
+    forge f = fork();
+    if (f < 0) { return 11; }
+    if (f == 0) {
+        _pr_acoes(fa);
+        _sd_execve(cand, argv, envp);
+        _sd_exit_group(127);
+    }
+    if (pid != null) { _nl_put_u32(_pr_pi(pid), f); }
+    return 0;
+}
+
+vein posix_spawn(pid: *i32, path: obsidian, fa: *stone, attr: *stone, argv: *obsidian, envp: *obsidian) -> i32 {
+    if (_sd_sc6(SYS_faccessat, -100, path as stone, 1, 0, 0) != 0) { return 2; }
+    forge c: stone = calloc(1, strlen(path) + 1) as stone;
+    _nl_copy_bytes(c, path as stone, strlen(path));
+    forge rc = _pr_spawn(pid, c, _nl_ptr_s(fa), _pr_po(argv), _pr_po(envp));
+    return rc;
+}
+
+vein posix_spawnp(pid: *i32, file: obsidian, fa: *stone, attr: *stone, argv: *obsidian, envp: *obsidian) -> i32 {
+    forge c = _pr_busca(file);
+    if (c == 0) { return 2; }
+    forge rc = _pr_spawn(pid, c, _nl_ptr_s(fa), _pr_po(argv), _pr_po(envp));
+    return rc;
+}
+
+// ---------------------------------------------------------------- ambiente
+// vetor de ambiente novo (setenv/unsetenv): NAME=valor, terminado em 0. O getenv le
+// __ofs_nl_envp, entao basta trocar o ponteiro.
+forge __pr_envcell: stone = 0;
+
+vein _pr_igual(s: stone, nome: stone, nn: stone) -> bool {
+    if (_nl_u8(s + nn) != 61) { return false; }
+    return memcmp(_nl_ptr(s), _nl_ptr(nome), nn) == 0;
+}
+
+vein _pr_troca_env(nome: obsidian, valor: obsidian, sobrescreve: bool, remove: bool) -> i32 {
+    forge nn = strlen(nome);
+    forge n: stone = 0;
+    forge v = __ofs_nl_envp;
+    while (_nl_u64(v + n * 8) != 0) { n = n + 1; }
+    forge novo: stone = calloc(n + 2, 8) as stone;
+    forge m: stone = 0;
+    forge achou = false;
+    forge i: stone = 0;
+    while (i < n) {
+        forge s = _nl_u64(v + i * 8);
+        if (_pr_igual(s, nome as stone, nn)) {
+            achou = true;
+            if (!remove && sobrescreve) {
+                forge vn = strlen(valor);
+                forge txt: stone = calloc(1, nn + 1 + vn + 1) as stone;
+                _nl_copy_bytes(txt, nome as stone, nn);
+                _nl_put_u8(txt + nn, 61);
+                _nl_copy_bytes(txt + nn + 1, valor as stone, vn);
+                _nl_put_u64(novo + m * 8, txt);
+                m = m + 1;
+            } else if (!remove) {
+                _nl_put_u64(novo + m * 8, s);
+                m = m + 1;
+            }
+        } else {
+            _nl_put_u64(novo + m * 8, s);
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    if (!achou && !remove) {
+        forge vn2 = strlen(valor);
+        forge txt2: stone = calloc(1, nn + 1 + vn2 + 1) as stone;
+        _nl_copy_bytes(txt2, nome as stone, nn);
+        _nl_put_u8(txt2 + nn, 61);
+        _nl_copy_bytes(txt2 + nn + 1, valor as stone, vn2);
+        _nl_put_u64(novo + m * 8, txt2);
+        m = m + 1;
+    }
+    _nl_put_u64(novo + m * 8, 0);
+    __ofs_nl_envp = novo;
+    return 0;
+}
+
+vein setenv(nome: obsidian, valor: obsidian, sobrescreve: i32) -> i32 {
+    if (nome == null || strlen(nome) == 0) { return -1; }
+    forge over = true;
+    if (sobrescreve == 0) { over = false; }
+    if (getenv(nome) != null && !over) { return 0; }
+    return _pr_troca_env(nome, valor, over, false);
+}
+
+vein unsetenv(nome: obsidian) -> i32 {
+    if (nome == null) { return -1; }
+    return _pr_troca_env(nome, "", false, true);
+}
+
+// ---------------------------------------------------------------- dl* (dl_elf.ofs carrega bibliotecas)
+// dlopen/dlclose estao em dl_elf.ofs (o carregador ELF). Aqui ficam o estado do erro, dlerror e
+// dlsym: dlsym(NULL, "environ") e o caso do process.ofs (endereco de uma celula com o ambiente,
+// sem carregador); os demais nomes vao pelo hook __dl_sym_fn, que so o dlopen define (assim
+// programas sem dlopen nao puxam o carregador no link).
+forge __dl_err: stone = 0;
+forge __dl_sym_fn: vein(stone, stone) -> stone = null;
+
+// dlsym(NULL, "environ"): endereco de uma celula com o vetor de ambiente atual (o que o spawn
+// de process.ofs le). Os outros nomes: o carregador (dlopen), se algum foi aberto; senao erro.
+vein dlsym(handle: *stone, name: obsidian) -> *stone {
+    // handle NULL ou 1 (o "programa", dlopen(NULL))
+    if ((handle == null || handle as stone == 1) && name != null && strcmp(name, "environ") == 0) {
+        if (__pr_envcell == 0) { __pr_envcell = calloc(1, 8) as stone; }
+        _nl_put_u64(__pr_envcell, __ofs_nl_envp);
+        return _nl_ptr(__pr_envcell);
+    }
+    if (__dl_sym_fn != null) {
+        return __dl_sym_fn(handle as stone, name as stone) as *stone;
+    }
+    __dl_err = "dlsym: nenhuma biblioteca aberta (dlopen) e o simbolo nao e 'environ'" as stone;
+    return null;
+}
+
+// a ultima falha de dlopen/dlsym (ou NULL); ler limpa
+vein dlerror() -> obsidian {
+    if (__dl_err == 0) { return null; }
+    forge m: obsidian = __dl_err as obsidian;
+    __dl_err = 0;
+    return m;
+}

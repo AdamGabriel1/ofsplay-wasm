@@ -1,0 +1,468 @@
+// OFS Compiler — Indice de simbolos (OFSCC_MODE=symbols, Onda 5)
+// Percorre o AST (com os modulos anexados) e imprime UM documento JSON com:
+//   definitions: veins, core, forge/const globais, monolith e campos, strata e
+//                variantes, habit, impl (metodos), namespace, extern/rift,
+//                attach, e parametros/locais (com "local": true);
+//   references:  uso -> definicao ("def": id, ou null se nao resolveu);
+//   diagnostics: os diagnosticos das fases ja rodadas (mesmo formato do JSON).
+// Linhas e colunas sao 1-based e apontam para o INICIO do nome. (Os
+// diagnosticos mantem a coluna legada do texto plain, que e o fim do token:
+// ver a nota em docs/TOOLS.md.) O id de cada definicao e
+// "arquivo:linha:coluna:nome", estavel entre execucoes do mesmo fonte.
+// Nome de membro de namespace (ns__f no AST) sai como "f".
+// Ver docs/TOOLS.md, secao "ofs symbols".
+
+forge _sym_lines: Array<obsidian> = [];    // linhas do fonte expandido (0 = linha 1)
+forge _sym_gnames: Array<obsidian> = [];   // nomes globais (nome do AST)
+forge _sym_gids: Array<obsidian> = [];     // id de cada nome global
+forge _sym_lnames: Array<obsidian> = [];   // escopo local (pilha)
+forge _sym_lids: Array<obsidian> = [];
+forge _sym_marks: Array<stone> = [];       // inicio de cada escopo na pilha local
+forge _sym_fnames: Array<obsidian> = [];   // nomes de campos (monolith)
+forge _sym_fids: Array<obsidian> = [];
+forge _sym_aid: Array<obsidian> = [];      // todas as definicoes: id e nome de exibicao
+forge _sym_adisp: Array<obsidian> = [];
+forge _sym_defs: Array<obsidian> = [];     // registros JSON das definicoes
+forge _sym_refs: Array<obsidian> = [];     // registros JSON das referencias
+forge _sym_depth: stone = 0;               // > 0 dentro de uma vein/core/lambda
+
+vein sym_build_lines(src: obsidian) -> void {
+    forge n = ofs_str_len(src);
+    forge start = 0;
+    forge i = 0;
+    while (i < n) {
+        if (ofs_str_char_at(src, i) == 10) {
+            ofs_array_push(_sym_lines, ofs_str_substr(src, start, i - start));
+            start = i + 1;
+        }
+        i++;
+    }
+    ofs_array_push(_sym_lines, ofs_str_substr(src, start, n - start));
+}
+
+vein sym_isid(c: stone) -> bool {
+    if (c >= 97 && c <= 122) { return true; }
+    if (c >= 65 && c <= 90) { return true; }
+    if (c >= 48 && c <= 57) { return true; }
+    return c == 95;
+}
+
+// coluna (1-based) do inicio de `name` na linha `line`: a ocorrencia de palavra
+// inteira mais a direita que comeca em `col` ou antes (o no aponta para o fim
+// do token ou para depois do nome); sem ocorrencia antes, a primeira da linha.
+vein sym_name_col(line: stone, col: stone, name: obsidian) -> stone {
+    forge nl = ofs_str_len(name);
+    if (nl == 0) { return col; }
+    if (line < 1 || line > ofs_array_len(_sym_lines)) { return col; }
+    forge text: obsidian = ofs_array_get(_sym_lines, line - 1);
+    forge tl = ofs_str_len(text);
+    forge best = -1;
+    forge first = -1;
+    forge i = 0;
+    while (i + nl <= tl) {
+        if (ofs_str_eq(ofs_str_substr(text, i, nl), name)) {
+            forge okb = true;
+            if (i > 0 && sym_isid(ofs_str_char_at(text, i - 1))) { okb = false; }
+            if (i + nl < tl && sym_isid(ofs_str_char_at(text, i + nl))) { okb = false; }
+            if (okb) {
+                if (first < 0) { first = i + 1; }
+                if (col > 0 && i + 1 <= col) { best = i + 1; }
+            }
+        }
+        i++;
+    }
+    if (best >= 0) { return best; }
+    if (first >= 0) { return first; }
+    return col;
+}
+
+// nome de exibicao: tira o prefixo "ns__" (namespace) ou "Tipo__" (impl)
+vein sym_disp(name: obsidian, prefix: obsidian) -> obsidian {
+    if (ofs_str_len(prefix) == 0) { return name; }
+    forge p = prefix + "__";
+    if (ofs_str_len(name) > ofs_str_len(p) && ofs_str_eq(ofs_str_substr(name, 0, ofs_str_len(p)), p)) {
+        return ofs_str_substr(name, ofs_str_len(p), ofs_str_len(name) - ofs_str_len(p));
+    }
+    return name;
+}
+
+vein sym_type_of(id: stone) -> obsidian {
+    if (id < 0) { return "void"; }
+    forge t: Node = node_get(id);
+    return t.val;
+}
+
+// assinatura de vein: (a: T1, b: T2) -> R
+vein sym_sig(c0: stone, ret: stone) -> obsidian {
+    forge ps = "";
+    forge i = 0;
+    if (c0 >= 0) {
+        while (i < node_extra_len(c0)) {
+            forge p: Node = node_get(node_get_extra(c0, i));
+            if (i > 0) { ps = ps + ", "; }
+            ps = ps + p.val + ": " + sym_type_of(p.c0);
+            i++;
+        }
+    }
+    return "(" + ps + ") -> " + sym_type_of(ret);
+}
+
+vein sym_bool(v: bool) -> obsidian {
+    if (v) { return "true"; }
+    return "false";
+}
+
+// registra uma definicao: nome de exibicao, posicao do nome, registro JSON
+vein sym_add_def(n: Node, display: obsidian, gname: obsidian, kind: obsidian, sig: obsidian, container: obsidian, local: bool) -> obsidian {
+    forge nc = sym_name_col(n.line, n.col, display);
+    forge sid = ast_src_file(n.line) + ":" + ofs_stone_to_obsidian(ast_src_line(n.line)) + ":" + ofs_stone_to_obsidian(nc) + ":" + gname;
+    forge rec = "{\"id\":\"" + json_esc(sid) + "\",\"name\":\"" + json_esc(display) + "\",\"kind\":\"" + kind +
+        "\",\"signature\":\"" + json_esc(sig) + "\",\"container\":\"" + json_esc(container) + "\"," +
+        "\"file\":\"" + json_esc(ast_src_file(n.line)) + "\",\"line\":" + ofs_stone_to_obsidian(ast_src_line(n.line)) +
+        ",\"col\":" + ofs_stone_to_obsidian(nc) + ",\"length\":" + ofs_stone_to_obsidian(ofs_str_len(display)) +
+        ",\"local\":" + sym_bool(local) + "}";
+    ofs_array_push(_sym_defs, rec);
+    ofs_array_push(_sym_aid, sid);
+    ofs_array_push(_sym_adisp, display);
+    return sid;
+}
+
+// nome de exibicao de uma definicao ja registrada (o proprio nome se nao achar)
+vein sym_def_disp(id: obsidian, fallback: obsidian) -> obsidian {
+    forge j = 0;
+    while (j < ofs_array_len(_sym_aid)) {
+        if (ofs_str_eq(ofs_array_get(_sym_aid, j), id)) { return ofs_array_get(_sym_adisp, j); }
+        j++;
+    }
+    return fallback;
+}
+
+// registra um nome global (topo do arquivo, membro de namespace, metodo, variante)
+vein sym_global(gname: obsidian, sid: obsidian) -> void {
+    ofs_array_push(_sym_gnames, gname);
+    ofs_array_push(_sym_gids, sid);
+}
+
+// define um local (param, forge, const, variavel de laco, catch) no escopo atual
+vein sym_local(n: Node, kind: obsidian, name: obsidian) -> void {
+    forge sid = sym_add_def(n, name, name, kind, "", "", true);
+    ofs_array_push(_sym_lnames, name);
+    ofs_array_push(_sym_lids, sid);
+}
+
+vein sym_push() -> void { ofs_array_push(_sym_marks, ofs_array_len(_sym_lnames)); }
+
+vein sym_pop() -> void {
+    forge m: stone = ofs_array_get(_sym_marks, ofs_array_len(_sym_marks) - 1);
+    while (ofs_array_len(_sym_lnames) > m) {
+        ofs_array_pop(_sym_lnames);
+        ofs_array_pop(_sym_lids);
+    }
+    ofs_array_pop(_sym_marks);
+}
+
+// resolve um nome: escopo local (de dentro para fora), depois os globais
+vein sym_lookup(name: obsidian, locals_too: bool) -> obsidian {
+    if (locals_too) {
+        forge i = ofs_array_len(_sym_lnames) - 1;
+        while (i >= 0) {
+            if (ofs_str_eq(ofs_array_get(_sym_lnames, i), name)) { return ofs_array_get(_sym_lids, i); }
+            i--;
+        }
+    }
+    forge j = 0;
+    while (j < ofs_array_len(_sym_gnames)) {
+        if (ofs_str_eq(ofs_array_get(_sym_gnames, j), name)) { return ofs_array_get(_sym_gids, j); }
+        j++;
+    }
+    return "";
+}
+
+vein sym_field(name: obsidian) -> obsidian {
+    forge j = 0;
+    while (j < ofs_array_len(_sym_fnames)) {
+        if (ofs_str_eq(ofs_array_get(_sym_fnames, j), name)) { return ofs_array_get(_sym_fids, j); }
+        j++;
+    }
+    return "";
+}
+
+// referencia: o nome de exibicao da definicao (sem ns__) e a posicao do uso
+vein sym_ref(n: Node, role: obsidian, def: obsidian) -> void {
+    forge disp = n.val;
+    forge d = "null";
+    if (ofs_str_len(def) > 0) {
+        d = "\"" + json_esc(def) + "\"";
+        disp = sym_def_disp(def, n.val);
+    }
+    forge nc = sym_name_col(n.line, n.col, disp);
+    forge rec = "{\"name\":\"" + json_esc(disp) + "\",\"file\":\"" + json_esc(ast_src_file(n.line)) +
+        "\",\"line\":" + ofs_stone_to_obsidian(ast_src_line(n.line)) + ",\"col\":" + ofs_stone_to_obsidian(nc) +
+        ",\"length\":" + ofs_stone_to_obsidian(ofs_str_len(disp)) + ",\"role\":\"" + role + "\",\"def\":" + d + "}";
+    ofs_array_push(_sym_refs, rec);
+}
+
+// operador de atribuicao (=, +=, -=, ...), nao comparacao
+vein sym_is_assign(op: obsidian) -> bool {
+    forge l = ofs_str_len(op);
+    if (l == 0) { return false; }
+    if (ofs_str_eq(op, "==") || ofs_str_eq(op, "!=") || ofs_str_eq(op, "<=") || ofs_str_eq(op, ">=")) { return false; }
+    return ofs_str_char_at(op, l - 1) == 61;
+}
+
+// ── Passo 1: definicoes de topo (inclusive namespace, impl e habit) ─────
+
+vein sym_collect(id: stone, ns: obsidian) -> void {
+    if (id < 0) { return; }
+    forge n: Node = node_get(id);
+    forge k = n.kind;
+    if (k == NK_FN_DECL || k == NK_CORE_DECL) {
+        forge kind = "vein";
+        if (k == NK_CORE_DECL) { kind = "core"; }
+        forge sid = sym_add_def(n, sym_disp(n.val, ns), n.val, kind, sym_sig(n.c0, n.c1), ns, false);
+        sym_global(n.val, sid);
+        return;
+    }
+    if (k == NK_EXTERN_VN || k == NK_RIFT_VN) {
+        forge kind2 = "extern";
+        if (k == NK_RIFT_VN) { kind2 = "rift"; }
+        forge sid2 = sym_add_def(n, sym_disp(n.val, ns), n.val, kind2, sym_sig(n.c0, n.c1), ns, false);
+        sym_global(n.val, sid2);
+        return;
+    }
+    if (k == NK_VAR_DECL || k == NK_CONST_DECL) {
+        forge kind3 = "forge";
+        if (k == NK_CONST_DECL) { kind3 = "const"; }
+        forge sid3 = sym_add_def(n, sym_disp(n.val, ns), n.val, kind3, sym_type_of(n.c0), ns, false);
+        sym_global(n.val, sid3);
+        return;
+    }
+    if (k == NK_MONOLITH) {
+        forge sidm = sym_add_def(n, n.val, n.val, "monolith", "", ns, false);
+        sym_global(n.val, sidm);
+        forge fi = 0;
+        while (fi < node_extra_len(id)) {
+            forge fd: Node = node_get(node_get_extra(id, fi));
+            forge fsid = sym_add_def(fd, fd.val, n.val + "." + fd.val, "field", sym_type_of(fd.c0), n.val, false);
+            ofs_array_push(_sym_fnames, fd.val);
+            ofs_array_push(_sym_fids, fsid);
+            fi++;
+        }
+        return;
+    }
+    if (k == NK_STRATA) {
+        forge sids = sym_add_def(n, n.val, n.val, "strata", "", ns, false);
+        sym_global(n.val, sids);
+        forge vi = 0;
+        while (vi < node_extra_len(id)) {
+            forge vn: Node = node_get(node_get_extra(id, vi));
+            forge vsid = sym_add_def(vn, vn.val, n.val + "." + vn.val, "variant", sym_type_of(vn.c0), n.val, false);
+            sym_global(vn.val, vsid);
+            vi++;
+        }
+        return;
+    }
+    if (k == NK_HABIT) {
+        forge sidh = sym_add_def(n, n.val, n.val, "habit", "", ns, false);
+        sym_global(n.val, sidh);
+        return;
+    }
+    if (k == NK_IMPL) {
+        forge mi = 0;
+        while (mi < node_extra_len(id)) {
+            forge mn: Node = node_get(node_get_extra(id, mi));
+            if (mn.kind == NK_FN_DECL || mn.kind == NK_CORE_DECL) {
+                forge msid = sym_add_def(mn, sym_disp(mn.val, n.val), mn.val, "method", sym_sig(mn.c0, mn.c1), "impl " + n.val, false);
+                sym_global(mn.val, msid);
+            }
+            mi++;
+        }
+        return;
+    }
+    if (k == NK_NAMESPACE) {
+        forge nsid = sym_add_def(n, n.val, n.val, "namespace", "", ns, false);
+        sym_global(n.val, nsid);
+        forge ni = 0;
+        while (ni < node_extra_len(id)) {
+            sym_collect(node_get_extra(id, ni), n.val);
+            ni++;
+        }
+        return;
+    }
+    if (k == NK_ATTACH) {
+        sym_add_def(n, n.val, n.val, "attach", "", "", false);
+        return;
+    }
+}
+
+// ── Passo 2: referencias (com escopos) ───────────────────────────────────
+
+vein sym_walk_list(id: stone) -> void {
+    forge i = 0;
+    while (i < node_extra_len(id)) {
+        sym_walk(node_get_extra(id, i));
+        i++;
+    }
+}
+
+vein sym_walk(id: stone) -> void {
+    if (id < 0) { return; }
+    forge n: Node = node_get(id);
+    forge k = n.kind;
+    if (k == NK_FN_DECL || k == NK_CORE_DECL || k == NK_LAMBDA) {
+        sym_push();
+        _sym_depth++;
+        // parametros ficam no escopo da funcao (o bloco do corpo e outro escopo)
+        if (n.c0 >= 0) { sym_walk_list(n.c0); }
+        sym_walk(n.c1);
+        sym_walk(n.c2);
+        sym_walk(n.c3);
+        _sym_depth--;
+        sym_pop();
+        return;
+    }
+    if (k == NK_PARAM) {
+        sym_walk(n.c0);
+        sym_walk(n.c1);
+        sym_local(n, "param", n.val);
+        return;
+    }
+    if (k == NK_BLOCK) {
+        sym_push();
+        sym_walk_list(id);
+        sym_pop();
+        return;
+    }
+    if (k == NK_VAR_DECL || k == NK_CONST_DECL) {
+        sym_walk(n.c0);
+        sym_walk(n.c1);
+        if (_sym_depth > 0) {
+            if (k == NK_CONST_DECL) { sym_local(n, "const", n.val); }
+            else                    { sym_local(n, "forge", n.val); }
+        }
+        return;
+    }
+    if (k == NK_CYCLE_C) {
+        sym_push();
+        sym_walk(n.c0);
+        sym_walk(n.c1);
+        sym_walk(n.c2);
+        sym_walk(n.c3);
+        sym_pop();
+        return;
+    }
+    if (k == NK_CYCLE_RANGE) {
+        sym_walk(n.c0);
+        sym_push();
+        sym_local(n, "forge", n.val);
+        sym_walk(n.c1);
+        sym_pop();
+        return;
+    }
+    if (k == NK_TREMOR) {
+        sym_walk(n.c0);
+        sym_push();
+        if (n.c1 >= 0) {
+            forge cv: Node = node_get(n.c1);
+            sym_local(cv, "forge", cv.val);
+        }
+        sym_walk(n.c2);
+        sym_pop();
+        return;
+    }
+    if (k == NK_IDENT) {
+        sym_ref(n, "read", sym_lookup(n.val, true));
+        return;
+    }
+    if (k == NK_CALL) {
+        sym_ref(n, "call", sym_lookup(n.val, true));
+        sym_walk_list(id);
+        return;
+    }
+    if (k == NK_BIN_OP && sym_is_assign(n.val)) {
+        // atribuicao: o alvo e escrito; o valor e lido
+        if (n.c0 >= 0) {
+            forge tg: Node = node_get(n.c0);
+            if (tg.kind == NK_IDENT) { sym_ref(tg, "write", sym_lookup(tg.val, true)); }
+            else { sym_walk(n.c0); }
+        }
+        sym_walk(n.c1);
+        return;
+    }
+    if (k == NK_FIELD) {
+        sym_walk(n.c0);
+        sym_ref(n, "field", sym_field(n.val));
+        return;
+    }
+    if (k == NK_TYPE) {
+        forge tdef = sym_lookup(n.val, false);
+        if (ofs_str_len(tdef) > 0) { sym_ref(n, "type", tdef); }
+        return;
+    }
+    if (k == NK_ATTACH) { return; }
+    if (k == NK_FIELD_DECL) {
+        sym_walk(n.c0);
+        return;
+    }
+    // demais nos: filhos e lista extra, na ordem do fonte
+    sym_walk(n.c0);
+    sym_walk(n.c1);
+    sym_walk(n.c2);
+    sym_walk(n.c3);
+    sym_walk_list(id);
+}
+
+// ── Saida ────────────────────────────────────────────────────────────────
+
+vein sym_emit_list(title: obsidian, items: Array<obsidian>) -> void {
+    echo(" \"" + title + "\": [");
+    forge i = 0;
+    while (i < ofs_array_len(items)) {
+        forge sep = ",";
+        if (i == ofs_array_len(items) - 1) { sep = ""; }
+        echo("  " + ofs_array_get(items, i) + sep);
+        i++;
+    }
+    echo(" ]");
+}
+
+// Ponto de entrada (OFSCC_MODE=symbols): chamado logo depois do parser, com o
+// fonte expandido (o mesmo que o parser leu).
+vein symbols_dump(root_id: stone, src: obsidian) -> void {
+    sym_build_lines(src);
+    forge ci = 0;
+    while (ci < node_extra_len(root_id)) {
+        sym_collect(node_get_extra(root_id, ci), "");
+        ci++;
+    }
+    sym_walk(root_id);
+    // arquivos do fonte expandido, sem repetir
+    forge fl: Array<obsidian> = [];
+    forge fi = 0;
+    while (fi < ofs_array_len(_srcmap_file)) {
+        forge fname: obsidian = ofs_array_get(_srcmap_file, fi);
+        forge seen = false;
+        forge fj = 0;
+        while (fj < ofs_array_len(fl)) {
+            if (ofs_str_eq(ofs_array_get(fl, fj), fname)) { seen = true; }
+            fj++;
+        }
+        if (!seen) { ofs_array_push(fl, fname); }
+        fi++;
+    }
+    forge files = "";
+    forge fk = 0;
+    while (fk < ofs_array_len(fl)) {
+        if (fk > 0) { files = files + ", "; }
+        files = files + "\"" + json_esc(ofs_array_get(fl, fk)) + "\"";
+        fk++;
+    }
+    echo("{\"kind\":\"symbols\",\"version\":1,");
+    echo(" \"files\": [" + files + "],");
+    sym_emit_list("definitions", _sym_defs);
+    echo(",");
+    sym_emit_list("references", _sym_refs);
+    echo(",");
+    diag_emit_collected("diagnostics");
+    echo("}");
+}

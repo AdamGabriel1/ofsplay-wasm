@@ -1,0 +1,221 @@
+// OFS Standard Library — random: numeros pseudoaleatorios e entropia segura
+//
+//   attach {random}
+//   random.seed(42)                   // mesma semente = mesma sequencia (nativo e ofs run)
+//   forge d = random.int(1, 6)        // dado: inteiro em [1, 6], sem vies
+//   forge p = random.float()          // crystal em [0, 1)
+//   forge hit = random.chance(0.25)   // bool: verdadeiro com probabilidade 0.25
+//   forge cartas: Array<stone> = [1, 2, 3, 4, 5]
+//   random.shuffle(cartas)            // embaralha no lugar (Fisher-Yates)
+//   forge c = random.choice(cartas)   // um elemento ao acaso (0 se o array for vazio)
+//
+// Gerador: xoshiro256** (Blackman e Vigna), com o estado expandido da semente
+// por splitmix64. Sem `seed(...)`, a semente sai do relogio e do pid, e a
+// sequencia muda a cada execucao. Toda a aritmetica e u64 (sem sinal), entao a
+// sequencia e igual no `ofs build` e no `ofs run`.
+//
+// Entropia do sistema (nao reproduzivel): secure_u64(), secure_bytes(n) e
+// secure_fill(p, n) usam getrandom(2) e caem para /dev/urandom. Se o sistema
+// nao der entropia, o programa para com codigo 1 (nao devolve valor fraco).
+// secure_bytes devolve HEX minusculo (2 digitos por byte): `obsidian` e
+// texto terminado em NUL e nao guarda o byte 0. Para bytes crus, use secure_fill.
+//
+// Plataforma: este arquivo e a versao do Windows: entropia por BCryptGenRandom
+// e semente por GetSystemTimeAsFileTime + GetCurrentProcessId. A versao POSIX
+// e random.ofs, com a mesma API e o mesmo gerador; a troca e so o `attach`
+// (o namespace e o mesmo).
+
+claim rift
+
+rift vein _rnd_GetStdHandle(which: i32) -> stone bind "GetStdHandle" abi c
+rift vein _rnd_WriteFile(h: stone, buf: obsidian, n: i32, put: *stone, ov: stone) -> i32 bind "WriteFile" abi c
+rift vein _rnd_ExitProcess(code: i32) -> void bind "ExitProcess" abi c
+rift vein _rnd_GetSystemTimeAsFileTime(ft: *stone) -> void bind "GetSystemTimeAsFileTime" abi c
+rift vein _rnd_GetCurrentProcessId() -> stone bind "GetCurrentProcessId" abi c
+rift vein _rnd_BCryptGenRandom(alg: stone, buf: *stone, n: stone, flags: stone) -> stone bind "BCryptGenRandom" abi c
+
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein ofs_str_len(s: obsidian) -> stone
+
+const GOLDEN: u64 = 0x9E3779B97F4A7C15 as u64;
+const MIX1: u64 = 0xBF58476D1CE4E5B9 as u64;
+const MIX2: u64 = 0x94D049BB133111EB as u64;
+
+namespace random {
+    // estado do xoshiro256** e do splitmix64 (semente)
+    forge _s0: u64 = 0;
+    forge _s1: u64 = 0;
+    forge _s2: u64 = 0;
+    forge _s3: u64 = 0;
+    forge _sm: u64 = 0;
+    forge _ready: bool = false;
+
+    vein _rotl(x: u64, k: stone) -> u64 {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    // proxima palavra do splitmix64 (so para expandir a semente)
+    vein _splitmix() -> u64 {
+        _sm = _sm + GOLDEN;
+        forge z: u64 = _sm;
+        z = (z ^ (z >> 30)) * MIX1;
+        z = (z ^ (z >> 27)) * MIX2;
+        return z ^ (z >> 31);
+    }
+
+    // escolhe a sequencia: mesma semente, mesmos numeros
+    vein seed(n: stone) -> void {
+        _sm = n as u64;
+        _s0 = _splitmix();
+        _s1 = _splitmix();
+        _s2 = _splitmix();
+        _s3 = _splitmix();
+        _ready = true;
+    }
+
+    // proximo u64 da sequencia (xoshiro256**)
+    vein next_u64() -> u64 {
+        if (!_ready) {
+            seed(_default_seed());
+        }
+        forge result: u64 = _rotl(_s1 * 5, 7) * 9;
+        forge t: u64 = _s1 << 17;
+        _s2 = _s2 ^ _s0;
+        _s3 = _s3 ^ _s1;
+        _s1 = _s1 ^ _s2;
+        _s0 = _s0 ^ _s3;
+        _s2 = _s2 ^ t;
+        _s3 = _rotl(_s3, 45);
+        return result;
+    }
+
+    // inteiro em [lo, hi] (inclusive) sem vies: rejeita a faixa que sobra do modulo
+    vein int(lo: stone, hi: stone) -> stone {
+        forge a = lo;
+        forge b = hi;
+        if (b < a) {
+            a = hi;
+            b = lo;
+        }
+        forge r: u64 = ((b - a) as u64) + 1;
+        forge limite: u64 = (0 - r) % r;      // 2^64 mod r
+        forge x: u64 = next_u64();
+        while (x < limite) {
+            x = next_u64();
+        }
+        return a + ((x % r) as stone);
+    }
+
+    // ponto flutuante em [0, 1) com 53 bits
+    vein float() -> crystal {
+        return ((next_u64() >> 11) as crystal) * (1.0 / 9007199254740992.0);
+    }
+
+    // verdadeiro com probabilidade p (p <= 0 nunca, p >= 1 sempre)
+    vein chance(p: crystal) -> bool {
+        return float() < p;
+    }
+
+    // embaralha o array no lugar (Fisher-Yates, do fim para o inicio)
+    vein shuffle(arr: Array<stone>) -> void {
+        forge i = ofs_array_len(arr) - 1;
+        while (i > 0) {
+            forge j = int(0, i);
+            forge tmp = arr[i];
+            arr[i] = arr[j];
+            arr[j] = tmp;
+            i = i - 1;
+        }
+    }
+
+    // um elemento ao acaso; 0 se o array estiver vazio
+    vein choice(arr: Array<stone>) -> stone {
+        forge n = ofs_array_len(arr);
+        if (n == 0) {
+            return 0;
+        }
+        return arr[int(0, n - 1)];
+    }
+
+    // ---------------------------------------------------------------------
+    // entropia do sistema
+    // ---------------------------------------------------------------------
+
+    // encerra o programa com uma mensagem no stderr (entropia indisponivel)
+    vein _fail(msg: obsidian) -> void {
+        // so kernel32 (sem _write/_exit do C runtime): stderr pelo WriteFile
+        forge put: *stone = ofs_alloc(8);
+        _rnd_WriteFile(_rnd_GetStdHandle(-12), msg + "\n", (ofs_str_len(msg) + 1) as i32, put, 0);
+        _rnd_ExitProcess(1);
+    }
+
+    // u64 de entropia do sistema
+    vein secure_u64() -> u64 {
+        fracture {
+            forge buf: *stone = ofs_alloc(8);
+            if (!_entropy(buf, 8)) {
+                _fail("random: sem entropia do sistema");
+            }
+            forge p: *u64 = buf as *u64;
+            forge v: u64 = *p;
+            ofs_free(buf);
+            return v;
+        }
+    }
+
+    // digito hexadecimal minusculo (0..15) como codigo ASCII
+    vein _hexcode(v: stone) -> stone {
+        if (v < 10) { return 48 + v; }
+        return 87 + v;
+    }
+
+    // n bytes de entropia em hexadecimal (2n caracteres)
+    vein secure_bytes(n: stone) -> obsidian {
+        fracture {
+            forge raw: *stone = ofs_alloc(n + 1);
+            if (!_entropy(raw, n)) {
+                _fail("random: sem entropia do sistema");
+            }
+            forge hex: *stone = ofs_alloc(2 * n + 1);
+            forge i = 0;
+            while (i < n) {
+                forge b: stone = (*((((raw as stone) + i) as *u8))) as stone;
+                *((((hex as stone) + 2 * i) as *u8)) = _hexcode(b / 16) as u8;
+                *((((hex as stone) + 2 * i + 1) as *u8)) = _hexcode(b % 16) as u8;
+                i = i + 1;
+            }
+            *((((hex as stone) + 2 * n) as *u8)) = 0 as u8;
+            ofs_free(raw);
+            return hex as obsidian;
+        }
+    }
+
+    // preenche n bytes a partir de `buf` (memoria crua) com entropia; false em falha
+    vein secure_fill(buf: *stone, n: stone) -> bool {
+        return _entropy(buf, n);
+    }
+
+    // [plataforma] inicio: Windows (Win32)
+
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG (0x2): gerador do sistema, sem handle de algoritmo
+    vein _entropy(buf: *stone, n: stone) -> bool {
+        fracture {
+            forge st = _rnd_BCryptGenRandom(0, buf, n, 2) & 4294967295;
+            return st == 0;
+        }
+    }
+
+    // semente sem `seed`: FILETIME (100 ns) misturado com o id do processo
+    vein _default_seed() -> stone {
+        fracture {
+            forge ft: *stone = ofs_alloc(8);
+            _rnd_GetSystemTimeAsFileTime(ft);
+            forge ticks = *ft;
+            ofs_free(ft);
+            return ticks ^ (_rnd_GetCurrentProcessId() * 2654435761);
+        }
+    }
+
+    // [plataforma] fim
+}

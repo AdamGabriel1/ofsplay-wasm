@@ -1,0 +1,176 @@
+// OFS stdlib — oal_windows: backend desktop da OAL (Obsidian AnyVisual Language) no Windows
+// Igual ao oal_x11/oal_macos (mesmo ciclo, mesmos atalhos), com a janela Win32
+// (win32win.ofs, escolhida pelo ofswin no alvo Windows) e as fontes do Windows.
+// O codigo gerado pelo oalc (attach {F:oal_x11.ofs} + oal_x11.run) chega aqui pela
+// variante oal_x11_windows.ofs, entao `ofs build --target windows app.oal` funciona sem
+// mudar o app.
+// Sem audio: o oal desktop ainda nao tem saida de som.
+//   R ou F2   gira (retrato <-> paisagem)
+//   Esc/Backspace  botao voltar
+//   roda do mouse  rola; clique e arraste = toque
+// Tamanho padrao: 412x868 dp (Moto G8 Power) com escala 1.0; OAL_SCALE=150
+// (x100) aumenta, OAL_SHOT=<arquivo.ppm> salva um quadro e sai (testes).
+
+claim rift, abyss
+
+attach {ofswin}
+// a escolha de fonte usa o win32win direto (GetFileAttributesA): explicito, para o check fora do Windows
+attach {F:win32win.ofs}
+attach {F:oal_runtime.ofs}
+
+extern vein getenv(name: obsidian) -> obsidian
+extern vein atoi(s: obsidian) -> i32
+extern vein ofs_str_len(s: obsidian) -> stone
+
+forge _oal_win_quit: bool = false;
+forge _oal_win_frame_req: bool = true;
+
+vein oal_backend_quit() -> void { _oal_win_quit = true; }
+vein oal_backend_request_frame() -> void { _oal_win_frame_req = true; }
+vein oal_backend_orientation(req: stone) -> bool {
+    // desktop (experimental): gire com R/F2
+    return false;
+}
+vein oal_backend_log(text: obsidian) -> void { echo(text); }
+vein oal_backend_text_open(title: obsidian, text: obsidian, multiline: bool) -> bool { return false; }
+vein oal_backend_text_poll() -> stone { return 2; }
+vein oal_backend_text_get() -> obsidian { return ""; }
+
+vein _oal_env_num(name: obsidian, def: stone) -> stone {
+    forge v = getenv(name);
+    if (v == null) { return def; }
+    if (ofs_str_len(v) == 0) { return def; }
+    forge n = atoi(v) & 4294967295;
+    if (n <= 0) { return def; }
+    return n;
+}
+
+// O arquivo existe? (GetFileAttributesA; 0xFFFFFFFF = nao existe)
+vein _oal_win_exists(path: obsidian) -> bool {
+    abyss {
+        if (path == null || ofs_str_len(path) == 0) { return false; }
+        win32win._load();
+        forge f = win32win._fn(win32win._k32, "GetFileAttributesA");
+        if (f == 0) { return false; }
+        return (win32win._c1(f, path as stone) & 4294967295) != 4294967295;
+    }
+}
+
+// Fonte: OAL_FONT/OAL_FONT_BOLD (se existir), senao a primeira candidata que existe, senao ""
+vein _oal_win_font(env: obsidian, a: obsidian, b: obsidian, c: obsidian, d: obsidian) -> obsidian {
+    forge e = getenv(env);
+    if (_oal_win_exists(e)) { return e; }
+    if (_oal_win_exists(a)) { return a; }
+    if (_oal_win_exists(b)) { return b; }
+    if (_oal_win_exists(c)) { return c; }
+    if (_oal_win_exists(d)) { return d; }
+    return "";
+}
+
+namespace oal_windows {
+    vein run(title: obsidian) -> void {
+        forge sc = _oal_env_num("OAL_SCALE", 100);
+        forge w = (412 * sc) / 100;
+        forge h = (868 * sc) / 100;
+        if (_oal_env_num("OAL_LANDSCAPE", 0) == 1) {
+            forge t = w;
+            w = h;
+            h = t;
+        }
+        if (!ofswin.open(title + " (OAL desktop)", w, h)) {
+            echo("oal_windows: nao abriu a janela (Win32 indisponivel)");
+            return;
+        }
+        // DPI da tela (X11: Xft.dpi; Windows: GetDpiForWindow; OFS_DPI forca): a janela passa a
+        // ter o tamanho fisico certo e o app desenha na densidade certa (texto nitido, sem ampliar)
+        forge kd = (ofswin.dpi() * 100) / 96;
+        if (kd < 50) { kd = 100; }
+        if (kd != 100) {
+            ofswin.close();
+            ofswin.open(title + " (OAL desktop)", (w * kd) / 100, (h * kd) / 100);
+        }
+        // Wayland: escala HiDPI por buffer_scale (canvas = tamanho logico x escala)
+        forge s = ofswin.scale();
+        if (s < 1) { s = 1; }
+        oal.set_density((160 * sc * kd * s) / 10000);
+        // Segoe UI (Windows 7+), senao Arial, senao Tahoma; no wine, a Tahoma que ele traz
+        forge f_reg = _oal_win_font("OAL_FONT", "C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf", "C:\\Windows\\Fonts\\tahoma.ttf", "Z:\\opt\\wine-staging\\share\\wine\\fonts\\tahoma.ttf");
+        forge f_bold = _oal_win_font("OAL_FONT_BOLD", "C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\arialbd.ttf", "C:\\Windows\\Fonts\\tahomabd.ttf", "Z:\\opt\\wine-staging\\share\\wine\\fonts\\tahomabd.ttf");
+        if (ofs_str_len(f_reg) == 0) {
+            echo("oal_windows: nenhuma fonte encontrada (Segoe UI, Arial, Tahoma); defina OAL_FONT=<arquivo.ttf>");
+            return;
+        }
+        if (ofs_str_len(f_bold) == 0) { f_bold = f_reg; }
+        oal.start(f_reg, f_bold, f_reg);
+        oal.resize(ofswin.width() * s, ofswin.height() * s);
+        forge shot = getenv("OAL_SHOT");
+        if (shot != null && ofs_str_len(shot) > 0) {
+            // em testes: mostra qual backend abriu (ver ofs/tests/wayland/)
+            echo("oal_windows: backend=" + ofswin.backend());
+        }
+        forge shot_frames = 0;
+        while (ofswin.is_open() && !_oal_win_quit) {
+            // a escala do Wayland pode mudar com a janela aberta (outro monitor)
+            forge s2 = ofswin.scale();
+            if (s2 >= 1 && s2 != s) {
+                s = s2;
+                oal.set_density((160 * sc * kd * s) / 10000);
+                oal.resize(ofswin.width() * s, ofswin.height() * s);
+                oal.redraw();
+            }
+            // relogio da OAL a cada volta: expira o aviso (toast) e conta o toque longo
+            oal.frame(oal._clock_ms());
+            forge ev = ofswin.poll();
+            while (ev != 0) {
+                if (ev == ofswin.EV_CLOSE) { _oal_win_quit = true; }
+                if (ev == ofswin.EV_RESIZE || ev == ofswin.EV_EXPOSE) {
+                    oal.resize(ofswin.width() * s, ofswin.height() * s);
+                    oal.redraw();
+                }
+                if (ev == ofswin.EV_MOUSE_DOWN || ev == ofswin.EV_MOUSE_UP) { oal.set_mods(ofswin.ev_mods); }
+                if (ev == ofswin.EV_MOUSE_DOWN && ofswin.ev_button == 1) { oal.touch_down(ofswin.ev_x * s, ofswin.ev_y * s); }
+                if (ev == ofswin.EV_MOUSE_MOVE) { oal.touch_move(ofswin.ev_x * s, ofswin.ev_y * s); }
+                if (ev == ofswin.EV_MOUSE_UP && ofswin.ev_button == 1) { oal.touch_up(ofswin.ev_x * s, ofswin.ev_y * s); }
+                if (ev == ofswin.EV_WHEEL) { oal.wheel(ofswin.ev_button * oal.dp(48)); }
+                if (ev == ofswin.EV_KEY) {
+                    forge k = ofswin.ev_key;
+                    // a OAL consome a tecla (atalhos, menus, tabela, editor, campo com foco); senao, voltar/girar
+                    if (!oal.key_event(k, ofswin.ev_mods, ofswin.ev_text)) {
+                        if (k == 65307 || k == 65288) { oal.on_back(); }
+                        if (k == 114 || k == 82 || k == 65471) {
+                            // gira: troca largura e altura da janela (tamanho de janela = canvas / escala)
+                            forge nw = oal.height / s;
+                            forge nh = oal.width / s;
+                            ofswin.close();
+                            ofswin.open(title + " (OAL desktop)", nw, nh);
+                            oal.resize(ofswin.width() * s, ofswin.height() * s);
+                        }
+                    }
+                }
+                if (ev == ofswin.EV_DROP) { oal.drop_file(ofswin.ev_text); }
+                ev = ofswin.poll();
+            }
+            // com OAL_SHOT, pede quadro sempre: o 2o quadro nao pode depender de um WM_PAINT
+            if (shot != null && ofs_str_len(shot) > 0) { _oal_win_frame_req = true; }
+            if (oal.render() || _oal_win_frame_req) {
+                _oal_win_frame_req = false;
+                forge cv: Canvas;
+                cv.width = oal.width;
+                cv.height = oal.height;
+                cv.buffer = oal.pixels;
+                ofswin.present(cv);
+                shot_frames++;
+            }
+            if (shot != null && ofs_str_len(shot) > 0 && shot_frames >= 2) {
+                forge cv2: Canvas;
+                cv2.width = oal.width;
+                cv2.height = oal.height;
+                cv2.buffer = oal.pixels;
+                canvas.save_ppm(cv2, shot);
+                _oal_win_quit = true;
+            }
+            ofswin.sleep_ms(8);
+        }
+        ofswin.close();
+    }
+}

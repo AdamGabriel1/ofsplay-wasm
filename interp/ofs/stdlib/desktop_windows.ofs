@@ -1,0 +1,328 @@
+// OFS Standard Library — desktop (Windows): Win32 clipboard, dialogs e shell
+// Carrega user32.dll, comdlg32.dll e shell32.dll via LoadLibraryA/GetProcAddress.
+
+claim rift, abyss
+
+extern vein LoadLibraryA(name: obsidian) -> stone
+extern vein GetProcAddress(mod: stone, name: obsidian) -> stone
+extern vein GlobalAlloc(flags: u32, bytes: stone) -> *stone
+extern vein GlobalLock(h: *stone) -> *stone
+extern vein GlobalUnlock(h: *stone) -> i32
+extern vein GlobalFree(h: *stone) -> *stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein memset(dst: *stone, ch: i32, size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+
+namespace desktop {
+    forge _u32: stone = 0;
+    forge _dlg: stone = 0;
+    forge _sh32: stone = 0;
+    forge _k32: stone = 0;
+
+    abyss vein _ensure() -> void {
+        if (_u32 == 0) { _u32 = LoadLibraryA("user32.dll"); }
+        if (_dlg == 0) { _dlg = LoadLibraryA("comdlg32.dll"); }
+        if (_sh32 == 0) { _sh32 = LoadLibraryA("shell32.dll"); }
+        if (_k32 == 0) { _k32 = LoadLibraryA("kernel32.dll"); }
+    }
+
+    // UTF-8 -> UTF-16 (buffer novo, com o zero final); null se falhar
+    vein _w(s: obsidian) -> *stone {
+        abyss {
+            _ensure();
+            if (_k32 == 0) { return null; }
+            forge p = GetProcAddress(_k32, "MultiByteToWideChar");
+            if (p == 0) { return null; }
+            forge f = p as vein(u32, u32, *stone, i32, *stone, i32) -> i32;
+            forge n = f(65001 as u32, 0 as u32, (s as stone) as *stone, -1 as i32, null, 0 as i32) as stone;
+            if (n <= 0) { return null; }
+            forge buf: *stone = ofs_alloc(n * 2 + 2);
+            f(65001 as u32, 0 as u32, (s as stone) as *stone, -1 as i32, buf, n as i32);
+            return buf;
+        }
+    }
+
+    // UTF-16 (terminado em zero) -> UTF-8
+    vein _u8(w: *stone) -> obsidian {
+        abyss {
+            _ensure();
+            if (_k32 == 0 || w == null) { return ""; }
+            forge p = GetProcAddress(_k32, "WideCharToMultiByte");
+            if (p == 0) { return ""; }
+            forge f = p as vein(u32, u32, *stone, i32, *stone, i32, *stone, *stone) -> i32;
+            forge n = f(65001 as u32, 0 as u32, w, -1 as i32, null, 0 as i32, null, null) as stone;
+            if (n <= 1) { return ""; }
+            forge buf: *stone = ofs_alloc(n + 1);
+            f(65001 as u32, 0 as u32, w, -1 as i32, buf, n as i32, null, null);
+            return (buf as stone) as obsidian;
+        }
+    }
+
+    // Area de transferencia em CF_UNICODETEXT (13): texto UTF-8 com acentos dos dois lados
+    vein clipboard_set(text: obsidian) -> bool {
+        abyss {
+            _ensure();
+            if (_u32 == 0) { return false; }
+            forge p_open = GetProcAddress(_u32, "OpenClipboard");
+            forge p_empty = GetProcAddress(_u32, "EmptyClipboard");
+            forge p_set = GetProcAddress(_u32, "SetClipboardData");
+            forge p_close = GetProcAddress(_u32, "CloseClipboard");
+            if (p_open == 0 || p_empty == 0 || p_set == 0 || p_close == 0) { return false; }
+            forge f_open = p_open as vein(*stone) -> i32;
+            forge f_empty = p_empty as vein() -> i32;
+            forge f_set = p_set as vein(u32, *stone) -> *stone;
+            forge f_close = p_close as vein() -> i32;
+            forge w = _w(text);
+            if (w == null) { return false; }
+            // tamanho em bytes do UTF-16 com o zero final
+            forge nb = 0;
+            while ((*(((w as stone) + nb) as *u16)) as stone != 0) { nb = nb + 2; }
+            nb = nb + 2;
+            if (f_open(null) == (0 as i32)) { ofs_free(w); return false; }
+            f_empty();
+            // GMEM_MOVEABLE = 2
+            forge h = GlobalAlloc(2 as u32, nb);
+            if (h == null) { f_close(); ofs_free(w); return false; }
+            forge lp = GlobalLock(h);
+            if (lp != null) {
+                memcpy(lp, w, nb);
+                GlobalUnlock(h);
+            }
+            ofs_free(w);
+            forge res = f_set(13 as u32, h);
+            f_close();
+            if (res == null) { GlobalFree(h); return false; }
+            return true;
+        }
+    }
+
+    vein clipboard_get() -> obsidian {
+        abyss {
+            _ensure();
+            if (_u32 == 0) { return ""; }
+            forge p_open = GetProcAddress(_u32, "OpenClipboard");
+            forge p_get = GetProcAddress(_u32, "GetClipboardData");
+            forge p_close = GetProcAddress(_u32, "CloseClipboard");
+            if (p_open == 0 || p_get == 0 || p_close == 0) { return ""; }
+            forge f_open = p_open as vein(*stone) -> i32;
+            forge f_get = p_get as vein(u32) -> *stone;
+            forge f_close = p_close as vein() -> i32;
+            if (f_open(null) == (0 as i32)) { return ""; }
+            forge h = f_get(13 as u32);
+            if (h == null) { f_close(); return ""; }
+            forge lp = GlobalLock(h);
+            forge out = "";
+            if (lp != null) {
+                out = _u8(lp);
+                GlobalUnlock(h);
+            }
+            f_close();
+            return out;
+        }
+    }
+
+    // copia o UTF-16 de `s` (sem o zero) para buf a partir do byte `pos`; devolve o novo pos
+    vein _wput(buf: *stone, pos: stone, s: obsidian, cap: stone) -> stone {
+        abyss {
+            forge w = _w(s);
+            if (w == null) { return pos; }
+            forge k = 0;
+            forge p = pos;
+            while (p + 2 < cap && (*(((w as stone) + k) as *u16)) as stone != 0) {
+                *(((buf as stone) + p) as *u16) = *(((w as stone) + k) as *u16);
+                k = k + 2;
+                p = p + 2;
+            }
+            ofs_free(w);
+            return p;
+        }
+    }
+
+    // filtro no formato do zenity ("*.ofs *.oal" ou "Textos | *.txt *.md") -> lista do
+    // OPENFILENAMEW ("descricao\0*.ofs;*.oal\0Todos os arquivos\0*.*\0\0"); null sem filtro
+    vein _filtro_w(filter: obsidian) -> *stone {
+        abyss {
+            if (ofs_str_len(filter) == 0) { return null; }
+            forge desc = filter;
+            forge pats = filter;
+            forge n = ofs_str_len(filter);
+            forge i = 0;
+            while (i < n) {
+                if (ofs_str_char_at(filter, i) == 124) {
+                    desc = _trim(ofs_str_substr(filter, 0, i));
+                    pats = _trim(ofs_str_substr(filter, i + 1, n - i - 1));
+                    break;
+                }
+                i++;
+            }
+            // padroes separados por espaco viram separados por ponto e virgula
+            forge pj = "";
+            forge m = ofs_str_len(pats);
+            forge j = 0;
+            forge ant = 32;
+            while (j < m) {
+                forge c = ofs_str_char_at(pats, j);
+                if (c == 32) {
+                    if (ant != 32) { pj = pj + ";"; }
+                } else {
+                    pj = pj + ofs_str_substr(pats, j, 1);
+                }
+                ant = c;
+                j++;
+            }
+            if (ofs_str_len(pj) > 0 && ofs_str_char_at(pj, ofs_str_len(pj) - 1) == 59) { pj = ofs_str_substr(pj, 0, ofs_str_len(pj) - 1); }
+            forge cap = 4096;
+            forge buf: *stone = ofs_alloc(cap);
+            memset(buf, 0, cap);
+            forge p = _wput(buf, 0, desc, cap - 16) + 2;
+            p = _wput(buf, p, pj, cap - 16) + 2;
+            p = _wput(buf, p, "Todos os arquivos", cap - 16) + 2;
+            p = _wput(buf, p, "*.*", cap - 16) + 2;
+            return buf;
+        }
+    }
+
+    vein _trim(s: obsidian) -> obsidian {
+        forge a = 0;
+        forge b = ofs_str_len(s);
+        while (a < b && ofs_str_char_at(s, a) == 32) { a++; }
+        while (b > a && ofs_str_char_at(s, b - 1) == 32) { b--; }
+        return ofs_str_substr(s, a, b - a);
+    }
+
+    // GetOpenFileNameW / GetSaveFileNameW. `nome` (so no salvar) e o nome sugerido; `filtro`
+    // (so no abrir) no formato do zenity.
+    vein _ofn(title: obsidian, save_mode: bool, nome: obsidian) -> obsidian {
+        return _ofn_f(title, save_mode, nome, "");
+    }
+
+    vein _ofn_f(title: obsidian, save_mode: bool, nome: obsidian, filtro: obsidian) -> obsidian {
+        abyss {
+            _ensure();
+            if (_dlg == 0) { return ""; }
+            forge pname = "GetOpenFileNameW";
+            if (save_mode) { pname = "GetSaveFileNameW"; }
+            forge p_fn = GetProcAddress(_dlg, pname);
+            if (p_fn == 0) { return ""; }
+            // OPENFILENAMEW (152 bytes Win64): lStructSize(+0), lpstrFile(+48), nMaxFile(+56, em
+            // caracteres), lpstrTitle(+88), Flags(+96)
+            forge ofn: *stone = ofs_alloc(160);
+            forge fbuf: *stone = ofs_alloc(8192);
+            memset(ofn, 0, 160);
+            memset(fbuf, 0, 8192);
+            if (save_mode && ofs_str_len(nome) > 0) {
+                forge wn = _w(nome);
+                if (wn != null) {
+                    forge k = 0;
+                    while (k < 8000 && (*(((wn as stone) + k) as *u16)) as stone != 0) {
+                        *(((fbuf as stone) + k) as *u16) = *(((wn as stone) + k) as *u16);
+                        k = k + 2;
+                    }
+                    ofs_free(wn);
+                }
+            }
+            forge wt = _w(title);
+            forge wf = _filtro_w(filtro);
+            *(ofn as *u32) = 152 as u32;
+            // lpstrFilter (+24) e nFilterIndex (+44, 1 = primeiro grupo)
+            if (wf != null) {
+                *(fault_step(ofn, 3)) = wf as stone;
+                *((ofn as stone + 44) as *u32) = 1 as u32;
+            }
+            *(fault_step(ofn, 6)) = fbuf as stone;
+            *((ofn as stone + 56) as *u32) = 4096 as u32;
+            *(fault_step(ofn, 11)) = wt as stone;
+            // OFN_PATHMUSTEXIST(0x800) | OFN_NOCHANGEDIR(0x8) | OFN_FILEMUSTEXIST(0x1000)/OVERWRITEPROMPT(0x2)
+            forge flg = 2056 + 4096;
+            if (save_mode) { flg = 2056 + 2; }
+            *((ofn as stone + 96) as *u32) = flg as u32;
+            forge f_fn = p_fn as vein(*stone) -> i32;
+            forge ok = f_fn(ofn);
+            ofs_free(ofn);
+            if (wt != null) { ofs_free(wt); }
+            if (wf != null) { ofs_free(wf); }
+            forge out = "";
+            if (ok != (0 as i32)) { out = _u8(fbuf); }
+            ofs_free(fbuf);
+            return out;
+        }
+    }
+
+    vein pick_file(title: obsidian = "Selecionar arquivo", filter: obsidian = "") -> obsidian {
+        return _ofn_f(title, false, "", filter);
+    }
+
+    // SHBrowseForFolderW + SHGetPathFromIDListW (shell32); "" se cancelado
+    vein pick_dir(title: obsidian = "Selecionar pasta") -> obsidian {
+        abyss {
+            _ensure();
+            if (_sh32 == 0) { return ""; }
+            forge p_br = GetProcAddress(_sh32, "SHBrowseForFolderW");
+            forge p_path = GetProcAddress(_sh32, "SHGetPathFromIDListW");
+            if (p_br == 0 || p_path == 0) { return ""; }
+            forge f_br = p_br as vein(*stone) -> *stone;
+            forge f_path = p_path as vein(*stone, *stone) -> i32;
+            // BROWSEINFOW (64 bytes Win64): hwndOwner(+0), pidlRoot(+8), pszDisplayName(+16),
+            // lpszTitle(+24), ulFlags(+32), lpfn(+40), lParam(+48), iImage(+56)
+            forge bi: *stone = ofs_alloc(64);
+            forge disp: *stone = ofs_alloc(1040);
+            memset(bi, 0, 64);
+            memset(disp, 0, 1040);
+            forge wt = _w(title);
+            *(fault_step(bi, 2)) = disp as stone;
+            *(fault_step(bi, 3)) = wt as stone;
+            // BIF_RETURNONLYFSDIRS = 1
+            *((bi as stone + 32) as *u32) = 1 as u32;
+            forge pidl = f_br(bi);
+            ofs_free(bi);
+            ofs_free(disp);
+            if (wt != null) { ofs_free(wt); }
+            if (pidl == null) { return ""; }
+            forge pbuf: *stone = ofs_alloc(2080);
+            memset(pbuf, 0, 2080);
+            forge out = "";
+            if (f_path(pidl, pbuf) != (0 as i32)) { out = _u8(pbuf); }
+            ofs_free(pbuf);
+            forge ole = LoadLibraryA("ole32.dll");
+            if (ole != 0) {
+                forge p_free = GetProcAddress(ole, "CoTaskMemFree");
+                if (p_free != 0) {
+                    forge f_free = p_free as vein(*stone) -> void;
+                    f_free(pidl);
+                }
+            }
+            return out;
+        }
+    }
+
+    // `nome`: nome sugerido no campo do arquivo (ex.: "traducao.txt")
+    vein save_file(title: obsidian = "Salvar arquivo", nome: obsidian = "") -> obsidian {
+        return _ofn(title, true, nome);
+    }
+
+    vein notify(title: obsidian, body: obsidian = "") -> bool {
+        abyss {
+            _ensure();
+            if (_u32 == 0) { return false; }
+            forge p_mb = GetProcAddress(_u32, "MessageBoxA");
+            if (p_mb == 0) { return false; }
+            forge f_mb = p_mb as vein(*stone, obsidian, obsidian, u32) -> i32;
+            f_mb(null, body, title, 64 as u32); // MB_ICONINFORMATION
+            return true;
+        }
+    }
+
+    vein open_url(url: obsidian) -> bool {
+        abyss {
+            _ensure();
+            if (_sh32 == 0) { return false; }
+            forge p_se = GetProcAddress(_sh32, "ShellExecuteA");
+            if (p_se == 0) { return false; }
+            forge f_se = p_se as vein(*stone, obsidian, obsidian, obsidian, obsidian, i32) -> stone;
+            forge r = f_se(null, "open", url, null, null, 1 as i32);
+            return r > 32;
+        }
+    }
+}

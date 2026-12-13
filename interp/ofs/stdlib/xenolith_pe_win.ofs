@@ -1,0 +1,109 @@
+claim abyss, quartz
+
+// xenolith_pe_win (roadmap secao 6, L0/L6 Windows): acha os modulos ja carregados no processo
+// pelo PEB (gs:[0x60] -> Ldr -> InLoadOrderModuleList), sem import table, e resolve exports
+// (com forwarders) pela biblioteca de PE ofs/stdlib/xenolith_pe.ofs. Escrito so para o
+// Windows x86-64 (o gs e o TEB desse alvo). Layout x64 (confirmado no ntdll do wine e nos
+// headers do Windows): PEB+0x18 = Ldr; Ldr+0x10 = InLoadOrderModuleList (cabeca);
+// entrada LDR_DATA_TABLE_ENTRY (no link InLoadOrderLinks, offset 0): DllBase +0x30,
+// BaseDllName UNICODE_STRING +0x58 (Length u16 em bytes, Buffer +0x60).
+//
+// Forwarders: `DLL.Func` (sem extensao) vira `DLL.dll` no PEB; se o modulo nao esta carregado
+// ou o nome e de api-set (`api-ms-win-*`, `ext-ms-*`), devolve 0 e quem chamou usa o
+// GetProcAddress do sistema (o resolver nao reimplementa o api-set).
+
+attach {F:xenolith_pe.ofs}
+
+// PEB do processo: o gs do TEB aponta para o TEB; o PEB esta em TEB+0x60.
+vein xpw_peb() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "mov %gs:0x60, %rax" } -> r "={rax}"
+    }
+    return r;
+}
+
+// Le 8 bytes (ponteiro ou inteiro de 64 bits) no endereco a.
+vein xpw_u64(a: stone) -> stone {
+    fracture {
+        forge p: *stone = a as *stone;
+        return (*p);
+    }
+    return 0;
+}
+
+// Base do modulo cujo BaseDllName e `nome` (ASCII, sem diferenciar maiusculas), ou 0.
+vein xpw_modulo(nome: obsidian) -> stone {
+    forge peb = xpw_peb();
+    if (peb == 0) { return 0; }
+    forge ldr = xpw_u64(peb + 24);
+    if (ldr == 0) { return 0; }
+    forge cabeca = ldr + 16;
+    forge no = xpw_u64(cabeca);
+    forge n = ofs_str_len(nome);
+    forge guarda = 0;
+    while (no != cabeca && guarda < 4096) {
+        guarda++;
+        forge bytes = xpe_u16(no + 88);
+        forge buf = xpw_u64(no + 96);
+        if (bytes == 2 * n && buf != 0) {
+            forge i = 0;
+            forge igual = true;
+            while (i < n) {
+                forge c = xpe_u16(buf + 2 * i);
+                forge d = ofs_str_char_at(nome, i);
+                if (c >= 65 && c <= 90) { c = c + 32; }
+                if (d >= 65 && d <= 90) { d = d + 32; }
+                if (c != d) {
+                    igual = false;
+                    i = n;
+                }
+                i++;
+            }
+            if (igual) { return xpw_u64(no + 48); }
+        }
+        no = xpw_u64(no);
+    }
+    return 0;
+}
+
+// Endereco de `nome` no modulo `base` (0 se nao existe). Forwarder: segue para o modulo
+// de destino (ate 4 saltos). Ordinais em forwarder ("DLL.#12") nao sao seguidos: devolve 0.
+vein xpw_resolve(base: stone, nome: obsidian) -> stone {
+    return xpw_resolve_n(base, nome, 0);
+}
+
+vein xpw_resolve_n(base: stone, nome: obsidian, salto: stone) -> stone {
+    if (base == 0 || salto > 4) { return 0; }
+    forge addr = xpe_export_addr(base, nome);
+    if (addr == 0) { return 0; }
+    if (!xpe_e_forwarder(base, addr)) { return addr; }
+    forge fw = xpe_forwarder(base, addr);
+    forge ponto = xpw_ponto(fw);
+    if (ponto < 0) { return 0; }
+    forge dll = ofs_str_substr(fw, 0, ponto) + ".dll";
+    forge func = ofs_str_substr(fw, ponto + 1, ofs_str_len(fw) - ponto - 1);
+    if (ofs_str_len(func) == 0 || ofs_str_char_at(func, 0) == 35) { return 0; }
+    forge alvo = xpw_modulo(dll);
+    return xpw_resolve_n(alvo, func, salto + 1);
+}
+
+// Posicao do primeiro ponto de um texto, ou -1.
+vein xpw_ponto(s: obsidian) -> stone {
+    forge i = 0;
+    while (i < ofs_str_len(s)) {
+        if (ofs_str_char_at(s, i) == 46) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+// Chama uma funcao da ABI Win64 com dois argumentos (rcx, rdx), com 32 bytes de espaco de
+// sombra e pilha alinhada em 16. Devolve rax. Para uma funcao de um argumento, passe b = 0.
+vein xpw_call2(fn: stone, a: stone, b: stone) -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "push %rbp\n\tmov %rsp, %rbp\n\tand $$-16, %rsp\n\tsub $$32, %rsp\n\tcall *%r8\n\tmov %rbp, %rsp\n\tpop %rbp" in "{r8}" fn in "{rcx}" a in "{rdx}" b melt "rcx" "rdx" "r8" "r9" "r10" "r11" "rax" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "memory" "cc" } -> r "={rax}"
+    }
+    return r;
+}

@@ -1,0 +1,453 @@
+claim rift
+
+// xenolith nativo (X2, parte 2): camada de sistema do Windows, pela API Win32
+// (kernel32). Mesma interface de xen_sys.ofs (Linux e macOS), para o mesmo
+// xen_open/xen_read/xen_write/xen_close/xen_seek/xen_size/xen_now_ns/xen_time/
+// xen_sleep_ns. Diferenca: o descritor e um HANDLE (guardado como stone). Erros
+// viram -1 (INVALID_HANDLE_VALUE e -1 tambem).
+// Os parametros de saida (DWORD, LARGE_INTEGER, FILETIME) usam um bloco de 16
+// bytes do xen_alloc, lido e liberado logo depois.
+
+rift vein _xs_CreateFileA(name: obsidian, access: i32, share: i32, sa: *stone, disp: i32, flags: i32, tmpl: *stone) -> *stone bind "CreateFileA" abi c
+rift vein _xs_ReadFile(h: *stone, buf: *stone, n: i32, got: *stone, ov: *stone) -> i32 bind "ReadFile" abi c
+rift vein _xs_WriteFile(h: *stone, buf: *stone, n: i32, put: *stone, ov: *stone) -> i32 bind "WriteFile" abi c
+rift vein _xs_CloseHandle(h: *stone) -> i32 bind "CloseHandle" abi c
+// Assinaturas iguais as de net_windows.ofs (o compilador confere um mesmo
+// simbolo C). Retornos int chegam como stone: _xs_i32 normaliza (0xFFFFFFFF
+// vira -1), e quem testa sucesso compara com zero.
+rift vein _xs_WSAStartup(ver: stone, data: *stone) -> stone bind "WSAStartup" abi c
+rift vein _xs_socket(af: stone, type: stone, proto: stone) -> stone bind "socket" abi c
+rift vein _xs_bind(sk: stone, sa: *stone, len: stone) -> stone bind "bind" abi c
+rift vein _xs_connect(sk: stone, sa: *stone, len: stone) -> stone bind "connect" abi c
+rift vein _xs_listen(sk: stone, backlog: stone) -> stone bind "listen" abi c
+rift vein _xs_accept(sk: stone, addr: *stone, len: *stone) -> stone bind "accept" abi c
+rift vein _xs_send(sk: stone, buf: obsidian, n: stone, flags: stone) -> stone bind "send" abi c
+rift vein _xs_recv(sk: stone, buf: obsidian, n: stone, flags: stone) -> stone bind "recv" abi c
+rift vein _xs_closesocket(sk: stone) -> stone bind "closesocket" abi c
+rift vein _xs_getaddrinfo(node: obsidian, service: obsidian, hints: *stone, res: *stone) -> stone bind "getaddrinfo" abi c
+rift vein _xs_freeaddrinfo(res: *stone) -> void bind "freeaddrinfo" abi c
+rift vein _xs_getsockname(fd: stone, addr: *stone, len: *stone) -> stone bind "getsockname" abi c
+rift vein _xs_setsockopt(sk: stone, level: stone, name: stone, val: *stone, len: stone) -> stone bind "setsockopt" abi c
+rift vein _xs_CreateThread(sa: *stone, stack: stone, start: stone, arg: stone, flags: i32, tid: *stone) -> *stone bind "CreateThread" abi c
+rift vein _xs_WaitForSingleObject(h: *stone, ms: u32) -> i32 bind "WaitForSingleObject" abi c
+rift vein _xs_InitializeCriticalSection(cs: *stone) -> void bind "InitializeCriticalSection" abi c
+rift vein _xs_EnterCriticalSection(cs: *stone) -> void bind "EnterCriticalSection" abi c
+rift vein _xs_LeaveCriticalSection(cs: *stone) -> void bind "LeaveCriticalSection" abi c
+rift vein _xs_DeleteCriticalSection(cs: *stone) -> void bind "DeleteCriticalSection" abi c
+rift vein _xs_SetFilePointerEx(h: *stone, dist: stone, pos: *stone, method: i32) -> i32 bind "SetFilePointerEx" abi c
+rift vein _xs_GetFileSizeEx(h: *stone, size: *stone) -> i32 bind "GetFileSizeEx" abi c
+rift vein _xs_QueryPerformanceCounter(count: *stone) -> i32 bind "QueryPerformanceCounter" abi c
+rift vein _xs_QueryPerformanceFrequency(freq: *stone) -> i32 bind "QueryPerformanceFrequency" abi c
+rift vein _xs_GetSystemTimeAsFileTime(ft: *stone) -> void bind "GetSystemTimeAsFileTime" abi c
+rift vein _xs_Sleep(ms: u32) -> void bind "Sleep" abi c
+
+// GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000; compartilhamento de
+// leitura e escrita = 3; OPEN_EXISTING = 3; CREATE_ALWAYS = 2;
+// FILE_ATTRIBUTE_NORMAL = 0x80.
+vein xen_open(path: obsidian, mode: stone) -> stone {
+    forge h: *stone = null;
+    fracture {
+        if (mode == 1) {
+            h = _xs_CreateFileA(path, 1073741824 as i32, 3 as i32, null, 2 as i32, 128 as i32, null);
+        } else {
+            h = _xs_CreateFileA(path, -2147483648 as i32, 3 as i32, null, 3 as i32, 128 as i32, null);
+        }
+        return h as stone;
+    }
+    return -1;
+}
+
+// ReadFile: bytes lidos (0 no fim) ou -1.
+vein xen_read(fd: stone, buf: *stone, n: stone) -> stone {
+    forge out: stone = -1;
+    forge blk: *stone = xen_alloc(16);
+    fracture {
+        forge rc = _xs_ReadFile(fd as *stone, buf, n as i32, blk, null);
+        if (rc != 0) { out = (*(blk as *i32)) as stone; }
+    }
+    xen_free(blk);
+    return out;
+}
+
+// WriteFile: bytes escritos ou -1.
+vein xen_write(fd: stone, buf: *stone, n: stone) -> stone {
+    forge out: stone = -1;
+    forge blk: *stone = xen_alloc(16);
+    fracture {
+        forge rc = _xs_WriteFile(fd as *stone, buf, n as i32, blk, null);
+        if (rc != 0) { out = (*(blk as *i32)) as stone; }
+    }
+    xen_free(blk);
+    return out;
+}
+
+// CloseHandle: 0 ou -1.
+// Serve para arquivo e para socket: closesocket primeiro (em um HANDLE de
+// arquivo ele falha com WSAENOTSOCK, sem efeito), depois CloseHandle.
+vein xen_close(fd: stone) -> stone {
+    forge out: stone = -1;
+    fracture {
+        if (_xs_closesocket(fd) == 0) { return 0; }
+        if (_xs_CloseHandle(fd as *stone) != 0) { out = 0; }
+    }
+    return out;
+}
+
+// SetFilePointerEx: whence 0 = inicio, 1 = atual, 2 = fim (FILE_BEGIN/CURRENT/END
+// = 0/1/2 no Win32, os mesmos valores). Devolve a nova posicao, ou -1.
+vein xen_seek(fd: stone, off: stone, whence: stone) -> stone {
+    forge out: stone = -1;
+    forge blk: *stone = xen_alloc(16);
+    fracture {
+        if (_xs_SetFilePointerEx(fd as *stone, off, blk, whence as i32) != 0) {
+            out = *blk;
+        }
+    }
+    xen_free(blk);
+    return out;
+}
+
+// Tamanho em bytes do arquivo, ou -1 se nao abre.
+vein xen_size(path: obsidian) -> stone {
+    forge fd = xen_open(path, 0);
+    if (fd == -1) { return -1; }
+    forge out: stone = -1;
+    forge blk: *stone = xen_alloc(16);
+    fracture {
+        if (_xs_GetFileSizeEx(fd as *stone, blk) != 0) { out = *blk; }
+    }
+    xen_free(blk);
+    xen_close(fd);
+    return out;
+}
+
+// Relogio de alta resolucao em nanossegundos. count * 1e9 / freq sem estourar:
+// a parte inteira de count/freq vem antes, o resto (< freq) multiplica por 1e9.
+vein xen_now_ns() -> stone {
+    forge blk: *stone = xen_alloc(16);
+    forge cnt: stone = 0;
+    forge freq: stone = 0;
+    forge ok = false;
+    fracture {
+        if (_xs_QueryPerformanceCounter(blk) != 0) {
+            cnt = *blk;
+            ok = true;
+        }
+        if (_xs_QueryPerformanceFrequency(blk) != 0) {
+            freq = *blk;
+        }
+    }
+    xen_free(blk);
+    if (!ok || freq <= 0) { return -1; }
+    return (cnt / freq) * 1000000000 + ((cnt % freq) * 1000000000) / freq;
+}
+
+// Tempo real em segundos desde 1970: FILETIME (100 ns desde 1601) - 11644473600 s.
+vein xen_time() -> stone {
+    forge blk: *stone = xen_alloc(16);
+    forge ft: stone = 0;
+    fracture {
+        _xs_GetSystemTimeAsFileTime(blk);
+        ft = *blk;
+    }
+    xen_free(blk);
+    return ft / 10000000 - 11644473600;
+}
+
+// Relogio de parede em nanossegundos desde 1970 UTC. Segundos e a parte
+// fracionaria (100 ns) separados, para o FILETIME nao estourar 64 bits.
+vein xen_wall_ns() -> stone {
+    forge blk: *stone = xen_alloc(16);
+    forge ft: stone = 0;
+    fracture {
+        _xs_GetSystemTimeAsFileTime(blk);
+        ft = *blk;
+    }
+    xen_free(blk);
+    return (ft / 10000000 - 11644473600) * 1000000000 + (ft % 10000000) * 100;
+}
+
+// Dorme ns nanossegundos, arredondado para cima em milissegundos.
+vein xen_sleep_ns(ns: stone) -> void {
+    if (ns <= 0) { return; }
+    forge ms = (ns + 999999) / 1000000;
+    while (ms > 4000000000) {
+        _xs_Sleep(4000000000 as u32);
+        ms = ms - 4000000000;
+    }
+    if (ms > 0) { _xs_Sleep(ms as u32); }
+}
+
+
+// stone -> ponteiro (o `as` de ponteiro so vale dentro de fracture)
+vein _xs_ptr(x: stone) -> *stone {
+    forge p: *stone = null;
+    fracture { p = x as *stone; }
+    return p;
+}
+
+// ---- X2, parte 3: rede (Winsock, IPv4 e IPv6) e threads (Win32) ---------------
+// Mesma interface de xen_sys.ofs. O WSAStartup roda uma vez, na primeira
+// xen_socket. O endereco usa o mesmo sockaddr_in do Linux (sem sin_len).
+// Nome: literal ("a.b.c.d", "::1") ou nome ("localhost"), pelo getaddrinfo (AF_UNSPEC
+// nas funcoes _host, na familia do socket em xen_connect e xen_bind), como em xen_sys.ofs.
+
+forge _xs_wsa_done: stone = 0;
+
+// 0xFFFFFFFF (um -1 de C int lido como stone) vira -1
+vein _xs_i32(x: stone) -> stone {
+    if (x == 4294967295) { return -1; }
+    return x;
+}
+
+// zero (sucesso) vira 0; qualquer outro valor vira -1
+vein _xs_ok(x: stone) -> stone {
+    if (x == 0) { return 0; }
+    return -1;
+}
+
+vein _xs_wsa_init() -> void {
+    if (_xs_wsa_done != 0) { return; }
+    forge data: *stone = xen_alloc(512);
+    _xs_WSAStartup(514, data);
+    xen_free(data);
+    _xs_wsa_done = 1;
+}
+
+vein xen_socket(domain: stone, type: stone, proto: stone) -> stone {
+    _xs_wsa_init();
+    return _xs_i32(_xs_socket(domain, type, proto));
+}
+
+// Enderecos (IPv4 e IPv6) pelo getaddrinfo, AF_UNSPEC quando o host pede.
+// Campos do struct addrinfo, por deslocamento: ai_family +4 (int), ai_socktype +8,
+// ai_protocol +12, ai_addrlen +16 (4 bytes lidos), ai_addr +24 e ai_next +40. No
+// bionic e no macOS, ai_addr fica em +32 (o +24 e ai_canonname, nulo sem
+// AI_CANONNAME): por isso +24 e, se nulo, +32.
+
+// Resolve host:port (SOCK_STREAM) para a familia `fam` (0 = qualquer). Devolve a
+// cabeca da lista (liberar com _xs_ai_free), ou 0 se nao resolver.
+vein _xs_ai_get(host: obsidian, port: stone, fam: stone) -> stone {
+    _xs_wsa_init();
+    forge hints: *stone = xen_alloc(48);
+    forge res: *stone = xen_alloc(8);
+    forge rb: stone = 0;
+    fracture {
+        *hints = fam * 4294967296;   // ai_flags = 0 e ai_family = fam (em +4)
+        *(((hints as stone) + 8) as *stone) = 1;   // ai_socktype = SOCK_STREAM
+        *(((hints as stone) + 16) as *stone) = 0;
+        *(((hints as stone) + 24) as *stone) = 0;
+        *(((hints as stone) + 32) as *stone) = 0;
+        *(((hints as stone) + 40) as *stone) = 0;
+        *res = 0;
+    }
+    forge rc = _xs_getaddrinfo(host, ofs_stone_to_obsidian(port), hints, res);
+    fracture { rb = *res; }
+    xen_free(hints);
+    xen_free(res);
+    if (rc != 0) { return 0; }
+    return rb;
+}
+
+vein _xs_ai_free(rb: stone) -> void {
+    _xs_freeaddrinfo(_xs_ptr(rb));
+}
+
+// inteiro de 4 bytes do addrinfo no deslocamento `off`
+vein _xs_ai_i32(p: stone, off: stone) -> stone {
+    forge v: stone = 0;
+    fracture { v = (*((p + off) as *i32)) as stone; }
+    return v;
+}
+
+// ponteiro (8 bytes) do addrinfo no deslocamento `off`
+vein _xs_ai_ptr(p: stone, off: stone) -> stone {
+    forge v: stone = 0;
+    fracture { v = *((p + off) as *stone); }
+    return v;
+}
+
+// Familia (sa_family, 2 bytes) do socket fd pelo getsockname. No Linux, um socket
+// sem endereco ja devolve a familia; no Windows o getsockname falha (WSAEINVAL) e
+// vale -1 (quem chama usa familia 0). -1 se falhar.
+vein _xs_fd_family(fd: stone) -> stone {
+    forge buf: *stone = xen_alloc(128);
+    forge lenbuf: *stone = xen_alloc(8);
+    fracture { *lenbuf = 128; }
+    forge rc = _xs_getsockname(fd, buf, lenbuf);
+    forge fam: stone = -1;
+    if (_xs_ok(_xs_i32(rc)) == 0) {
+        fracture { fam = (*buf) & 65535; }
+    }
+    xen_free(buf);
+    xen_free(lenbuf);
+    return fam;
+}
+
+// connect (op 0) ou bind (op 1) do fd num endereco da lista (um so, `ai`).
+// 0 se deu certo, ou -1.
+vein _xs_try_entry(fd: stone, ai: stone, op: stone) -> stone {
+    forge sa = _xs_ai_ptr(ai, 24);
+    if (sa == 0) { sa = _xs_ai_ptr(ai, 32); }
+    forge alen = _xs_ai_i32(ai, 16);
+    if (sa == 0 || alen <= 0) { return -1; }
+    forge rc: stone = 0;
+    if (op == 0) {
+        rc = _xs_connect(fd, _xs_ptr(sa), alen);
+    } else {
+        rc = _xs_bind(fd, _xs_ptr(sa), alen);
+    }
+    return _xs_ok(_xs_i32(rc));
+}
+
+// Tenta cada endereco da lista no MESMO fd (a familia ja bate: a lista foi
+// filtrada por ela), na ordem. 0 no primeiro que der certo, ou -1.
+vein _xs_try_list(fd: stone, rb: stone, op: stone) -> stone {
+    forge cur = rb;
+    while (cur != 0) {
+        if (_xs_try_entry(fd, cur, op) == 0) { return 0; }
+        cur = _xs_ai_ptr(cur, 40);
+    }
+    return -1;
+}
+
+// Entrada publica: connect e bind num fd ja criado. A familia vem do proprio fd
+// (getsockname), e a lista de enderecos e filtrada por ela: "127.0.0.1" num
+// socket IPv6 da erro, e "::1" num socket IPv4 tambem. 0, ou -1.
+vein xen_connect(fd: stone, host: obsidian, port: stone) -> stone {
+    // Winsock nao da a familia de um socket sem endereco (getsockname: WSAEINVAL):
+    // sem ela, a lista vai inteira (familia 0) e cada endereco que nao bate falha no connect/bind
+    forge fam = _xs_fd_family(fd);
+    if (fam < 0) { fam = 0; }
+    forge rb = _xs_ai_get(host, port, fam);
+    if (rb == 0) { return -1; }
+    forge rc = _xs_try_list(fd, rb, 0);
+    _xs_ai_free(rb);
+    return rc;
+}
+
+vein xen_bind(fd: stone, host: obsidian, port: stone) -> stone {
+    // Winsock nao da a familia de um socket sem endereco (getsockname: WSAEINVAL):
+    // sem ela, a lista vai inteira (familia 0) e cada endereco que nao bate falha no connect/bind
+    forge fam = _xs_fd_family(fd);
+    if (fam < 0) { fam = 0; }
+    forge rb = _xs_ai_get(host, port, fam);
+    if (rb == 0) { return -1; }
+    forge rc = _xs_try_list(fd, rb, 1);
+    _xs_ai_free(rb);
+    return rc;
+}
+
+// Conecta a host:port criando o socket: tenta os enderecos na ordem do
+// resolvedor (IPv6 e IPv4). Devolve o descritor conectado, ou -1.
+vein xen_connect_host(host: obsidian, port: stone) -> stone {
+    forge rb = _xs_ai_get(host, port, 0);
+    if (rb == 0) { return -1; }
+    forge out: stone = -1;
+    forge cur = rb;
+    while (cur != 0 && out < 0) {
+        forge fd = xen_socket(_xs_ai_i32(cur, 4), _xs_ai_i32(cur, 8), _xs_ai_i32(cur, 12));
+        if (fd >= 0) {
+            if (_xs_try_entry(fd, cur, 0) == 0) { out = fd; } else { xen_close(fd); }
+        }
+        cur = _xs_ai_ptr(cur, 40);
+    }
+    _xs_ai_free(rb);
+    return out;
+}
+
+// Escuta em host:port criando o socket (SO_REUSEADDR ligado, como em xen_reuse).
+// Tenta os enderecos na ordem do resolvedor. Devolve o descritor, ou -1.
+vein xen_listen_host(host: obsidian, port: stone, backlog: stone) -> stone {
+    forge rb = _xs_ai_get(host, port, 0);
+    if (rb == 0) { return -1; }
+    forge out: stone = -1;
+    forge cur = rb;
+    while (cur != 0 && out < 0) {
+        forge fd = xen_socket(_xs_ai_i32(cur, 4), _xs_ai_i32(cur, 8), _xs_ai_i32(cur, 12));
+        if (fd >= 0) {
+            xen_reuse(fd);
+            if (_xs_try_entry(fd, cur, 1) == 0 && xen_listen(fd, backlog) == 0) { out = fd; } else { xen_close(fd); }
+        }
+        cur = _xs_ai_ptr(cur, 40);
+    }
+    _xs_ai_free(rb);
+    return out;
+}
+
+// Escuta no socket fd com a fila `backlog`. 0, ou -1.
+// SOL_SOCKET = 0xffff e SO_REUSEADDR = 4 no Winsock.
+vein xen_reuse(fd: stone) -> stone {
+    forge v: *stone = xen_alloc(8);
+    fracture { *v = 1; }
+    forge rc = _xs_setsockopt(fd, 65535, 4, v, 4);
+    xen_free(v);
+    return _xs_ok(_xs_i32(rc));
+}
+
+vein xen_listen(fd: stone, backlog: stone) -> stone {
+    return _xs_ok(_xs_i32(_xs_listen(fd, backlog)));
+}
+
+vein xen_accept(fd: stone) -> stone {
+    return _xs_i32(_xs_accept(fd, null, null));
+}
+
+vein xen_send(fd: stone, buf: *stone, n: stone) -> stone {
+    forge t: obsidian = null;
+    fracture { t = buf as obsidian; }
+    return _xs_i32(_xs_send(fd, t, n, 0));
+}
+
+vein xen_recv(fd: stone, buf: *stone, n: stone) -> stone {
+    forge t: obsidian = null;
+    fracture { t = buf as obsidian; }
+    return _xs_i32(_xs_recv(fd, t, n, 0));
+}
+
+// Thread: CreateThread com a rotina (endereco de uma vein vein(stone) -> stone).
+// O identificador e o HANDLE; xen_thread_join espera e fecha o HANDLE.
+vein xen_thread_create(rotina: stone, arg: stone) -> stone {
+    __ofs_gen_mt_init();
+    forge h: *stone = null;
+    forge out: stone = -1;
+    fracture {
+        h = _xs_CreateThread(null, 0, rotina, arg, 0 as i32, null);
+        if (h != null) { out = h as stone; }
+    }
+    return out;
+}
+
+vein xen_thread_join(h: stone) -> stone {
+    if (h <= 0) { return -1; }
+    forge hp: *stone = null;
+    fracture { hp = h as *stone; }
+    if (_xs_WaitForSingleObject(hp, 4294967295 as u32) != 0) { return -1; }
+    _xs_CloseHandle(hp);
+    return 0;
+}
+
+vein xen_mutex_new() -> stone {
+    forge cs: *stone = xen_alloc(64);
+    _xs_InitializeCriticalSection(cs);
+    forge out: stone = 0;
+    fracture { out = cs as stone; }
+    return out;
+}
+
+vein xen_mutex_lock(m: stone) -> stone {
+    _xs_EnterCriticalSection(_xs_ptr(m));
+    return 0;
+}
+
+vein xen_mutex_unlock(m: stone) -> stone {
+    _xs_LeaveCriticalSection(_xs_ptr(m));
+    return 0;
+}
+
+vein xen_mutex_free(m: stone) -> stone {
+    if (m <= 0) { return -1; }
+    _xs_DeleteCriticalSection(_xs_ptr(m));
+    xen_free(_xs_ptr(m));
+    return 0;
+}

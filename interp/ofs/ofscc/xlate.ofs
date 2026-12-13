@@ -1,0 +1,2430 @@
+// OFS Compiler — xlate: `ofs translate arquivo.c` e `attach {xenolith:c:lib.c}` (X3)
+// Traduz C para OFS lendo o AST em JSON do clang (`-Xclang -ast-dump=json`) do
+// proprio arquivo .c, e os #define numericos (`-E -dD`). So o que esta no .c
+// vira codigo: declaracoes de cabecalhos viram `attach {xenolith:...}` (X1).
+// O que nao cabe no subconjunto (goto, union, varargs definidos pelo usuario,
+// macros de funcao, bitfields, VLA, ponteiro para struct...) vira comentario
+// `// xenolith: nao traduzido` e aviso; as funcoes que dependem dela tambem.
+// Subconjunto e limites: docs/TOOLS.md, secao `ofs translate`.
+// Mesmo cache do X1: ~/.cache/ofs/xenolith (OFS_XENOLITH_CACHE), chave com o
+// .c por tamanho/mtime, o clang, o alvo e a versao do tradutor (XT_VERSAO).
+
+// versao do tradutor: entra na chave do cache (mudou o tradutor, o cache some)
+vein xt_versao() -> obsidian {
+    return "xlate-1";
+}
+
+// ── Estado da traducao corrente ─────────────────────────────────────────
+forge _xt_out: Array<obsidian> = [];      // linhas da funcao/secao corrente
+forge _xt_pre: Array<obsidian> = [];      // linhas a emitir antes da instrucao corrente
+forge _xt_ind: stone = 0;                 // nivel de indentacao
+forge _xt_fail: obsidian = "";            // motivo do primeiro problema da funcao corrente
+forge _xt_fn_ptr: bool = false;           // a funcao corrente usa ponteiro (fracture vein)
+forge _xt_nohoist: stone = 0;             // >0: dentro de && || ou ?: (sem hoist)
+forge _xt_tmp: stone = 0;                 // contador de temporarios
+forge _xt_in_main: bool = false;          // traduzindo `core main` (return vira exit)
+forge _xt_brk: Array<obsidian> = [];      // pilha de alvos de break: "L" laco, "S" switch
+forge _xt_step: Array<obsidian> = [];     // passo do for (texto, "\n" entre linhas) por laco
+forge _xt_calls: Array<obsidian> = [];    // veins da TU chamadas pela funcao corrente
+forge _xt_src: obsidian = "";             // caminho do .c (a chave de "e do arquivo")
+forge _xt_last_file: obsidian = "";       // ultimo "file" visto no JSON (para os decls)
+
+// nomes de topo do .c
+forge _xt_defs: Array<obsidian> = [];     // veins da TU com corpo (traduzidas ou nao)
+forge _xt_bad: Array<obsidian> = [];      // veins da TU que nao foram traduzidas
+forge _xt_bad_why: Array<obsidian> = [];   // motivo de cada uma (mesma ordem)
+forge _xt_bad_line: Array<stone> = [];    // linha de cada uma no .c
+forge _xt_st_names: Array<obsidian> = []; // structs da TU (nome OFS)
+forge _xt_st_fields: Array<obsidian> = []; // campos: "nome:tipo;nome:tipo" por struct
+forge _xt_td_names: Array<obsidian> = []; // typedef de struct anonima: nome do typedef
+forge _xt_td_ofs: Array<obsidian> = [];   // ... e o nome OFS do struct
+forge _xt_attach: Array<obsidian> = [];   // specs de `attach {xenolith:...}` necessarias
+forge _xt_nfn_ok: stone = 0;
+forge _xt_nfn_bad: stone = 0;
+forge _xt_standalone: bool = true;        // false: attach (sem main, sem nomes em comentarios)
+
+// ── Acesso ao JSON (sobre o X1: xj_member, xj_elems, xj_str) ────────────
+vein xt_kind(n: obsidian) -> obsidian {
+    return xj_str(xj_member(n, "kind"));
+}
+
+vein xt_inner(n: obsidian) -> Array<obsidian> {
+    return xj_elems(xj_member(n, "inner"));
+}
+
+// filho i de um no (ou "" se nao houver)
+vein xt_child(n: obsidian, i: stone) -> obsidian {
+    forge ch = xt_inner(n);
+    if (i < 0 || i >= ofs_array_len(ch)) { return ""; }
+    forge c: obsidian = ofs_array_get(ch, i);
+    return c;
+}
+
+vein xt_nkids(n: obsidian) -> stone {
+    return ofs_array_len(xt_inner(n));
+}
+
+vein xt_qt(n: obsidian) -> obsidian {
+    return xj_str(xj_member(xj_member(n, "type"), "qualType"));
+}
+
+vein xt_dqt(n: obsidian) -> obsidian {
+    return xj_str(xj_member(xj_member(n, "type"), "desugaredQualType"));
+}
+
+// nome do no referenciado (DeclRefExpr, MemberExpr...), ou ""
+vein xt_refname(n: obsidian) -> obsidian {
+    return xj_str(xj_member(xj_member(n, "referencedDecl"), "name"));
+}
+
+vein xt_refkind(n: obsidian) -> obsidian {
+    return xj_str(xj_member(xj_member(n, "referencedDecl"), "kind"));
+}
+
+vein xt_refqt(n: obsidian) -> obsidian {
+    return xj_str(xj_member(xj_member(xj_member(n, "referencedDecl"), "type"), "qualType"));
+}
+
+// valor cru (sem aspas) de um campo: numero ou string ja sem as aspas
+vein xt_val(n: obsidian) -> obsidian {
+    forge r = xj_member(n, "value");
+    if (ofs_str_len(r) > 0 && ofs_str_char_at(r, 0) == 34) { return xj_str(r); }
+    return xj_trim(r);
+}
+
+vein xt_opcode(n: obsidian) -> obsidian {
+    return xj_str(xj_member(n, "opcode"));
+}
+
+vein xt_castkind(n: obsidian) -> obsidian {
+    return xj_str(xj_member(n, "castKind"));
+}
+
+// ── Falhas e avisos ─────────────────────────────────────────────────────
+vein xt_fail(motivo: obsidian) -> void {
+    if (ofs_str_len(_xt_fail) == 0) { _xt_fail = motivo; }
+}
+
+
+// ── Saida de linhas ─────────────────────────────────────────────────────
+vein xt_put(texto: obsidian) -> void {
+    forge pad = "";
+    forge i = 0;
+    while (i < _xt_ind) { pad = pad + "    "; i++; }
+    ofs_array_push(_xt_out, pad + texto);
+}
+
+// emite um texto com "\n" como varias linhas no nivel atual
+vein xt_put_multi(texto: obsidian) -> void {
+    forge n = ofs_str_len(texto);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(texto, i) == 10) {
+            if (i > start) { xt_put(ofs_str_substr(texto, start, i - start)); }
+            start = i + 1;
+        }
+        i++;
+    }
+}
+
+// linhas pendentes (hoist) saem antes da instrucao que as usa
+vein xt_flush_pre() -> void {
+    forge i = 0;
+    while (i < ofs_array_len(_xt_pre)) {
+        forge l: obsidian = ofs_array_get(_xt_pre, i);
+        xt_put(l);
+        i++;
+    }
+    _xt_pre = [];
+}
+
+vein xt_pre(linha: obsidian) -> void {
+    ofs_array_push(_xt_pre, linha);
+}
+
+vein xt_newtmp() -> obsidian {
+    _xt_tmp++;
+    return "xt_t" + ofs_stone_to_obsidian(_xt_tmp);
+}
+
+// ── Nomes ───────────────────────────────────────────────────────────────
+// nome C -> nome OFS: palavra reservada ou prefixo do compilador ganha `_c`
+vein xt_name(name: obsidian) -> obsidian {
+    if (xg_is_name(name)) { return name; }
+    return name + "_c";
+}
+
+// ── Tipos: C -> OFS (sobre xm_norm/xm_kw/xm_typedef do X1) ─────────────
+vein xt_is_struct(t: obsidian) -> bool {
+    forge i = 0;
+    while (i < ofs_array_len(_xt_st_names)) {
+        forge s: obsidian = ofs_array_get(_xt_st_names, i);
+        if (ofs_str_eq(s, t)) { return true; }
+        i++;
+    }
+    return false;
+}
+
+// nome OFS do struct de nome C `n` (sem a palavra struct), "" se nao e da TU
+vein xt_struct_of_tag(tag: obsidian) -> obsidian {
+    forge nome = xt_name(tag);
+    if (xt_is_struct(nome)) { return nome; }
+    return "";
+}
+
+// tipo OFS de um tipo C (qt: forma escrita; dq: desugarizada). "" = nao mapeia.
+// Ponteiro para struct da TU vira `*Nome` (o monolith do OFS, com `p.campo`);
+// ponteiro para struct de sistema (FILE, DIR) vira `*stone` opaco.
+vein xt_map(qt0: obsidian, dq0: obsidian) -> obsidian {
+    forge q = xm_norm(qt0);
+    forge d = xm_norm(dq0);
+    if (ofs_str_len(q) == 0) { q = d; }
+    if (ofs_str_len(d) == 0) { d = q; }
+    if (ofs_str_contains(q, "(") || ofs_str_contains(q, "[")) { return ""; }
+    if (ofs_str_len(q) > 0 && ofs_str_char_at(q, ofs_str_len(q) - 1) == 42) {
+        forge iq = xm_drop_star(q);
+        forge id = xm_drop_star(d);
+        if (ofs_str_len(id) == 0) { id = iq; }
+        if (xj_starts(iq, "struct ") || xj_starts(iq, "union ")) {
+            if (xj_starts(iq, "union ")) { return ""; }
+            forge tag = ofs_str_substr(iq, 7, ofs_str_len(iq) - 7);
+            forge sn = xt_struct_of_tag(tag);
+            if (ofs_str_len(sn) > 0) { return "*" + sn; }
+            return "*stone";
+        }
+        forge inner = xt_map(iq, id);
+        if (ofs_str_len(inner) == 0) { return ""; }
+        if (ofs_str_eq(inner, "void")) { return "*stone"; }
+        return "*" + inner;
+    }
+    if (xj_starts(q, "struct ")) {
+        forge tg = ofs_str_substr(q, 7, ofs_str_len(q) - 7);
+        return xt_struct_of_tag(tg);
+    }
+    if (xj_starts(q, "union ")) { return ""; }
+    if (xj_starts(q, "enum ")) { return "i32"; }
+    if (ofs_str_eq(q, "void")) { return "void"; }
+    if (ofs_str_eq(q, "char")) { return "i8"; }
+    if (ofs_str_eq(q, "_Bool") || ofs_str_eq(q, "bool")) { return "bool"; }
+    // typedef de struct anonima: o nome do typedef e o do struct
+    forge k = 0;
+    while (k < ofs_array_len(_xt_td_names)) {
+        forge tn: obsidian = ofs_array_get(_xt_td_names, k);
+        if (ofs_str_eq(tn, q)) {
+            forge to: obsidian = ofs_array_get(_xt_td_ofs, k);
+            return to;
+        }
+        k++;
+    }
+    forge t = xm_typedef(q);
+    if (ofs_str_len(t) > 0) { return t; }
+    t = xm_kw(q, false);
+    if (ofs_str_len(t) > 0) { return t; }
+    if (!ofs_str_eq(d, q) && ofs_str_len(d) > 0) { return xt_map(d, d); }
+    return "";
+}
+
+// tipo OFS de um no de expressao (o tipo que o clang deu a ele)
+vein xt_ctype(n: obsidian) -> obsidian {
+    return xt_map(xt_qt(n), xt_dqt(n));
+}
+
+// tamanho em bytes de um tipo OFS (0 = desconhecido)
+vein xt_ofs_size(t: obsidian) -> stone {
+    if (ofs_str_eq(t, "i8") || ofs_str_eq(t, "u8") || ofs_str_eq(t, "bool")) { return 1; }
+    if (ofs_str_eq(t, "i16") || ofs_str_eq(t, "u16")) { return 2; }
+    if (ofs_str_eq(t, "i32") || ofs_str_eq(t, "u32") || ofs_str_eq(t, "flux")) { return 4; }
+    if (ofs_str_eq(t, "stone") || ofs_str_eq(t, "u64") || ofs_str_eq(t, "crystal")) { return 8; }
+    if (ofs_str_len(t) > 0 && ofs_str_char_at(t, 0) == 42) { return 8; }
+    return 0;
+}
+
+// alinhamento de um tipo OFS no layout C (LP64): o proprio tamanho, ate 8
+vein xt_c_align(t: obsidian) -> stone {
+    if (xt_is_struct(t)) { return xt_c_struct_layout(t, true); }
+    forge sz = xt_ofs_size(t);
+    if (sz <= 0) { return 1; }
+    return sz;
+}
+
+// tamanho de um tipo OFS no layout C (LP64)
+vein xt_c_size(t: obsidian) -> stone {
+    if (xt_is_struct(t)) { return xt_c_struct_layout(t, false); }
+    return xt_ofs_size(t);
+}
+
+// layout C de um struct da TU: com campos alinhados, tamanho arredondado para o alinhamento
+vein xt_c_struct_layout(st: obsidian, want_align: bool) -> stone {
+    forge idx = 0;
+    while (idx < ofs_array_len(_xt_st_names)) {
+        forge nm: obsidian = ofs_array_get(_xt_st_names, idx);
+        if (ofs_str_eq(nm, st)) { break; }
+        idx++;
+    }
+    if (idx >= ofs_array_len(_xt_st_fields)) { return 1; }
+    forge fl: obsidian = ofs_array_get(_xt_st_fields, idx);
+    forge types = xt_fields_types(fl);
+    forge off: stone = 0;
+    forge maxal: stone = 1;
+    forge j = 0;
+    while (j < ofs_array_len(types)) {
+        forge ft: obsidian = ofs_array_get(types, j);
+        forge al = xt_c_align(ft);
+        forge fs = xt_c_size(ft);
+        if (al > maxal) { maxal = al; }
+        off = ((off + al - 1) / al) * al + fs;
+        j++;
+    }
+    if (want_align) { return maxal; }
+    return ((off + maxal - 1) / maxal) * maxal;
+}
+
+// usa o cabecalho (spec de `attach {xenolith:...}`) uma vez
+vein xt_need(spec: obsidian) -> void {
+    forge i = 0;
+    while (i < ofs_array_len(_xt_attach)) {
+        forge s: obsidian = ofs_array_get(_xt_attach, i);
+        if (ofs_str_eq(s, spec)) { return; }
+        i++;
+    }
+    ofs_array_push(_xt_attach, spec);
+}
+
+// ── Escapes: JSON -> texto, e texto -> literal OFS ──────────────────────
+vein xt_hex(v: stone) -> obsidian {
+    forge dig = "0123456789abcdef";
+    return ofs_str_substr(dig, v / 16, 1) + ofs_str_substr(dig, v % 16, 1);
+}
+
+// corpo de um literal OFS (sem aspas) a partir do texto JSON cru de uma string.
+// Os escapes ja saem no formato do OFS (\n, \t, \xHH); bytes UTF-8 passam como estao.
+vein xt_json_unescape(raw: obsidian) -> obsidian {
+    forge n = ofs_str_len(raw);
+    forge out = "";
+    forge i = 1;
+    while (i < n - 1) {
+        forge c = ofs_str_char_at(raw, i);
+        if (c == 92 && i + 1 < n - 1) {
+            forge e = ofs_str_char_at(raw, i + 1);
+            if (e == 110) { out = out + "\\n"; }
+            else if (e == 116) { out = out + "\\t"; }
+            else if (e == 114) { out = out + "\\r"; }
+            else if (e == 98) { out = out + "\\x08"; }
+            else if (e == 102) { out = out + "\\x0c"; }
+            else if (e == 34) { out = out + "\""; }
+            else if (e == 92) { out = out + "\\"; }
+            else if (e == 47) { out = out + "/"; }
+            else if (e == 117 && i + 5 < n) {
+                // \uXXXX: o clang so escapa controles (ASCII); o resto sai em UTF-8 cru
+                forge cp = xt_hex4(raw, i + 2);
+                if (cp >= 128) { xt_fail("escape \\u fora de ASCII nao suportado"); }
+                out = out + "\\x" + xt_hex(cp);
+                i = i + 6;
+                continue;
+            }
+            else { xt_fail("escape de string nao suportado"); }
+            i = i + 2;
+        } else {
+            if (c < 32) { out = out + "\\x" + xt_hex(c); }
+            else { out = out + ofs_str_substr(raw, i, 1); }
+            i++;
+        }
+    }
+    return out;
+}
+
+// 4 digitos hexadecimais a partir de `pos` no texto cru
+vein xt_hex4(raw: obsidian, pos: stone) -> stone {
+    forge v: stone = 0;
+    forge q = 0;
+    while (q < 4) {
+        forge h = ofs_str_char_at(raw, pos + q);
+        forge d = h - 48;
+        if (h >= 97) { d = h - 87; }
+        else if (h >= 65) { d = h - 55; }
+        v = v * 16 + d;
+        q++;
+    }
+    return v;
+}
+
+// literal OFS completo (com aspas) de uma string JSON crua
+vein xt_strbody(raw: obsidian) -> obsidian {
+    forge lit = xt_json_unescape(raw);
+    // o texto decodificado ainda traz as aspas do literal C: sai so o miolo
+    return "\"" + ofs_str_substr(lit, 1, ofs_str_len(lit) - 2) + "\"";
+}
+
+// filho i de um no, ou "" se for um no nulo (o clang escreve {} nos vazios)
+vein xt_opt(n: obsidian, i: stone) -> obsidian {
+    forge c = xt_child(n, i);
+    if (ofs_str_len(xt_kind(c)) == 0) { return ""; }
+    return c;
+}
+
+// ++ ou -- como passo de ponteiro (1 ou -1) e como sufixo de inteiro
+vein xt_delta(op: obsidian) -> obsidian {
+    if (ofs_str_eq(op, "++")) { return "1"; }
+    return "0 - 1";
+}
+
+vein xt_incsuf(op: obsidian) -> obsidian {
+    if (ofs_str_eq(op, "++")) { return "++;"; }
+    return "--;";
+}
+
+// indice de array como stone (fault_step recebe stone)
+vein xt_index_stone(n: obsidian) -> obsidian {
+    forge e = xt_expr(n);
+    if (ofs_str_eq(xt_ctype(xt_skip(n)), "stone")) { return e; }
+    return "(" + e + ") as stone";
+}
+
+// `&&` ou `||` como texto
+vein xt_andor(op: obsidian) -> obsidian {
+    if (ofs_str_eq(op, "&&")) { return " && "; }
+    return " || ";
+}
+
+// ── Expressoes ──────────────────────────────────────────────────────────
+// Pai com parenteses so quando o texto nao e um nome ou numero simples
+vein xt_atom(x: obsidian) -> obsidian {
+    forge n = ofs_str_len(x);
+    if (n == 0) { return "(0)"; }
+    forge i = 0;
+    while (i < n) {
+        forge c = ofs_str_char_at(x, i);
+        forge ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46;
+        if (!ok) { return "(" + x + ")"; }
+        i++;
+    }
+    return x;
+}
+
+// e um operando de comparacao/aritmetica? (so para decidir o `as`)
+vein xt_is_ptr(t: obsidian) -> bool {
+    return ofs_str_len(t) > 0 && ofs_str_char_at(t, 0) == 42;
+}
+
+vein xt_is_float(t: obsidian) -> bool {
+    return ofs_str_eq(t, "crystal") || ofs_str_eq(t, "flux");
+}
+
+// n sem parenteses e sem conversoes de leitura (LValueToRValue, NoOp)
+vein xt_skip(n0: obsidian) -> obsidian {
+    forge n = n0;
+    forge go = true;
+    while (go) {
+        forge k = xt_kind(n);
+        if (ofs_str_eq(k, "ParenExpr") || ofs_str_eq(k, "ConstantExpr") || ofs_str_eq(k, "ExprWithCleanups")) {
+            n = xt_child(n, 0);
+        } else if (ofs_str_eq(k, "ImplicitCastExpr")) {
+            forge ck = xt_castkind(n);
+            if (ofs_str_eq(ck, "LValueToRValue") || ofs_str_eq(ck, "NoOp")) { n = xt_child(n, 0); }
+            else { go = false; }
+        } else { go = false; }
+    }
+    return n;
+}
+
+// expressao OFS (valor), ou "" com a falha marcada
+vein xt_expr(n: obsidian) -> obsidian {
+    forge k = xt_kind(n);
+    if (ofs_str_eq(k, "ParenExpr")) { return "(" + xt_expr(xt_child(n, 0)) + ")"; }
+    if (ofs_str_eq(k, "ConstantExpr") || ofs_str_eq(k, "ExprWithCleanups")) { return xt_expr(xt_child(n, 0)); }
+    if (ofs_str_eq(k, "ImplicitCastExpr")) { return xt_implicit(n); }
+    if (ofs_str_eq(k, "CStyleCastExpr")) { return xt_cast(n); }
+    if (ofs_str_eq(k, "IntegerLiteral")) { return xt_val(n); }
+    if (ofs_str_eq(k, "CharacterLiteral")) { return xt_val(n); }
+    if (ofs_str_eq(k, "FloatingLiteral")) { return xt_float_lit(xt_val(n)); }
+    if (ofs_str_eq(k, "StringLiteral")) { return xt_strbody(xj_member_raw_value(n)); }
+    if (ofs_str_eq(k, "DeclRefExpr")) { return xt_ref(n); }
+    if (ofs_str_eq(k, "UnaryOperator")) { return xt_unary(n); }
+    if (ofs_str_eq(k, "BinaryOperator")) { return xt_binary(n); }
+    if (ofs_str_eq(k, "CompoundAssignOperator")) { return xt_assign_value(n); }
+    if (ofs_str_eq(k, "ConditionalOperator")) { return xt_ternary(n); }
+    if (ofs_str_eq(k, "CallExpr")) { return xt_call(n); }
+    if (ofs_str_eq(k, "ArraySubscriptExpr")) {
+        forge b = xt_expr(xt_child(n, 0));
+        forge ix = xt_index_stone(xt_child(n, 1));
+        _xt_fn_ptr = true;
+        return "(*fault_step(" + b + ", " + ix + "))";
+    }
+    if (ofs_str_eq(k, "MemberExpr")) { return xt_member(n); }
+    if (ofs_str_eq(k, "UnaryExprOrTypeTraitExpr")) { return xt_sizeof(n); }
+    xt_fail("expressao " + k + " nao suportada");
+    return "";
+}
+
+// valor bruto de um StringLiteral (o campo value, com as aspas)
+vein xj_member_raw_value(n: obsidian) -> obsidian {
+    return xj_member(n, "value");
+}
+
+// literal de ponto flutuante C -> OFS (sem sufixo f/l, com ponto)
+vein xt_float_lit(v: obsidian) -> obsidian {
+    forge n = ofs_str_len(v);
+    forge t = v;
+    if (n > 0) {
+        forge last = ofs_str_char_at(v, n - 1);
+        if (last == 102 || last == 70 || last == 108 || last == 76) { t = ofs_str_substr(v, 0, n - 1); }
+    }
+    if (!ofs_str_contains(t, ".") && !ofs_str_contains(t, "e") && !ofs_str_contains(t, "E")) { t = t + ".0"; }
+    return t;
+}
+
+// nome de variavel/funcao/constante usado como valor
+vein xt_ref(n: obsidian) -> obsidian {
+    forge rk = xt_refkind(n);
+    forge nm = xt_refname(n);
+    if (ofs_str_eq(rk, "FunctionDecl")) {
+        xt_fail("ponteiro para funcao nao suportado");
+        return "";
+    }
+    if (ofs_str_eq(rk, "EnumConstantDecl")) { return xt_name(nm); }
+    if (ofs_str_eq(rk, "VarDecl") || ofs_str_eq(rk, "ParmVarDecl")) { return xt_name(nm); }
+    xt_fail("referencia " + rk + " nao suportada");
+    return "";
+}
+
+// conversoes implicitas do clang (ImplicitCastExpr)
+vein xt_implicit(n: obsidian) -> obsidian {
+    forge ck = xt_castkind(n);
+    forge inner = xt_child(n, 0);
+    if (ofs_str_eq(ck, "LValueToRValue") || ofs_str_eq(ck, "NoOp")) { return xt_expr(inner); }
+    if (ofs_str_eq(ck, "IntegralToBoolean") || ofs_str_eq(ck, "PointerToBoolean") || ofs_str_eq(ck, "FloatingToBoolean")) {
+        return xt_cond(n);
+    }
+    if (ofs_str_eq(ck, "NullToPointer")) { return "null"; }
+    if (ofs_str_eq(ck, "ArrayToPointerDecay")) {
+        forge ik = xt_kind(xt_skip(inner));
+        if (ofs_str_eq(ik, "StringLiteral")) {
+            _xt_fn_ptr = true;
+            return "(" + xt_expr(xt_skip(inner)) + " as *i8)";
+        }
+        return xt_expr(inner);
+    }
+    if (ofs_str_eq(ck, "IntegralCast") || ofs_str_eq(ck, "IntegralToFloating") || ofs_str_eq(ck, "FloatingToIntegral") ||
+        ofs_str_eq(ck, "FloatingCast") || ofs_str_eq(ck, "PointerToIntegral") || ofs_str_eq(ck, "IntegralToPointer") ||
+        ofs_str_eq(ck, "BitCast")) {
+        forge to = xt_ctype(n);
+        forge from = xt_ctype(xt_skip(inner));
+        if (ofs_str_len(to) == 0) {
+            xt_fail("conversao para tipo nao suportado");
+            return "";
+        }
+        forge e = xt_expr(inner);
+        if (ofs_str_eq(to, from) && ofs_str_len(from) > 0) { return e; }
+        if (xt_is_ptr(to) || xt_is_ptr(from)) { _xt_fn_ptr = true; }
+        return "(" + e + ") as " + to;
+    }
+    if (ofs_str_eq(ck, "FunctionToPointerDecay")) {
+        xt_fail("ponteiro para funcao nao suportado");
+        return "";
+    }
+    xt_fail("conversao " + ck + " nao suportada");
+    return "";
+}
+
+// (T) e: cast explicito do C
+vein xt_cast(n: obsidian) -> obsidian {
+    forge to = xt_ctype(n);
+    forge e = xt_expr(xt_child(n, 0));
+    if (ofs_str_eq(to, "void")) { return "(" + e + ")"; }
+    if (ofs_str_len(to) == 0) {
+        xt_fail("cast para tipo nao suportado");
+        return "";
+    }
+    if (xt_is_ptr(to)) { _xt_fn_ptr = true; }
+    return "(" + e + ") as " + to;
+}
+
+// valor de um numero inteiro de tipo T: trunca para T quando T nao e 64 bits
+vein xt_wrap(e: obsidian, t: obsidian) -> obsidian {
+    // so sem sinal estreito precisa truncar: overflow de int com sinal e UB em C
+    if (ofs_str_eq(t, "u8") || ofs_str_eq(t, "u16") || ofs_str_eq(t, "u32")) { return "(" + e + ") as " + t; }
+    return e;
+}
+
+vein xt_is_cmp(op: obsidian) -> bool {
+    return ofs_str_eq(op, "==") || ofs_str_eq(op, "!=") || ofs_str_eq(op, "<") || ofs_str_eq(op, "<=") ||
+        ofs_str_eq(op, ">") || ofs_str_eq(op, ">=");
+}
+
+// condicao OFS (bool) de uma expressao C (int, ponteiro ou bool)
+vein xt_cond(n0: obsidian) -> obsidian {
+    forge n = xt_skip(n0);
+    forge k = xt_kind(n);
+    if (ofs_str_eq(k, "BinaryOperator")) {
+        forge op = xt_opcode(n);
+        if (xt_is_cmp(op)) { return xt_cmp(n, op); }
+        if (ofs_str_eq(op, "&&") || ofs_str_eq(op, "||")) {
+            forge l = xt_cond(xt_child(n, 0));
+            _xt_nohoist++;
+            forge r = xt_cond(xt_child(n, 1));
+            _xt_nohoist--;
+            return "(" + l + xt_andor(op) + r + ")";
+        }
+    }
+    if (ofs_str_eq(k, "UnaryOperator") && ofs_str_eq(xt_opcode(n), "!")) {
+        return "!" + xt_atom(xt_cond(xt_child(n, 0)));
+    }
+    if (ofs_str_eq(k, "ImplicitCastExpr")) {
+        forge ck = xt_castkind(n);
+        if (ofs_str_eq(ck, "IntegralToBoolean") || ofs_str_eq(ck, "PointerToBoolean") || ofs_str_eq(ck, "FloatingToBoolean")) {
+            return xt_cond(xt_child(n, 0));
+        }
+    }
+    forge t = xt_ctype(n);
+    forge e = xt_expr(n);
+    if (ofs_str_eq(t, "bool")) { return e; }
+    if (xt_is_ptr(t)) { return "(" + e + " != null)"; }
+    if (xt_is_float(t)) { return "(" + e + " != 0.0)"; }
+    if (ofs_str_len(t) == 0) {
+        xt_fail("condicao de tipo nao suportado");
+        return "";
+    }
+    return "(" + e + " != 0)";
+}
+
+// comparacao (== != < <= > >=) entre dois operandos
+vein xt_cmp(n: obsidian, op: obsidian) -> obsidian {
+    forge ln = xt_child(n, 0);
+    forge rn = xt_child(n, 1);
+    forge lt = xt_ctype(xt_skip(ln));
+    forge rt = xt_ctype(xt_skip(rn));
+    forge l = xt_expr(ln);
+    forge r = xt_expr(rn);
+    if (xt_is_ptr(lt) || xt_is_ptr(rt)) {
+        if (ofs_str_eq(r, "null") || ofs_str_eq(l, "null")) { return "(" + l + " " + op + " " + r + ")"; }
+        _xt_fn_ptr = true;
+        return "((" + l + ") as stone " + op + " (" + r + ") as stone)";
+    }
+    return "(" + l + " " + op + " " + r + ")";
+}
+
+// a + b, a - b, etc. (aritmetica; ponteiro com fault_step)
+vein xt_binary(n: obsidian) -> obsidian {
+    forge op = xt_opcode(n);
+    if (ofs_str_eq(op, "=")) { return xt_assign_value(n); }
+    if (xt_is_cmp(op) || ofs_str_eq(op, "&&") || ofs_str_eq(op, "||")) {
+        return "(" + xt_cond(n) + ") as i32";
+    }
+    if (ofs_str_eq(op, ",")) {
+        xt_fail("operador virgula nao suportado");
+        return "";
+    }
+    forge ln = xt_child(n, 0);
+    forge rn = xt_child(n, 1);
+    forge lt = xt_ctype(xt_skip(ln));
+    forge rt = xt_ctype(xt_skip(rn));
+    forge l = xt_expr(ln);
+    forge r = xt_expr(rn);
+    _xt_fn_ptr = _xt_fn_ptr || xt_is_ptr(lt) || xt_is_ptr(rt);
+    if (xt_is_ptr(lt) && (ofs_str_eq(op, "+") || ofs_str_eq(op, "-"))) {
+        if (ofs_str_eq(op, "-") && xt_is_ptr(rt)) {
+            forge sz = xt_ofs_size(xt_ptr_target(lt));
+            if (sz == 0) { xt_fail("aritmetica de ponteiro de tipo sem tamanho conhecido"); return ""; }
+            return "(((" + xt_atom(l) + ") as stone - (" + xt_atom(r) + ") as stone) / " + ofs_stone_to_obsidian(sz) + ")";
+        }
+        if (ofs_str_eq(op, "-")) { return "fault_step(" + l + ", 0 - (" + r + ") as stone)"; }
+        return "fault_step(" + l + ", (" + r + ") as stone)";
+    }
+    if (xt_is_ptr(rt) && ofs_str_eq(op, "+")) {
+        return "fault_step(" + r + ", (" + l + ") as stone)";
+    }
+    forge t = xt_ctype(n);
+    if (ofs_str_len(t) == 0) {
+        xt_fail("operacao de tipo nao suportado");
+        return "";
+    }
+    return xt_wrap("(" + l + " " + op + " " + r + ")", t);
+}
+
+// T de *T
+vein xt_ptr_target(t: obsidian) -> obsidian {
+    return ofs_str_substr(t, 1, ofs_str_len(t) - 1);
+}
+
+// operadores unarios: - ~ ! * & e ++/-- (valor: com hoist)
+vein xt_unary(n: obsidian) -> obsidian {
+    forge op = xt_opcode(n);
+    forge sub = xt_child(n, 0);
+    if (ofs_str_eq(op, "!")) { return "(" + xt_cond(n) + ") as i32"; }
+    if (ofs_str_eq(op, "+")) { return xt_expr(sub); }
+    if (ofs_str_eq(op, "-")) { return xt_wrap("(-" + xt_atom(xt_expr(sub)) + ")", xt_ctype(n)); }
+    if (ofs_str_eq(op, "~")) { return xt_wrap("(~" + xt_atom(xt_expr(sub)) + ")", xt_ctype(n)); }
+    if (ofs_str_eq(op, "*")) {
+        _xt_fn_ptr = true;
+        return "(*" + xt_atom(xt_expr(sub)) + ")";
+    }
+    if (ofs_str_eq(op, "&")) {
+        forge sk = xt_kind(xt_skip(sub));
+        if (ofs_str_eq(sk, "ArraySubscriptExpr")) {
+            forge sn = xt_skip(sub);
+            _xt_fn_ptr = true;
+            return "fault_step(" + xt_expr(xt_child(sn, 0)) + ", " + xt_index_stone(xt_child(sn, 1)) + ")";
+        }
+        // &s de struct da TU: o endereco do monolith (como `&x` de escalar)
+        _xt_fn_ptr = true;
+        return "(&" + xt_atom(xt_expr(sub)) + ")";
+    }
+    if (ofs_str_eq(op, "++") || ofs_str_eq(op, "--")) {
+        // valor de x++ / ++x: a mudanca vai antes da instrucao (hoist)
+        if (_xt_nohoist > 0) {
+            xt_fail("++ ou -- dentro de && || ?: nao suportado");
+            return "";
+        }
+        forge lhs = xt_expr(sub);
+        forge lt = xt_ctype(xt_skip(sub));
+        forge step = "";
+        if (xt_is_ptr(lt)) {
+            step = lhs + " = fault_step(" + lhs + ", " + xt_delta(op) + ");";
+        } else {
+            step = lhs + xt_incsuf(op);
+        }
+        if (xj_bool(xj_member(n, "isPostfix"))) {
+            forge tv = xt_newtmp();
+            xt_pre("forge " + tv + ": " + lt + " = " + lhs + ";");
+            xt_pre(step);
+            return tv;
+        }
+        xt_pre(step);
+        return lhs;
+    }
+    xt_fail("operador unario " + op + " nao suportado");
+    return "";
+}
+
+// a = b (valor): a atribuicao sai antes da instrucao, e o valor e o lado esquerdo
+vein xt_assign_value(n: obsidian) -> obsidian {
+    if (_xt_nohoist > 0) {
+        xt_fail("atribuicao dentro de && || ?: nao suportada");
+        return "";
+    }
+    xt_assign_pre(n);
+    return xt_expr(xt_skip(xt_child(n, 0)));
+}
+
+// escreve, como pre-linhas, a atribuicao `lhs op rhs` de um no BinaryOperator/CompoundAssign
+vein xt_assign_pre(n: obsidian) -> void {
+    forge lines = xt_assign_lines(n);
+    forge i = 0;
+    while (i < ofs_array_len(lines)) {
+        forge l: obsidian = ofs_array_get(lines, i);
+        xt_pre(l);
+        i++;
+    }
+}
+
+// linhas de uma atribuicao (sem indentacao): `a = b;`, `p = fault_step(p, n);`,
+// e a copia campo a campo de struct (monolith atribuido e alias no OFS)
+vein xt_assign_lines(n: obsidian) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge op = xt_opcode(n);
+    forge ln = xt_child(n, 0);
+    forge rn = xt_child(n, 1);
+    forge lhs = xt_expr(xt_skip(ln));
+    forge lt = xt_ctype(xt_skip(ln));
+    if (xt_is_struct(lt) && ofs_str_eq(op, "=")) {
+        forge tv = xt_newtmp();
+        ofs_array_push(out, lt + " " + tv + " = " + xt_expr(rn) + ";");
+        xt_struct_copy(out, lhs, tv, lt);
+        return out;
+    }
+    if (xt_is_ptr(lt) && (ofs_str_eq(op, "+=") || ofs_str_eq(op, "-="))) {
+        forge d = xt_expr(rn);
+        if (ofs_str_eq(op, "-=")) { d = "0 - (" + d + ") as stone"; }
+        ofs_array_push(out, lhs + " = fault_step(" + lhs + ", (" + d + ") as stone);");
+        return out;
+    }
+    forge r = xt_expr(rn);
+    if (ofs_str_eq(op, "=")) {
+        ofs_array_push(out, lhs + " = " + r + ";");
+    } else {
+        // `x op= y`: o OFS faz a conta em 64 bits e trunca ao guardar
+        forge bop = ofs_str_substr(op, 0, ofs_str_len(op) - 1);
+        ofs_array_push(out, lhs + " " + bop + "= " + r + ";");
+    }
+    return out;
+}
+
+// copia campo a campo: `dst.f = src.f;` (recursivo para struct dentro de struct)
+vein xt_struct_copy(out: Array<obsidian>, dst: obsidian, src: obsidian, st: obsidian) -> void {
+    forge idx = 0;
+    while (idx < ofs_array_len(_xt_st_names)) {
+        forge nm: obsidian = ofs_array_get(_xt_st_names, idx);
+        if (ofs_str_eq(nm, st)) { break; }
+        idx++;
+    }
+    if (idx >= ofs_array_len(_xt_st_fields)) { return; }
+    forge fl: obsidian = ofs_array_get(_xt_st_fields, idx);
+    forge n = ofs_str_len(fl);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(fl, i) == 59) {
+            if (i > start) {
+                forge item = ofs_str_substr(fl, start, i - start);
+                forge colon = xt_index_of(item, ":");
+                forge fname = ofs_str_substr(item, 0, colon);
+                forge ftype = ofs_str_substr(item, colon + 1, ofs_str_len(item) - colon - 1);
+                if (xt_is_struct(ftype)) {
+                    xt_struct_copy(out, dst + "." + fname, src + "." + fname, ftype);
+                } else {
+                    ofs_array_push(out, dst + "." + fname + " = " + src + "." + fname + ";");
+                }
+            }
+            start = i + 1;
+        }
+        i++;
+    }
+}
+
+vein xt_index_of(s: obsidian, sub: obsidian) -> stone {
+    forge n = ofs_str_len(s);
+    forge m = ofs_str_len(sub);
+    forge i = 0;
+    while (i + m <= n) {
+        if (ofs_str_eq(ofs_str_substr(s, i, m), sub)) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+// a ? b : c (valor): vira um temporario preenchido antes da instrucao
+vein xt_ternary(n: obsidian) -> obsidian {
+    if (_xt_nohoist > 0) {
+        xt_fail("?: dentro de && || ?: nao suportado");
+        return "";
+    }
+    forge t = xt_ctype(n);
+    if (ofs_str_len(t) == 0 || xt_is_struct(t)) {
+        xt_fail("?: de tipo nao suportado");
+        return "";
+    }
+    forge c = xt_cond(xt_child(n, 0));
+    forge tv = xt_newtmp();
+    xt_pre("forge " + tv + ": " + t + ";");
+    xt_pre("if (" + c + ") {");
+    _xt_nohoist++;
+    forge a = xt_expr(xt_child(n, 1));
+    forge b = xt_expr(xt_child(n, 2));
+    _xt_nohoist--;
+    xt_pre("    " + tv + " = " + a + ";");
+    xt_pre("} else {");
+    xt_pre("    " + tv + " = " + b + ";");
+    xt_pre("}");
+    return tv;
+}
+
+// s.campo (struct por valor) e p->campo (ponteiro para struct: o mesmo `p.campo`)
+vein xt_member(n: obsidian) -> obsidian {
+    // p->campo: p e *Nome, e o OFS le o campo pelo proprio ponteiro (`p.campo`)
+    if (xj_bool(xj_member(n, "isArrow"))) { _xt_fn_ptr = true; }
+    forge base = xt_expr(xt_child(n, 0));
+    forge nm = xj_str(xj_member(n, "name"));
+    return xt_atom(base) + "." + xt_name(nm);
+}
+
+// sizeof(tipo) e sizeof(expr): constante em bytes
+vein xt_sizeof(n: obsidian) -> obsidian {
+    forge qt = xj_str(xj_member(xj_member(n, "argType"), "qualType"));
+    forge dq = xj_str(xj_member(xj_member(n, "argType"), "desugaredQualType"));
+    if (ofs_str_len(qt) == 0) {
+        forge e = xt_child(n, 0);
+        qt = xt_qt(e);
+        dq = xt_dqt(e);
+    }
+    // array: N * tamanho do elemento ("int [3]")
+    if (ofs_str_contains(qt, "[")) {
+        forge lb = xt_index_of(qt, "[");
+        forge rb = xt_index_of(qt, "]");
+        forge cnt = xj_trim(ofs_str_substr(qt, lb + 1, rb - lb - 1));
+        forge elq = xj_trim(ofs_str_substr(qt, 0, lb));
+        forge esz = xt_ofs_size(xt_map(elq, elq));
+        if (!xg_is_int_text(cnt) || esz == 0) {
+            xt_fail("sizeof de array sem tamanho conhecido");
+            return "";
+        }
+        return "(" + cnt + " * " + ofs_stone_to_obsidian(esz) + ")";
+    }
+    forge t = xt_map(qt, dq);
+    // struct da TU: o tamanho vem do proprio layout (aritmetica de ponteiro sobre null)
+    if (xt_is_struct(t)) { return ofs_stone_to_obsidian(xt_c_size(t)); }
+    forge sz = xt_ofs_size(t);
+    if (sz > 0 && !xt_is_ptr(t)) { return ofs_stone_to_obsidian(sz); }
+    if (xt_is_ptr(t)) { return "8"; }
+    xt_fail("sizeof de tipo sem tamanho conhecido");
+    return "";
+}
+
+// chamada de funcao: da TU (direto) ou externa (xenolith, com as conversoes de ponteiro)
+vein xt_call(n: obsidian) -> obsidian {
+    return xt_call_ex(n, true);
+}
+
+// keep_ret: converte o retorno do cabecalho para o tipo do C (falso numa instrucao,
+// em que o resultado e descartado e o `as` so atrapalharia)
+vein xt_call_ex(n: obsidian, keep_ret: bool) -> obsidian {
+    forge callee = xt_skip(xt_child(n, 0));
+    forge cn = callee;
+    if (ofs_str_eq(xt_kind(callee), "ImplicitCastExpr") || ofs_str_eq(xt_kind(callee), "DeclRefExpr")) {
+        cn = xt_first_ref(callee);
+    }
+    if (ofs_str_len(cn) == 0) {
+        xt_fail("chamada de valor de funcao nao suportada");
+        return "";
+    }
+    forge nm = xt_refname(cn);
+    if (!ofs_str_eq(xt_refkind(cn), "FunctionDecl")) {
+        xt_fail("chamada de valor de funcao nao suportada");
+        return "";
+    }
+    forge ntu = xt_is_def(nm);
+    forge fname = xt_name(nm);
+    if (ntu) { ofs_array_push(_xt_calls, nm); }
+    forge nargs = xt_nkids(n);
+    // tipos dos parametros do cabecalho (so para externas)
+    forge ptypes: Array<obsidian> = xt_param_types(xt_refqt(cn));
+    forge args = "";
+    forge i = 1;
+    while (i < nargs) {
+        forge an = xt_child(n, i);
+        forge ae = xt_expr(an);
+        forge p = i - 1;
+        if (!ntu && p < ofs_array_len(ptypes)) {
+            forge pq: obsidian = ofs_array_get(ptypes, p);
+            forge pt = xt_ext_type(pq);
+            forge at = xt_ctype(xt_skip(an));
+            if (ofs_str_eq(pt, "obsidian") && xt_is_ptr(at)) {
+                forge sl = xt_skip_decay(an);
+                if (ofs_str_eq(xt_kind(sl), "StringLiteral")) {
+                    ae = xt_strbody(xt_strlit_raw(sl));
+                } else {
+                    ae = "(" + ae + ") as obsidian";
+                }
+            } else if (xt_is_ptr(pt) && !ofs_str_eq(pt, at) && ofs_str_len(at) > 0) {
+                ae = "(" + ae + ") as " + pt;
+            }
+        }
+        if (i > 1) { args = args + ", "; }
+        args = args + ae;
+        i++;
+    }
+    forge call = fname + "(" + args + ")";
+    if (ntu || !keep_ret) { return call; }
+    // retorno do cabecalho: `char *` vira obsidian, e volta a ser ponteiro aqui
+    forge rq = xt_ret_qt(xt_refqt(cn));
+    forge rt = xt_ext_type(rq);
+    forge ct = xt_ctype(n);
+    if (ofs_str_eq(rt, "obsidian") && xt_is_ptr(ct)) { return "(" + call + ") as " + ct; }
+    if (xt_is_ptr(rt) && ofs_str_len(ct) > 0 && !ofs_str_eq(rt, ct)) { return "(" + call + ") as " + ct; }
+    return call;
+}
+
+// tipo OFS de um parametro/retorno de cabecalho: `char *` e obsidian (X1)
+vein xt_ext_type(q: obsidian) -> obsidian {
+    if (ofs_str_eq(xm_norm(q), "char *")) { return "obsidian"; }
+    return xt_map(q, q);
+}
+
+// n sem conversoes de ponteiro (ArrayToPointerDecay) e de leitura
+vein xt_skip_decay(n0: obsidian) -> obsidian {
+    forge n = xt_skip(n0);
+    if (ofs_str_eq(xt_kind(n), "ImplicitCastExpr") && ofs_str_eq(xt_castkind(n), "ArrayToPointerDecay")) {
+        return xt_skip(xt_child(n, 0));
+    }
+    return n;
+}
+
+// o texto cru (com aspas) do StringLiteral
+vein xt_strlit_raw(n: obsidian) -> obsidian {
+    return xj_member(n, "value");
+}
+
+// o DeclRefExpr de uma chamada (atravessa o ImplicitCastExpr de FunctionToPointerDecay)
+vein xt_first_ref(n: obsidian) -> obsidian {
+    forge k = xt_kind(n);
+    if (ofs_str_eq(k, "DeclRefExpr")) { return n; }
+    if (ofs_str_eq(k, "ImplicitCastExpr") || ofs_str_eq(k, "ParenExpr")) { return xt_first_ref(xt_child(n, 0)); }
+    return "";
+}
+
+// parte de retorno de um tipo de funcao "int (int, char *)" -> "int"
+vein xt_ret_qt(ft: obsidian) -> obsidian {
+    return xt_trim_str(xm_before(ft, "("));
+}
+
+vein xt_trim_str(s: obsidian) -> obsidian {
+    return xj_trim(s);
+}
+
+// tipos dos parametros de "int (int, const char *, ...)": uma entrada por parametro
+vein xt_param_types(ft: obsidian) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge o = xt_index_of(ft, "(");
+    if (o < 0) { return out; }
+    forge n = ofs_str_len(ft);
+    forge depth = 0;
+    forge start = o + 1;
+    forge i = o + 1;
+    while (i < n) {
+        forge c = ofs_str_char_at(ft, i);
+        if (c == 40) { depth++; }
+        if (c == 41) {
+            if (depth == 0) {
+                forge item = xj_trim(ofs_str_substr(ft, start, i - start));
+                if (ofs_str_len(item) > 0 && !ofs_str_eq(item, "void") && !ofs_str_eq(item, "...")) { ofs_array_push(out, item); }
+                return out;
+            }
+            depth--;
+        }
+        if (c == 44 && depth == 0) {
+            ofs_array_push(out, xj_trim(ofs_str_substr(ft, start, i - start)));
+            start = i + 1;
+        }
+        i++;
+    }
+    return out;
+}
+
+// a funcao e definida (com corpo) na TU?
+vein xt_is_def(nm: obsidian) -> bool {
+    forge i = 0;
+    while (i < ofs_array_len(_xt_defs)) {
+        forge d: obsidian = ofs_array_get(_xt_defs, i);
+        if (ofs_str_eq(d, nm)) { return true; }
+        i++;
+    }
+    return false;
+}
+
+// ── Instrucoes ──────────────────────────────────────────────────────────
+// uma instrucao de expressao (chamada, atribuicao, x++, ?:)
+vein xt_expr_stmt(n0: obsidian) -> void {
+    forge n = xt_skip(n0);
+    forge k = xt_kind(n);
+    // (void) x: nada a fazer, a nao ser a chamada dentro
+    if (ofs_str_eq(k, "CStyleCastExpr") && ofs_str_eq(xt_ctype(n), "void")) {
+        xt_expr_stmt(xt_child(n, 0));
+        return;
+    }
+    if (ofs_str_eq(k, "ImplicitCastExpr") && ofs_str_eq(xt_castkind(n), "ToVoid")) {
+        xt_expr_stmt(xt_child(n, 0));
+        return;
+    }
+    if (ofs_str_eq(k, "BinaryOperator") && ofs_str_eq(xt_opcode(n), "=")) {
+        forge ls = xt_assign_lines(n);
+        xt_flush_pre();
+        forge i = 0;
+        while (i < ofs_array_len(ls)) {
+            forge l: obsidian = ofs_array_get(ls, i);
+            xt_put(l);
+            i++;
+        }
+        return;
+    }
+    if (ofs_str_eq(k, "CompoundAssignOperator")) {
+        forge ls2 = xt_assign_lines(n);
+        xt_flush_pre();
+        forge j = 0;
+        while (j < ofs_array_len(ls2)) {
+            forge l2: obsidian = ofs_array_get(ls2, j);
+            xt_put(l2);
+            j++;
+        }
+        return;
+    }
+    if (ofs_str_eq(k, "UnaryOperator") && (ofs_str_eq(xt_opcode(n), "++") || ofs_str_eq(xt_opcode(n), "--"))) {
+        forge sub = xt_child(n, 0);
+        forge lhs = xt_expr(sub);
+        forge lt = xt_ctype(xt_skip(sub));
+        xt_flush_pre();
+        if (xt_is_ptr(lt)) {
+            xt_put(lhs + " = fault_step(" + lhs + ", " + xt_delta(xt_opcode(n)) + ");");
+        } else {
+            xt_put(lhs + xt_incsuf(xt_opcode(n)));
+        }
+        return;
+    }
+    if (ofs_str_eq(k, "CallExpr")) {
+        forge c = xt_call_ex(n, false);
+        xt_flush_pre();
+        xt_put(c + ";");
+        return;
+    }
+    if (ofs_str_eq(k, "ConditionalOperator")) {
+        forge cc = xt_cond(xt_child(n, 0));
+        xt_flush_pre();
+        xt_put("if (" + cc + ") {");
+        _xt_ind++;
+        xt_expr_stmt(xt_child(n, 1));
+        _xt_ind--;
+        xt_put("} else {");
+        _xt_ind++;
+        xt_expr_stmt(xt_child(n, 2));
+        _xt_ind--;
+        xt_put("}");
+        return;
+    }
+    xt_fail("instrucao sem efeito ou de expressao " + k + " nao suportada");
+}
+
+// corpo de um bloco C: `{ ... }` vira o bloco OFS (escopo do C)
+vein xt_block(n: obsidian) -> void {
+    xt_put("{");
+    _xt_ind++;
+    xt_stmts_of(n);
+    _xt_ind--;
+    xt_put("}");
+}
+
+// filhos de um CompoundStmt (ou o proprio no, se nao for bloco)
+vein xt_stmts_of(n: obsidian) -> void {
+    if (ofs_str_eq(xt_kind(n), "CompoundStmt")) {
+        forge ch = xt_inner(n);
+        forge i = 0;
+        while (i < ofs_array_len(ch)) {
+            forge c: obsidian = ofs_array_get(ch, i);
+            xt_stmt(c);
+            i++;
+        }
+    } else {
+        xt_stmt(n);
+    }
+}
+
+// uma instrucao C
+vein xt_stmt(n: obsidian) -> void {
+    forge k = xt_kind(n);
+    if (ofs_str_eq(k, "CompoundStmt")) { xt_block(n); return; }
+    if (ofs_str_eq(k, "NullStmt")) { return; }
+    if (ofs_str_eq(k, "DeclStmt")) {
+        forge ch = xt_inner(n);
+        forge i = 0;
+        while (i < ofs_array_len(ch)) {
+            forge c: obsidian = ofs_array_get(ch, i);
+            if (ofs_str_eq(xt_kind(c), "VarDecl")) { xt_local(c); }
+            else { xt_fail("declaracao local de " + xt_kind(c) + " nao suportada"); }
+            i++;
+        }
+        return;
+    }
+    if (ofs_str_eq(k, "ReturnStmt")) {
+        if (xt_nkids(n) == 0) {
+            xt_put("return;");
+            return;
+        }
+        forge v = xt_expr(xt_child(n, 0));
+        xt_flush_pre();
+        if (_xt_in_main) { xt_put("exit(" + v + ");"); }
+        else { xt_put("return " + v + ";"); }
+        return;
+    }
+    if (ofs_str_eq(k, "IfStmt")) { xt_if(n); return; }
+    if (ofs_str_eq(k, "WhileStmt")) { xt_while(n); return; }
+    if (ofs_str_eq(k, "DoStmt")) { xt_do(n); return; }
+    if (ofs_str_eq(k, "ForStmt")) { xt_for(n); return; }
+    if (ofs_str_eq(k, "SwitchStmt")) { xt_switch(n); return; }
+    if (ofs_str_eq(k, "BreakStmt")) {
+        if (ofs_array_len(_xt_brk) == 0) { xt_fail("break fora de laco"); return; }
+        forge tgt: obsidian = ofs_array_get(_xt_brk, ofs_array_len(_xt_brk) - 1);
+        if (ofs_str_eq(tgt, "S")) { xt_fail("break no meio de um case (o switch vira if encadeado)"); return; }
+        xt_put("break;");
+        return;
+    }
+    if (ofs_str_eq(k, "ContinueStmt")) {
+        if (ofs_array_len(_xt_step) > 0) {
+            forge st: obsidian = ofs_array_get(_xt_step, ofs_array_len(_xt_step) - 1);
+            if (ofs_str_len(st) > 0) { xt_put_multi(st); }
+        }
+        xt_put("continue;");
+        return;
+    }
+    if (ofs_str_eq(k, "GotoStmt") || ofs_str_eq(k, "LabelStmt") || ofs_str_eq(k, "IndirectGotoStmt")) {
+        xt_fail("goto e rotulos nao suportados");
+        return;
+    }
+    if (ofs_str_eq(k, "CaseStmt") || ofs_str_eq(k, "DefaultStmt")) {
+        xt_fail("case fora de switch");
+        return;
+    }
+    xt_expr_stmt(n);
+}
+
+// declaracao local (VarDecl dentro de funcao)
+vein xt_local(vd: obsidian) -> void {
+    forge nm = xt_name(xj_str(xj_member(vd, "name")));
+    forge qt = xt_qt(vd);
+    forge dq = xt_dqt(vd);
+    if (ofs_str_eq(xj_str(xj_member(vd, "storageClass")), "static") || ofs_str_eq(xj_str(xj_member(vd, "storageClass")), "extern")) {
+        xt_fail("variavel local static/extern nao suportada");
+        return;
+    }
+    forge ch = xt_inner(vd);
+    forge init_n = xt_opt(vd, 0);
+    if (ofs_str_contains(qt, "[")) {
+        xt_local_array(vd, nm, qt, dq);
+        return;
+    }
+    forge t = xt_map(qt, dq);
+    if (ofs_str_len(t) == 0) {
+        xt_fail("tipo de variavel nao suportado");
+        return;
+    }
+    if (xt_is_struct(t)) {
+        if (ofs_str_len(init_n) > 0 && ofs_str_eq(xt_kind(init_n), "InitListExpr")) {
+            xt_put("forge " + nm + ": " + t + ";");
+            xt_struct_init(nm, t, init_n);
+            return;
+        }
+        if (ofs_str_len(init_n) > 0) {
+            forge v = xt_expr(init_n);
+            xt_flush_pre();
+            xt_put("forge " + nm + ": " + t + " = " + v + ";");
+            return;
+        }
+        xt_put("forge " + nm + ": " + t + ";");
+        return;
+    }
+    if (xt_is_ptr(t)) { _xt_fn_ptr = true; }
+    if (ofs_str_len(init_n) > 0) {
+        forge v2 = xt_expr(init_n);
+        xt_flush_pre();
+        xt_put("forge " + nm + ": " + t + " = " + v2 + ";");
+    } else if (xt_is_ptr(t)) {
+        xt_put("forge " + nm + ": " + t + " = null;");
+    } else {
+        xt_put("forge " + nm + ": " + t + ";");
+    }
+}
+
+// `T s = {a, b}` de struct: campo a campo, em ordem
+vein xt_struct_init(nm: obsidian, st: obsidian, il: obsidian) -> void {
+    forge idx = 0;
+    while (idx < ofs_array_len(_xt_st_names)) {
+        forge sn: obsidian = ofs_array_get(_xt_st_names, idx);
+        if (ofs_str_eq(sn, st)) { break; }
+        idx++;
+    }
+    if (idx >= ofs_array_len(_xt_st_fields)) { xt_fail("struct sem campos"); return; }
+    forge fl: obsidian = ofs_array_get(_xt_st_fields, idx);
+    forge fnames = xt_fields_names(fl);
+    forge vals = xt_inner(il);
+    forge i = 0;
+    while (i < ofs_array_len(vals)) {
+        forge vn: obsidian = ofs_array_get(vals, i);
+        if (i >= ofs_array_len(fnames)) { xt_fail("inicializador com campos demais"); return; }
+        forge fname: obsidian = ofs_array_get(fnames, i);
+        forge v = xt_expr(vn);
+        xt_flush_pre();
+        xt_put(nm + "." + fname + " = " + v + ";");
+        i++;
+    }
+}
+
+// nomes dos campos de "a:T;b:U;" em ordem
+vein xt_fields_names(fl: obsidian) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge n = ofs_str_len(fl);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(fl, i) == 59) {
+            if (i > start) {
+                forge item = ofs_str_substr(fl, start, i - start);
+                forge colon = xt_index_of(item, ":");
+                ofs_array_push(out, ofs_str_substr(item, 0, colon));
+            }
+            start = i + 1;
+        }
+        i++;
+    }
+    return out;
+}
+
+// array local de tamanho fixo: memoria da calloc, liberada ao sair do bloco
+vein xt_local_array(vd: obsidian, nm: obsidian, qt: obsidian, dq: obsidian) -> void {
+    if (ofs_str_contains(qt, "][")) {
+        xt_fail("array de mais de uma dimensao nao suportado");
+        return;
+    }
+    forge lb = xt_index_of(qt, "[");
+    forge rb = xt_index_of(qt, "]");
+    if (lb < 0 || rb < 0) { xt_fail("array sem tamanho"); return; }
+    forge cnt = xj_trim(ofs_str_substr(qt, lb + 1, rb - lb - 1));
+    if (!xg_is_int_text(cnt)) {
+        xt_fail("array de tamanho variavel (VLA) nao suportado");
+        return;
+    }
+    forge elq = xj_trim(ofs_str_substr(qt, 0, lb));
+    forge eldq = dq;
+    forge dbr = xt_index_of(dq, "[");
+    if (dbr > 0) { eldq = xj_trim(ofs_str_substr(dq, 0, dbr)); }
+    forge et = xt_map(elq, eldq);
+    if (ofs_str_len(et) == 0 || xt_is_struct(et)) {
+        xt_fail("array de elementos nao suportados");
+        return;
+    }
+    forge esz = xt_ofs_size(et);
+    if (esz == 0) {
+        xt_fail("array de elementos sem tamanho conhecido");
+        return;
+    }
+    xt_need("stdlib.h");
+    _xt_fn_ptr = true;
+    forge pt = "*" + et;
+    xt_put("forge " + nm + ": " + pt + " = calloc(" + cnt + ", " + ofs_stone_to_obsidian(esz) + ") as " + pt + ";");
+    xt_put("seal free(" + nm + " as *stone);");
+    // inicializador { a, b, c }
+    forge ch = xt_inner(vd);
+    forge i = 0;
+    while (i < ofs_array_len(ch)) {
+        forge c: obsidian = ofs_array_get(ch, i);
+        if (ofs_str_eq(xt_kind(c), "InitListExpr")) {
+            forge vals = xt_inner(c);
+            forge j = 0;
+            while (j < ofs_array_len(vals)) {
+                forge vn: obsidian = ofs_array_get(vals, j);
+                forge v = xt_expr(vn);
+                xt_flush_pre();
+                xt_put("*fault_step(" + nm + ", " + ofs_stone_to_obsidian(j) + ") = " + v + ";");
+                j++;
+            }
+        }
+        i++;
+    }
+}
+
+// if / else if / else (um else if com hoist vira else { if })
+vein xt_if(n: obsidian) -> void {
+    forge c = xt_cond(xt_child(n, 0));
+    xt_flush_pre();
+    xt_put("if (" + c + ") {");
+    _xt_ind++;
+    xt_stmts_of(xt_child(n, 1));
+    _xt_ind--;
+    forge els = xt_child(n, 2);
+    if (ofs_str_len(els) == 0) {
+        xt_put("}");
+        return;
+    }
+    forge cur = els;
+    forge extra = 0;
+    forge more = true;
+    while (more) {
+        if (ofs_str_eq(xt_kind(cur), "IfStmt")) {
+            forge c2 = xt_cond(xt_child(cur, 0));
+            if (ofs_array_len(_xt_pre) == 0) {
+                xt_put("} else if (" + c2 + ") {");
+            } else {
+                xt_put("} else {");
+                _xt_ind++;
+                extra++;
+                xt_flush_pre();
+                xt_put("if (" + c2 + ") {");
+            }
+            _xt_ind++;
+            xt_stmts_of(xt_child(cur, 1));
+            _xt_ind--;
+            forge nxt = xt_child(cur, 2);
+            if (ofs_str_len(nxt) == 0) {
+                more = false;
+            } else {
+                cur = nxt;
+            }
+        } else {
+            xt_put("} else {");
+            _xt_ind++;
+            xt_stmts_of(cur);
+            _xt_ind--;
+            more = false;
+        }
+    }
+    xt_put("}");
+    while (extra > 0) {
+        _xt_ind--;
+        xt_put("}");
+        extra--;
+    }
+}
+
+// while: com hoist na condicao vira while (true) com o teste no corpo
+vein xt_while(n: obsidian) -> void {
+    _xt_brk = xt_push(_xt_brk, "L");
+    _xt_step = xt_push(_xt_step, "");
+    forge c = xt_cond(xt_child(n, 0));
+    if (ofs_array_len(_xt_pre) > 0) {
+        xt_put("while (true) {");
+        _xt_ind++;
+        xt_flush_pre();
+        xt_put("if (!" + xt_atom(c) + ") {");
+        _xt_ind++;
+        xt_put("break;");
+        _xt_ind--;
+        xt_put("}");
+    } else {
+        xt_put("while (" + c + ") {");
+        _xt_ind++;
+    }
+    xt_stmts_of(xt_child(n, 1));
+    _xt_ind--;
+    xt_put("}");
+    xt_pop_brk();
+}
+
+// do { } while (c): `first || c` (o corpo marca first = false)
+vein xt_do(n: obsidian) -> void {
+    forge fv = xt_newtmp();
+    xt_put("forge " + fv + ": bool = true;");
+    _xt_brk = xt_push(_xt_brk, "L");
+    _xt_step = xt_push(_xt_step, "");
+    _xt_nohoist++;
+    forge c = xt_cond(xt_child(n, 1));
+    _xt_nohoist--;
+    if (ofs_array_len(_xt_pre) > 0) {
+        xt_fail("condicao com efeito colateral no do-while");
+        xt_pop_brk();
+        return;
+    }
+    xt_put("while (" + fv + " || " + xt_atom(c) + ") {");
+    _xt_ind++;
+    xt_put(fv + " = false;");
+    xt_stmts_of(xt_child(n, 0));
+    _xt_ind--;
+    xt_put("}");
+    xt_pop_brk();
+}
+
+// for: { init; while (cond) { corpo; passo } }; `continue` repete o passo antes de sair.
+// Filhos fixos: 0 init, 1 variavel da condicao, 2 condicao, 3 passo, 4 corpo (vazios = {}).
+vein xt_for(n: obsidian) -> void {
+    if (ofs_str_len(xt_opt(n, 1)) > 0) {
+        xt_fail("for com declaracao na condicao nao suportado");
+        return;
+    }
+    forge init = xt_opt(n, 0);
+    forge cond = xt_opt(n, 2);
+    forge inc = xt_opt(n, 3);
+    forge body = xt_child(n, 4);
+    xt_put("{");
+    _xt_ind++;
+    if (ofs_str_len(init) > 0) { xt_stmt(init); }
+    forge cc = "true";
+    if (ofs_str_len(cond) > 0) { cc = xt_cond(cond); }
+    forge step_txt = xt_capture_step(inc);
+    xt_flush_pre();
+    ofs_array_push(_xt_brk, "L");
+    ofs_array_push(_xt_step, step_txt);
+    xt_put("while (" + cc + ") {");
+    _xt_ind++;
+    xt_stmts_of(body);
+    if (ofs_str_len(step_txt) > 0) { xt_put_multi(step_txt); }
+    _xt_ind--;
+    xt_put("}");
+    ofs_array_pop(_xt_brk);
+    ofs_array_pop(_xt_step);
+    _xt_ind--;
+    xt_put("}");
+}
+
+// texto do passo do for (linhas, sem indentacao), capturado
+vein xt_capture_step(inc: obsidian) -> obsidian {
+    if (ofs_str_len(inc) == 0) { return ""; }
+    forge saved = _xt_out;
+    forge saved_ind = _xt_ind;
+    forge saved_pre = _xt_pre;
+    _xt_out = [];
+    _xt_ind = 0;
+    _xt_pre = [];
+    xt_expr_stmt(inc);
+    forge lines = _xt_out;
+    _xt_out = saved;
+    _xt_ind = saved_ind;
+    _xt_pre = saved_pre;
+    return join_parts_nl(lines);
+}
+
+// junta linhas com "\n" (cada uma sem indentacao)
+vein join_parts_nl(lines: Array<obsidian>) -> obsidian {
+    forge out = "";
+    forge i = 0;
+    while (i < ofs_array_len(lines)) {
+        forge l: obsidian = ofs_array_get(lines, i);
+        if (i > 0) { out = out + "\n"; }
+        out = out + l;
+        i++;
+    }
+    return out;
+}
+
+// switch: cada grupo de case (rotulos seguidos e as instrucoes ate o proximo rotulo)
+// vira um ramo do if encadeado. Fallthrough (grupo sem break/return/continue no fim,
+// exceto o ultimo) nao e suportado. As instrucoes de um grupo ficam como JSON cru
+// separado por \x02 (Array<obsidian> nao guarda nos).
+vein xt_switch(n: obsidian) -> void {
+    forge disc = xt_child(n, 0);
+    forge body = xt_child(n, 1);
+    forge dt = xt_ctype(xt_skip(disc));
+    if (ofs_str_len(dt) == 0) { xt_fail("switch sobre tipo nao suportado"); return; }
+    forge dv = xt_expr(disc);
+    xt_flush_pre();
+    // discriminante com nome simples: usa o proprio nome; senao, temporario
+    forge tv = dv;
+    if (!ofs_str_eq(xt_atom(dv), dv) || ofs_str_len(dv) == 0) {
+        tv = xt_newtmp();
+        xt_put("forge " + tv + ": " + dt + " = " + dv + ";");
+    }
+    forge conds: Array<obsidian> = [];
+    forge bodies: Array<obsidian> = [];
+    forge noterm: Array<obsidian> = [];
+    forge items = xt_stmts_list(body);
+    forge cur_cond = "";
+    forge cur_nodes: Array<obsidian> = [];
+    forge cur_def = false;
+    forge open = false;
+    forge i = 0;
+    while (i < ofs_array_len(items)) {
+        forge it: obsidian = ofs_array_get(items, i);
+        forge kk = xt_kind(it);
+        if (ofs_str_eq(kk, "CaseStmt") || ofs_str_eq(kk, "DefaultStmt")) {
+            if (open && ofs_array_len(cur_nodes) > 0) {
+                xt_switch_close(conds, bodies, noterm, cur_cond, cur_def, cur_nodes);
+                cur_cond = "";
+                cur_nodes = [];
+                cur_def = false;
+            }
+            open = true;
+            forge node = it;
+            while (ofs_str_eq(xt_kind(node), "CaseStmt") || ofs_str_eq(xt_kind(node), "DefaultStmt")) {
+                if (ofs_str_eq(xt_kind(node), "CaseStmt")) {
+                    forge lv = xt_expr(xt_child(node, 0));
+                    if (ofs_str_len(cur_cond) > 0) { cur_cond = cur_cond + " || "; }
+                    cur_cond = cur_cond + tv + " == " + lv;
+                } else {
+                    cur_def = true;
+                }
+                // CaseStmt: [valor, corpo]; DefaultStmt: [corpo]
+                if (ofs_str_eq(xt_kind(node), "CaseStmt")) { node = xt_child(node, 1); }
+                else { node = xt_child(node, 0); }
+            }
+            if (ofs_str_eq(xt_kind(node), "CompoundStmt")) {
+                forge sub = xt_inner(node);
+                forge q = 0;
+                while (q < ofs_array_len(sub)) {
+                    forge sc: obsidian = ofs_array_get(sub, q);
+                    ofs_array_push(cur_nodes, sc);
+                    q++;
+                }
+            } else if (!ofs_str_eq(xt_kind(node), "NullStmt")) {
+                ofs_array_push(cur_nodes, node);
+            }
+        } else {
+            if (!open) {
+                xt_fail("instrucao antes do primeiro case do switch");
+                return;
+            }
+            if (!ofs_str_eq(kk, "NullStmt")) { ofs_array_push(cur_nodes, it); }
+        }
+        i++;
+    }
+    if (open) { xt_switch_close(conds, bodies, noterm, cur_cond, cur_def, cur_nodes); }
+    // ramos com condicao (if / else if); o padrao vai no fim
+    ofs_array_push(_xt_brk, "S");
+    forge ng = ofs_array_len(conds);
+    forge first = true;
+    forge g = 0;
+    while (g < ng) {
+        forge cd: obsidian = ofs_array_get(conds, g);
+        if (!ofs_str_eq(cd, "")) {
+            if (ofs_str_eq(noterm[g], "1") && g < ng - 1) { xt_fail("switch com fallthrough (case sem break no fim)"); }
+            if (first) { xt_put("if (" + cd + ") {"); first = false; }
+            else { xt_put("} else if (" + cd + ") {"); }
+            _xt_ind++;
+            xt_switch_body(bodies, g);
+            _xt_ind--;
+        }
+        g++;
+    }
+    g = 0;
+    while (g < ng) {
+        forge cd2: obsidian = ofs_array_get(conds, g);
+        if (ofs_str_eq(cd2, "")) {
+            if (first) { xt_put("{"); first = false; }
+            else { xt_put("} else {"); }
+            _xt_ind++;
+            xt_switch_body(bodies, g);
+            _xt_ind--;
+        }
+        g++;
+    }
+    if (!first) { xt_put("}"); }
+    ofs_array_pop(_xt_brk);
+}
+
+// fecha um grupo: tira o break final e guarda a condicao ("" = so padrao)
+vein xt_switch_close(conds: Array<obsidian>, bodies: Array<obsidian>, noterm: Array<obsidian>, cond: obsidian, is_def: bool, nodes: Array<obsidian>) -> void {
+    if (is_def && ofs_str_len(cond) > 0) {
+        xt_fail("case e default no mesmo grupo nao suportado");
+        return;
+    }
+    forge m = ofs_array_len(nodes);
+    forge raw = "";
+    forge term = false;
+    forge i = 0;
+    while (i < m) {
+        forge s: obsidian = ofs_array_get(nodes, i);
+        forge sk = xt_kind(s);
+        if (i == m - 1 && ofs_str_eq(sk, "BreakStmt")) {
+            term = true;
+        } else {
+            if (i == m - 1 && (ofs_str_eq(sk, "ReturnStmt") || ofs_str_eq(sk, "ContinueStmt"))) { term = true; }
+            if (i > 0) { raw = raw + "\x02"; }
+            raw = raw + s;
+        }
+        i++;
+    }
+    ofs_array_push(conds, cond);
+    ofs_array_push(bodies, raw);
+    if (term) { ofs_array_push(noterm, "0"); } else { ofs_array_push(noterm, "1"); }
+}
+
+// lista de nos C do corpo do switch (filhos do bloco), como array
+vein xt_stmts_list(body: obsidian) -> Array<obsidian> {
+    if (ofs_str_eq(xt_kind(body), "CompoundStmt")) { return xt_inner(body); }
+    forge out: Array<obsidian> = [];
+    ofs_array_push(out, body);
+    return out;
+}
+
+// emite as instrucoes do grupo g (separadas por \x02)
+vein xt_switch_body(bodies: Array<obsidian>, g: stone) -> void {
+    forge key: obsidian = ofs_array_get(bodies, g);
+    forge n = ofs_str_len(key);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(key, i) == 2) {
+            if (i > start) { xt_stmt(ofs_str_substr(key, start, i - start)); }
+            start = i + 1;
+        }
+        i++;
+    }
+}
+
+// pilhas pequenas (arrays de obsidian; topo = ultimo)
+vein xt_push(pilha: Array<obsidian>, v: obsidian) -> Array<obsidian> {
+    ofs_array_push(pilha, v);
+    return pilha;
+}
+
+
+vein xt_pop_brk() -> void {
+    ofs_array_pop(_xt_brk);
+}
+
+// ── Declaracoes da unidade de traducao ──────────────────────────────────
+// ultimo "file": "..." do texto cru (sem o de includedFrom), ou `antes`
+vein xt_last_file_in(raw: obsidian, antes: obsidian) -> obsidian {
+    forge pat = "\"file\": \"";
+    forge n = ofs_str_len(raw);
+    forge out = antes;
+    forge i = 0;
+    while (i + 9 <= n) {
+        if (ofs_str_char_at(raw, i) == 34 && ofs_str_eq(ofs_str_substr(raw, i, 9), pat)) {
+            // o "file" de includedFrom nao muda o arquivo corrente do clang
+            if (!xt_is_included_from(raw, i)) {
+                forge e = i + 9;
+                while (e < n && ofs_str_char_at(raw, e) != 34) { e++; }
+                out = ofs_str_substr(raw, i + 9, e - i - 9);
+            }
+            i = i + 9;
+        } else {
+            i++;
+        }
+    }
+    return out;
+}
+
+// o "file" na posicao i e o de `includedFrom`? (o JSON do clang e indentado:
+// entre o `{` e a chave pode haver espacos e quebras de linha)
+vein xt_is_included_from(raw: obsidian, i: stone) -> bool {
+    forge j = i - 1;
+    while (j >= 0 && xj_ws(ofs_str_char_at(raw, j))) { j--; }
+    if (j < 0 || ofs_str_char_at(raw, j) != 123) { return false; }
+    j--;
+    while (j >= 0 && xj_ws(ofs_str_char_at(raw, j))) { j--; }
+    if (j < 0 || ofs_str_char_at(raw, j) != 58) { return false; }
+    j--;
+    while (j >= 0 && xj_ws(ofs_str_char_at(raw, j))) { j--; }
+    if (j < 0 || ofs_str_char_at(raw, j) != 34) { return false; }
+    forge k = j - 12;
+    if (k < 0) { return false; }
+    return ofs_str_eq(ofs_str_substr(raw, k, 12), "includedFrom");
+}
+
+// nome do arquivo sem as pastas
+vein xt_basename(p: obsidian) -> obsidian {
+    forge n = ofs_str_len(p);
+    forge i = n - 1;
+    while (i >= 0) {
+        if (ofs_str_char_at(p, i) == 47) { return ofs_str_substr(p, i + 1, n - i - 1); }
+        i--;
+    }
+    return p;
+}
+
+// lista de arquivos da unidade (prototipos de cabecalho): nome e arquivo
+forge _xt_pr_name: Array<obsidian> = [];
+forge _xt_pr_file: Array<obsidian> = [];
+forge _xt_consts: Array<obsidian> = [];   // enum/#define: linhas `const ...`
+forge _xt_globals: Array<obsidian> = [];  // variaveis globais (linhas)
+forge _xt_fn_names: Array<obsidian> = []; // funcoes traduzidas: nome, texto, chamadas
+forge _xt_fn_text: Array<obsidian> = [];
+forge _xt_fn_calls: Array<obsidian> = [];
+forge _xt_fn_line: Array<stone> = [];
+forge _xt_anon_ids: Array<obsidian> = []; // ids de structs anonimas (RecordDecl)
+forge _xt_anon_ofs: Array<obsidian> = []; // nome OFS ligado a cada id
+
+// registra uma funcao que nao foi traduzida
+vein xt_bad_fn(nome: obsidian, motivo: obsidian, linha: stone) -> void {
+    ofs_array_push(_xt_bad, nome);
+    ofs_array_push(_xt_bad_why, motivo);
+    ofs_array_push(_xt_bad_line, linha);
+    _xt_nfn_bad++;
+}
+
+// le as linhas `# N "arquivo"` do -E -dD e junta os #define do proprio .c
+vein xt_macros_of(macros: obsidian, src: obsidian) -> obsidian {
+    forge out = "";
+    forge cur = "";
+    forge n = ofs_str_len(macros);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(macros, i) == 10) {
+            forge line = ofs_str_substr(macros, start, i - start);
+            if (xj_starts(line, "# ") && ofs_str_contains(line, "\"")) {
+                forge q1 = xt_index_of(line, "\"");
+                forge q2 = q1 + 1 + xt_index_of(ofs_str_substr(line, q1 + 1, ofs_str_len(line) - q1 - 1), "\"");
+                cur = ofs_str_substr(line, q1 + 1, q2 - q1 - 1);
+            } else if (xj_starts(line, "#define ") && ofs_str_eq(cur, src)) {
+                out = out + line + "\n";
+            }
+            start = i + 1;
+        }
+        i++;
+    }
+    return out;
+}
+
+// inclui os cabecalhos do .c (`#include <x.h>` e `"x.h"`) como attach de xenolith
+vein xt_includes(text: obsidian, dir: obsidian) -> void {
+    forge n = ofs_str_len(text);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(text, i) == 10) {
+            forge line = xj_trim(ofs_str_substr(text, start, i - start));
+            if (xj_starts(line, "#include")) {
+                forge a = xt_index_of(line, "<");
+                forge closec = 62;
+                if (a < 0) { a = xt_index_of(line, "\""); closec = 34; }
+                if (a >= 0) {
+                    forge rest = ofs_str_substr(line, a + 1, ofs_str_len(line) - a - 1);
+                    forge e = 0;
+                    while (e < ofs_str_len(rest) && ofs_str_char_at(rest, e) != closec) { e++; }
+                    forge hdr = ofs_str_substr(rest, 0, e);
+                    if (closec == 62 && !ofs_str_contains(hdr, "/")) { xt_need(hdr); }
+                    if (closec == 34) { xt_local_hdr(hdr, dir); }
+                }
+            }
+            start = i + 1;
+        }
+        i++;
+    }
+}
+
+// cabecalho local: vira attach so se declara funcao que o .c nao define
+vein xt_local_hdr(hdr: obsidian, dir: obsidian) -> void {
+    forge base = xt_basename(hdr);
+    forge i = 0;
+    while (i < ofs_array_len(_xt_pr_name)) {
+        forge nm: obsidian = ofs_array_get(_xt_pr_name, i);
+        forge fl: obsidian = ofs_array_get(_xt_pr_file, i);
+        if (ofs_str_eq(xt_basename(fl), base) && !xt_is_def(nm)) {
+            xt_need(normalize_path(dir + "/" + hdr));
+            return;
+        }
+        i++;
+    }
+}
+
+// uma funcao da unidade (FunctionDecl do proprio .c)
+vein xt_function(el: obsidian, file: obsidian) -> void {
+    forge nome = xj_str(xj_member(el, "name"));
+    forge linha = xt_line_of(el);
+    forge body = "";
+    forge params_txt = "";
+    forge pre_copy: Array<obsidian> = [];
+    forge kids = xt_inner(el);
+    forge i = 0;
+    forge np = 0;
+    while (i < ofs_array_len(kids)) {
+        forge c: obsidian = ofs_array_get(kids, i);
+        forge ck = xt_kind(c);
+        if (ofs_str_eq(ck, "ParmVarDecl")) {
+            forge pn = xj_str(xj_member(c, "name"));
+            forge pt = xt_map(xt_qt(c), xt_dqt(c));
+            if (ofs_str_len(pt) == 0) {
+                xt_bad_fn(nome, "tipo de parametro nao suportado", linha);
+                return;
+            }
+            forge pname = xt_name(pn);
+            if (ofs_str_len(pname) == 0) { pname = "arg" + ofs_stone_to_obsidian(np); }
+            if (xt_is_struct(pt)) {
+                ofs_array_push(pre_copy, "forge " + pname + ": " + pt + " = " + pname + "_arg;");
+                pname = pname + "_arg";
+            }
+            if (np > 0) { params_txt = params_txt + ", "; }
+            params_txt = params_txt + pname + ": " + pt;
+            np++;
+        } else if (ofs_str_eq(ck, "CompoundStmt")) {
+            body = c;
+        }
+        i++;
+    }
+    if (ofs_str_len(body) == 0) { return; }
+    forge ft = xt_qt(el);
+    forge ret_q = xt_ret_qt(ft);
+    forge ret_d = xt_ret_qt(xt_dqt(el));
+    forge rt = "void";
+    if (!ofs_str_eq(xm_norm(ret_q), "void")) { rt = xt_map(ret_q, ret_d); }
+    if (ofs_str_len(rt) == 0) {
+        xt_bad_fn(nome, "tipo de retorno nao suportado", linha);
+        return;
+    }
+    if (ofs_str_contains(ft, "...")) {
+        xt_bad_fn(nome, "funcao com argumentos variaveis (...) nao suportada", linha);
+        return;
+    }
+    // corpo
+    _xt_out = [];
+    _xt_pre = [];
+    _xt_ind = 1;
+    _xt_fail = "";
+    _xt_fn_ptr = false;
+    _xt_calls = [];
+    _xt_brk = [];
+    _xt_step = [];
+    _xt_nohoist = 0;
+    _xt_in_main = ofs_str_eq(nome, "main") && _xt_standalone;
+    if (ofs_str_eq(nome, "main") && !_xt_standalone) { return; }
+    forge k2 = 0;
+    while (k2 < ofs_array_len(pre_copy)) {
+        forge pcl: obsidian = ofs_array_get(pre_copy, k2);
+        xt_put(pcl);
+        k2++;
+    }
+    xt_stmts_of(body);
+    xt_flush_pre();
+    if (ofs_str_len(_xt_fail) > 0) {
+        xt_bad_fn(nome, _xt_fail, linha);
+        return;
+    }
+    forge text = "";
+    if (_xt_in_main) {
+        text = "core main() {\n";
+        if (_xt_fn_ptr) { text = text + "    fracture {\n"; }
+        text = text + join_parts_nl(_xt_out) + "\n";
+        if (_xt_fn_ptr) { text = text + "    }\n"; }
+        text = text + "}";
+    } else {
+        forge head = "vein " + xt_name(nome) + "(" + params_txt + ") -> " + rt + " {";
+        if (_xt_fn_ptr) { head = "fracture " + head; }
+        text = head + "\n" + join_parts_nl(_xt_out) + "\n}";
+    }
+    ofs_array_push(_xt_fn_names, nome);
+    ofs_array_push(_xt_fn_text, text);
+    ofs_array_push(_xt_fn_line, linha);
+    ofs_array_push(_xt_fn_calls, join_parts_csv(_xt_calls));
+    _xt_nfn_ok++;
+}
+
+// junta nomes por virgula
+vein join_parts_csv(nomes: Array<obsidian>) -> obsidian {
+    forge out = "";
+    forge i = 0;
+    while (i < ofs_array_len(nomes)) {
+        forge v: obsidian = ofs_array_get(nomes, i);
+        if (i > 0) { out = out + ","; }
+        out = out + v;
+        i++;
+    }
+    return out;
+}
+
+// linha de um no (loc.line; o ultimo visto se o no nao traz a linha)
+vein xt_line_of(n: obsidian) -> stone {
+    forge loc = xj_member(n, "loc");
+    forge ln = xj_member(loc, "line");
+    if (ofs_str_len(ln) == 0) { return 0; }
+    return xg_text_to_stone(xj_trim(ln));
+}
+
+// tipos e campos de um struct (RecordDecl completo) -> campos "nome:tipo;"
+vein xt_record_fields(el: obsidian) -> obsidian {
+    forge out = "";
+    forge ok = true;
+    forge kids = xt_inner(el);
+    forge i = 0;
+    while (i < ofs_array_len(kids)) {
+        forge c: obsidian = ofs_array_get(kids, i);
+        if (ofs_str_eq(xt_kind(c), "FieldDecl")) {
+            if (xj_bool(xj_member(c, "isBitfield"))) { ok = false; }
+            forge ft = xt_map(xt_qt(c), xt_dqt(c));
+            if (ofs_str_len(ft) == 0) { ok = false; }
+            out = out + xt_name(xj_str(xj_member(c, "name"))) + ":" + ft + ";";
+        }
+        i++;
+    }
+    if (!ok) { return "!"; }
+    return out;
+}
+
+// ── Traducao da unidade ──────────────────────────────────────────────────
+// Devolve o texto OFS do .c (sem `core main` se nao standalone). Os erros de
+// clang ja foram verificados pelo chamador. Preenche as listas de falhas.
+vein xt_translate(src: obsidian, json: obsidian, macros: obsidian, standalone: bool) -> obsidian {
+    _xt_standalone = standalone;
+    _xt_src = src;
+    _xt_last_file = "";
+    _xt_pr_name = [];
+    _xt_pr_file = [];
+    _xt_consts = [];
+    _xt_globals = [];
+    _xt_fn_names = [];
+    _xt_fn_text = [];
+    _xt_fn_calls = [];
+    _xt_fn_line = [];
+    _xt_defs = [];
+    _xt_bad = [];
+    _xt_bad_why = [];
+    _xt_bad_line = [];
+    _xt_st_names = [];
+    _xt_st_fields = [];
+    _xt_td_names = [];
+    _xt_td_ofs = [];
+    _xt_anon_ids = [];
+    _xt_anon_ofs = [];
+    _xt_attach = [];
+    _xt_nfn_ok = 0;
+    _xt_nfn_bad = 0;
+    forge tops = xj_elems(xj_member(json, "inner"));
+    // passo 0: arquivo de cada topo (o "file" so aparece quando muda), nomes das veins com corpo
+    forge files: Array<obsidian> = [];
+    forge k = 0;
+    while (k < ofs_array_len(tops)) {
+        forge el: obsidian = ofs_array_get(tops, k);
+        forge own = xj_str(xj_member(xj_member(el, "loc"), "file"));
+        forge f = own;
+        if (ofs_str_len(f) == 0) { f = _xt_last_file; }
+        _xt_last_file = xt_last_file_in(el, _xt_last_file);
+        ofs_array_push(files, f);
+        if (ofs_str_eq(xt_kind(el), "FunctionDecl") && ofs_str_eq(f, src)) {
+            if (xt_has_body(el)) { ofs_array_push(_xt_defs, xj_str(xj_member(el, "name"))); }
+        }
+        if (ofs_str_eq(xt_kind(el), "FunctionDecl") && !ofs_str_eq(f, src) && !xt_has_body(el)) {
+            ofs_array_push(_xt_pr_name, xj_str(xj_member(el, "name")));
+            ofs_array_push(_xt_pr_file, f);
+        }
+        k++;
+    }
+    // passo 1: structs (nomes), typedefs de structs anonimas
+    k = 0;
+    while (k < ofs_array_len(tops)) {
+        forge el1: obsidian = ofs_array_get(tops, k);
+        forge f1: obsidian = ofs_array_get(files, k);
+        if (ofs_str_eq(xt_kind(el1), "RecordDecl") && ofs_str_eq(f1, src) && xt_is_struct_decl(el1)) {
+            forge tg = xj_str(xj_member(el1, "name"));
+            if (ofs_str_len(tg) > 0) {
+                ofs_array_push(_xt_st_names, xt_name(tg));
+            } else {
+                ofs_array_push(_xt_anon_ids, xj_str(xj_member(el1, "id")));
+                ofs_array_push(_xt_anon_ofs, "");
+            }
+        }
+        k++;
+    }
+    k = 0;
+    while (k < ofs_array_len(tops)) {
+        forge el2: obsidian = ofs_array_get(tops, k);
+        forge f2: obsidian = ofs_array_get(files, k);
+        if (ofs_str_eq(xt_kind(el2), "TypedefDecl") && ofs_str_eq(f2, src)) {
+            forge j = 0;
+            while (j < ofs_array_len(_xt_anon_ids)) {
+                forge aid: obsidian = ofs_array_get(_xt_anon_ids, j);
+                if (ofs_str_len(aid) > 0 && xt_index_of(el2, "\"id\": \"" + aid + "\"") >= 0 && ofs_str_len(ofs_array_get(_xt_anon_ofs, j)) == 0) {
+                    forge tdn = xt_name(xj_str(xj_member(el2, "name")));
+                    ofs_array_set(_xt_anon_ofs, j, tdn);
+                    ofs_array_push(_xt_st_names, tdn);
+                    ofs_array_push(_xt_td_names, xj_str(xj_member(el2, "name")));
+                    ofs_array_push(_xt_td_ofs, tdn);
+                    break;
+                }
+                j++;
+            }
+        }
+        k++;
+    }
+    // passo 2: campos dos structs (os nomes ja estao todos registrados)
+    k = 0;
+    while (k < ofs_array_len(tops)) {
+        forge el3: obsidian = ofs_array_get(tops, k);
+        forge f3: obsidian = ofs_array_get(files, k);
+        if (ofs_str_eq(xt_kind(el3), "RecordDecl") && ofs_str_eq(f3, src) && xt_is_struct_decl(el3)) {
+            forge tg3 = xj_str(xj_member(el3, "name"));
+            forge sname = "";
+            if (ofs_str_len(tg3) > 0) { sname = xt_name(tg3); }
+            else {
+                forge j2 = 0;
+                while (j2 < ofs_array_len(_xt_anon_ids)) {
+                    forge aid2: obsidian = ofs_array_get(_xt_anon_ids, j2);
+                    if (ofs_str_eq(aid2, xj_str(xj_member(el3, "id")))) { sname = ofs_array_get(_xt_anon_ofs, j2); }
+                    j2++;
+                }
+            }
+            if (ofs_str_len(sname) > 0) {
+                forge fl = xt_record_fields(el3);
+                if (ofs_str_eq(fl, "!")) { fl = ""; }
+                ofs_array_push(_xt_st_fields, fl);
+                if (ofs_str_len(fl) == 0) {
+                }
+            }
+        }
+        k++;
+    }
+    // passo 3: enums e #define numericos do .c
+    k = 0;
+    while (k < ofs_array_len(tops)) {
+        forge el4: obsidian = ofs_array_get(tops, k);
+        forge f4: obsidian = ofs_array_get(files, k);
+        if (ofs_str_eq(xt_kind(el4), "EnumDecl") && ofs_str_eq(f4, src)) { xg_enum(el4, _xt_consts); }
+        k++;
+    }
+    xg_macros(xt_macros_of(macros, src), "", _xt_consts);
+    // passo 4: funcoes e globais, na ordem do arquivo
+    k = 0;
+    while (k < ofs_array_len(tops)) {
+        forge el5: obsidian = ofs_array_get(tops, k);
+        forge f5: obsidian = ofs_array_get(files, k);
+        forge kd = xt_kind(el5);
+        if (ofs_str_eq(kd, "FunctionDecl") && ofs_str_eq(f5, src) && xt_has_body(el5)) {
+            xt_function(el5, f5);
+        } else if (ofs_str_eq(kd, "VarDecl") && ofs_str_eq(f5, src)) {
+            xt_global(el5);
+        }
+        k++;
+    }
+    xt_includes(read_file(src), dirname(src));
+    xt_close_deps();
+    return xt_compose(standalone);
+}
+
+// RecordDecl de struct completo (union e enum ficam de fora)
+vein xt_is_struct_decl(el: obsidian) -> bool {
+    if (!xj_bool(xj_member(el, "completeDefinition"))) { return false; }
+    return ofs_str_eq(xj_str(xj_member(el, "tagUsed")), "struct");
+}
+
+vein xt_has_body(el: obsidian) -> bool {
+    forge kids = xt_inner(el);
+    forge i = 0;
+    while (i < ofs_array_len(kids)) {
+        forge c: obsidian = ofs_array_get(kids, i);
+        if (ofs_str_eq(xt_kind(c), "CompoundStmt")) { return true; }
+        i++;
+    }
+    return false;
+}
+
+// variavel global do .c: escalar ou struct com inicializador constante
+vein xt_global(vd: obsidian) -> void {
+    forge nm = xt_name(xj_str(xj_member(vd, "name")));
+    if (ofs_str_contains(xt_qt(vd), "[")) {
+        xt_bad_fn(nm, "variavel global de array nao suportada", xt_line_of(vd));
+        return;
+    }
+    forge t = xt_map(xt_qt(vd), xt_dqt(vd));
+    if (ofs_str_len(t) == 0) {
+        xt_bad_fn(nm, "tipo de variavel global nao suportado", xt_line_of(vd));
+        return;
+    }
+    forge init = xt_opt(vd, 0);
+    _xt_out = [];
+    _xt_pre = [];
+    _xt_ind = 0;
+    _xt_fail = "";
+    _xt_nohoist = 1;
+    forge v = "";
+    if (ofs_str_len(init) > 0) { v = xt_expr(init); }
+    _xt_nohoist = 0;
+    if (ofs_array_len(_xt_pre) > 0 || ofs_str_len(_xt_fail) > 0) {
+        xt_bad_fn(nm, "inicializador de global nao constante", xt_line_of(vd));
+        return;
+    }
+    if (ofs_str_len(v) == 0 && xt_is_ptr(t)) {
+        ofs_array_push(_xt_globals, "forge " + nm + ": " + t + " = null;");
+    } else if (ofs_str_len(v) == 0) {
+        ofs_array_push(_xt_globals, "forge " + nm + ": " + t + ";");
+    } else {
+        ofs_array_push(_xt_globals, "forge " + nm + ": " + t + " = " + v + ";");
+    }
+}
+
+// funcoes que chamam uma funcao nao traduzida tambem nao saem (fecho de dependencias)
+vein xt_close_deps() -> void {
+    forge mudou = true;
+    while (mudou) {
+        mudou = false;
+        forge i = 0;
+        while (i < ofs_array_len(_xt_fn_names)) {
+            forge calls: obsidian = ofs_array_get(_xt_fn_calls, i);
+            forge j = 0;
+            while (j < ofs_array_len(_xt_bad)) {
+                forge b: obsidian = ofs_array_get(_xt_bad, j);
+                if (xt_csv_has(calls, b)) {
+                    forge nm: obsidian = ofs_array_get(_xt_fn_names, i);
+                    forge fn_bad = false;
+                    forge q = 0;
+                    while (q < ofs_array_len(_xt_bad)) {
+                        forge bq: obsidian = ofs_array_get(_xt_bad, q);
+                        if (ofs_str_eq(bq, nm)) { fn_bad = true; }
+                        q++;
+                    }
+                    if (!fn_bad) {
+                        forge why = "depende de funcao nao traduzida";
+                        if (_xt_standalone) { why = "depende de '" + b + "', que nao foi traduzida"; }
+                        xt_bad_fn(nm, why, ofs_array_get(_xt_fn_line, i));
+                        mudou = true;
+                    }
+                }
+                j++;
+            }
+            i++;
+        }
+    }
+}
+
+// o nome aparece na lista separada por virgula?
+vein xt_csv_has(csv: obsidian, nome: obsidian) -> bool {
+    forge n = ofs_str_len(csv);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(csv, i) == 44) {
+            if (ofs_str_eq(ofs_str_substr(csv, start, i - start), nome)) { return true; }
+            start = i + 1;
+        }
+        i++;
+    }
+    return false;
+}
+
+// texto final: cabecalho, attach, constantes, structs, globais, funcoes, comentarios
+vein xt_compose(standalone: bool) -> obsidian {
+    forge lines: Array<obsidian> = [];
+    if (standalone) {
+        ofs_array_push(lines, "// Gerado por `ofs translate` a partir de " + xt_basename(_xt_src) + " (C -> OFS).");
+        ofs_array_push(lines, "// Nao edite a mao: gere de novo com `ofs translate`. Limites: docs/TOOLS.md.");
+        ofs_array_push(lines, "//! claim rift");
+    } else {
+        ofs_array_push(lines, "// xenolith c: traduzido de " + xt_basename(_xt_src) + " (nao edite; o cache refaz)");
+    }
+    forge i = 0;
+    while (i < ofs_array_len(_xt_attach)) {
+        forge sp: obsidian = ofs_array_get(_xt_attach, i);
+        ofs_array_push(lines, "attach {xenolith:" + sp + "}");
+        i++;
+    }
+    i = 0;
+    while (i < ofs_array_len(_xt_consts)) {
+        ofs_array_push(lines, ofs_array_get(_xt_consts, i));
+        i++;
+    }
+    i = 0;
+    while (i < ofs_array_len(_xt_st_names)) {
+        forge sn: obsidian = ofs_array_get(_xt_st_names, i);
+        forge fl: obsidian = ofs_array_get(_xt_st_fields, i);
+        if (ofs_str_len(fl) > 0) {
+            ofs_array_push(lines, "monolith " + sn + " layout(c) {");
+            forge fn = xt_fields_names(fl);
+            forge ft = xt_fields_types(fl);
+            forge j = 0;
+            while (j < ofs_array_len(fn)) {
+                forge fnm: obsidian = ofs_array_get(fn, j);
+                forge ftp: obsidian = ofs_array_get(ft, j);
+                ofs_array_push(lines, "    " + fnm + ": " + ftp + ";");
+                j++;
+            }
+            ofs_array_push(lines, "}");
+        } else {
+            forge why = "struct nao suportado (campo com array, bitfield ou tipo desconhecido)";
+            if (standalone) { ofs_array_push(lines, "// xenolith: nao traduzido: struct " + sn + ": " + why); }
+            else { ofs_array_push(lines, "// xenolith: nao traduzido: " + why); }
+        }
+        i++;
+    }
+    i = 0;
+    while (i < ofs_array_len(_xt_globals)) {
+        ofs_array_push(lines, ofs_array_get(_xt_globals, i));
+        i++;
+    }
+    i = 0;
+    while (i < ofs_array_len(_xt_fn_names)) {
+        forge fnm: obsidian = ofs_array_get(_xt_fn_names, i);
+        if (!xt_is_bad(fnm)) { ofs_array_push(lines, ofs_array_get(_xt_fn_text, i)); }
+        i++;
+    }
+    i = 0;
+    while (i < ofs_array_len(_xt_bad)) {
+        forge bn: obsidian = ofs_array_get(_xt_bad, i);
+        forge bw: obsidian = ofs_array_get(_xt_bad_why, i);
+        forge bl: stone = ofs_array_get(_xt_bad_line, i);
+        forge where = xt_basename(_xt_src) + ":" + ofs_stone_to_obsidian(bl);
+        if (standalone) {
+            ofs_array_push(lines, "// xenolith: nao traduzido: " + bn + " (" + bw + ") (" + where + ")");
+        } else {
+            ofs_array_push(lines, "// xenolith: nao traduzido: " + bw + " (" + where + ")");
+        }
+        i++;
+    }
+    if (standalone) {
+        ofs_array_push(lines, "// ofs translate: " + ofs_stone_to_obsidian(_xt_nfn_ok) + " funcao(oes) traduzida(s), " + ofs_stone_to_obsidian(_xt_nfn_bad) + " nao traduzida(s)");
+    }
+    return join_parts_nl(lines) + "\n";
+}
+
+// a funcao esta na lista de nao traduzidas?
+vein xt_is_bad(nm: obsidian) -> bool {
+    forge j = 0;
+    while (j < ofs_array_len(_xt_bad)) {
+        forge b: obsidian = ofs_array_get(_xt_bad, j);
+        if (ofs_str_eq(b, nm)) { return true; }
+        j++;
+    }
+    return false;
+}
+
+// tipos dos campos de "a:T;b:U;" em ordem
+vein xt_fields_types(fl: obsidian) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge n = ofs_str_len(fl);
+    forge start = 0;
+    forge i = 0;
+    while (i <= n) {
+        if (i == n || ofs_str_char_at(fl, i) == 59) {
+            if (i > start) {
+                forge item = ofs_str_substr(fl, start, i - start);
+                forge colon = xt_index_of(item, ":");
+                ofs_array_push(out, ofs_str_substr(item, colon + 1, ofs_str_len(item) - colon - 1));
+            }
+            start = i + 1;
+        }
+        i++;
+    }
+    return out;
+}
+
+// ── Entradas: `ofs translate` e `attach {xenolith:c:...}` ───────────────
+// variaveis do attach: falhas de funcoes que o programa pode usar
+forge _xt_att_name: Array<obsidian> = [];
+forge _xt_att_why: Array<obsidian> = [];
+forge _xt_att_file: Array<obsidian> = [];
+forge _xt_att_line: Array<stone> = [];
+
+// `attach {xenolith:c:...}` (o resto do spec e o caminho do .c)
+vein xt_is_c_spec(spec: obsidian) -> bool {
+    return xj_starts(spec, "c:");
+}
+
+// opcoes do clang do traducao: alvo e cflags do xenolith
+vein xt_clang_flags() -> obsidian {
+    forge t = xeno_target();
+    forge tflag = "";
+    if (ofs_str_len(t) > 0) { tflag = " --target=" + sh_quote(t); }
+    return tflag + " " + _env("OFS_XENOLITH_CFLAGS");
+}
+
+// mtime e tamanho do .c (a chave do cache)
+vein xt_stamp(src: obsidian) -> obsidian {
+    forge cdir = xeno_cache_dir();
+    forge sf = cdir + "/.xt_stamp.txt";
+    system("mkdir -p " + sh_quote(cdir) + " && stat -L -c '%n %Y %s' " + sh_quote(src) + " > " + sh_quote(sf) + " 2>/dev/null; true");
+    if (file_exists(sf)) { return read_file(sf); }
+    return "";
+}
+
+// roda o clang: base.json (AST), base.m (-E -dD). "" se deu certo, senao a mensagem
+vein xt_clang_run(src: obsidian, base: obsidian) -> obsidian {
+    forge clang = xeno_clang();
+    forge flags = xt_clang_flags() + " " + sh_quote(src);
+    forge jf = base + ".json";
+    forge mf = base + ".m";
+    forge ef = base + ".err";
+    forge rf = base + ".rc";
+    system("mkdir -p " + sh_quote(xeno_cache_dir()) + " && " + sh_quote(clang) + " -x c -fsyntax-only -Xclang -ast-dump=json" + flags + " > " + sh_quote(jf) + " 2> " + sh_quote(ef) + "; echo $? > " + sh_quote(rf));
+    system(sh_quote(clang) + " -x c -E -dD" + flags + " > " + sh_quote(mf) + " 2>/dev/null; true");
+    forge rc = "";
+    if (file_exists(rf)) { rc = xj_trim(read_file(rf)); }
+    if (ofs_str_eq(rc, "0")) { return ""; }
+    if (ofs_str_eq(rc, "127")) { return "clang nao encontrado para traduzir (instale o clang ou aponte OFS_XENOLITH_CLANG)"; }
+    forge msg = "clang falhou (rc " + rc + ")";
+    if (file_exists(ef)) {
+        forge et = read_file(ef);
+        if (ofs_str_len(et) > 0) { msg = msg + ": " + xeno_first_line(et); }
+    }
+    return msg;
+}
+
+// apaga os intermediarios do clang
+vein xt_clang_clean(base: obsidian) -> void {
+    system("rm -f " + sh_quote(base + ".json") + " " + sh_quote(base + ".m") + " " + sh_quote(base + ".err") + " " + sh_quote(base + ".rc"));
+}
+
+// base do cache para um .c (com a chave completa, exceto o conteudo)
+vein xt_base(src: obsidian) -> obsidian {
+    forge stamp = xt_stamp(src);
+    forge key = xt_versao() + "|" + src + "|" + stamp + "|" + xeno_target() + "|" + _env("OFS_XENOLITH_CFLAGS") + "|" + xeno_clang();
+    return xeno_cache_dir() + "/xlt_" + ofs_stone_to_obsidian(xeno_hash1(key)) + "_" + ofs_stone_to_obsidian(xeno_hash2(key));
+}
+
+// `ofs translate arquivo.c`: 0 se deu certo; grava em output ou na saida padrao
+vein xt_standalone(input: obsidian, output: obsidian) -> stone {
+    forge src = normalize_path(input);
+    if (!file_exists(src)) {
+        semi_err("ofs translate: arquivo nao encontrado: " + input);
+        return 1;
+    }
+    forge base = xt_base(src);
+    forge err = xt_clang_run(src, base);
+    if (ofs_str_len(err) > 0) {
+        semi_err("ofs translate: " + err);
+        xt_clang_clean(base);
+        return 1;
+    }
+    forge json = read_file(base + ".json");
+    forge macros = "";
+    if (file_exists(base + ".m")) { macros = read_file(base + ".m"); }
+    forge text = xt_translate(src, json, macros, true);
+    xt_clang_clean(base);
+    // avisos: uma linha por funcao nao traduzida, com o motivo
+    forge i = 0;
+    while (i < ofs_array_len(_xt_bad)) {
+        forge bn: obsidian = ofs_array_get(_xt_bad, i);
+        forge bw: obsidian = ofs_array_get(_xt_bad_why, i);
+        forge bl: stone = ofs_array_get(_xt_bad_line, i);
+        semi_err("[AVISO DE TRADUCAO " + xt_basename(src) + ":" + ofs_stone_to_obsidian(bl) + "]: nao traduzido: " + bn + " (" + bw + ")");
+        i++;
+    }
+    forge resumo = "ofs translate: " + ofs_stone_to_obsidian(_xt_nfn_ok) + " funcao(oes) traduzida(s), " + ofs_stone_to_obsidian(_xt_nfn_bad) + " nao traduzida(s)";
+    semi_err(resumo);
+    if (ofs_str_len(output) == 0) {
+        write(1, text, ofs_str_len(text));
+        return 0;
+    }
+    if (!write_file(output, text)) {
+        semi_err("ofs translate: nao foi possivel gravar " + output);
+        return 1;
+    }
+    return 0;
+}
+
+// `attach {xenolith:c:lib.c}`: devolve o caminho do .ofs traduzido (no cache), ou "" com erro
+vein xt_attach_c(spec: obsidian, path: obsidian, file_line: stone) -> obsidian {
+    forge rel = ofs_str_substr(spec, 2, ofs_str_len(spec) - 2);
+    forge src = rel;
+    if (ofs_str_char_at(rel, 0) != 47) {
+        // relativo a pasta do arquivo que faz o attach (ou ao diretorio atual)
+        forge dir = dirname(path);
+        if (ofs_str_len(dir) == 0) { dir = "."; }
+        src = dir + "/" + rel;
+        if (ofs_str_char_at(src, 0) != 47) { src = _env("PWD") + "/" + src; }
+    }
+    src = normalize_path(src);
+    if (!file_exists(src)) {
+        xeno_error(path, file_line, "arquivo C '" + rel + "' nao encontrado", "o caminho e relativo a pasta do arquivo que faz o attach");
+        return "";
+    }
+    forge base = xt_base(src);
+    forge final_path = base + ".ofs";
+    forge fail_path = base + ".fail";
+    if (!file_exists(final_path)) {
+        forge err = xt_clang_run(src, base);
+        if (ofs_str_len(err) > 0) {
+            xeno_error(path, file_line, "C '" + rel + "': " + err, "confira o caminho do .c e as cflags (OFS_XENOLITH_CFLAGS)");
+            xt_clang_clean(base);
+            return "";
+        }
+        forge json = read_file(base + ".json");
+        forge macros = "";
+        if (file_exists(base + ".m")) { macros = read_file(base + ".m"); }
+        forge text = xt_translate(src, json, macros, false);
+        xt_clang_clean(base);
+        forge fails = "";
+        forge k = 0;
+        while (k < ofs_array_len(_xt_bad)) {
+            forge bn: obsidian = ofs_array_get(_xt_bad, k);
+            forge bw: obsidian = ofs_array_get(_xt_bad_why, k);
+            forge bl: stone = ofs_array_get(_xt_bad_line, k);
+            fails = fails + bn + "\t" + bw + "\t" + ofs_stone_to_obsidian(bl) + "\n";
+            k++;
+        }
+        write_file(base + ".tmp", text);
+        write_file(fail_path, fails);
+        system("mv -f " + sh_quote(base + ".tmp") + " " + sh_quote(final_path));
+    }
+    // falhas: entram na checagem de uso (fim da expansao do programa)
+    if (file_exists(fail_path)) {
+        forge ft = read_file(fail_path);
+        forge n = ofs_str_len(ft);
+        forge start = 0;
+        forge i = 0;
+        while (i <= n) {
+            if (i == n || ofs_str_char_at(ft, i) == 10) {
+                forge ln = ofs_str_substr(ft, start, i - start);
+                if (ofs_str_len(ln) > 0) {
+                    forge t1 = xt_index_of(ln, "\t");
+                    forge rest = ofs_str_substr(ln, t1 + 1, ofs_str_len(ln) - t1 - 1);
+                    forge t2 = xt_index_of(rest, "\t");
+                    ofs_array_push(_xt_att_name, ofs_str_substr(ln, 0, t1));
+                    ofs_array_push(_xt_att_why, ofs_str_substr(rest, 0, t2) + " (" + xt_basename(src) + ":" + ofs_str_substr(rest, t2 + 1, ofs_str_len(rest) - t2 - 1) + ")");
+                    ofs_array_push(_xt_att_file, path);
+                    ofs_array_push(_xt_att_line, file_line);
+                }
+                start = i + 1;
+            }
+            i++;
+        }
+    }
+    return final_path;
+}
+
+// funcao da lib que nao foi traduzida e que o programa usa: erro no attach
+vein xt_check_attach(out: obsidian) -> void {
+    if (ofs_array_len(_xt_att_name) == 0) { return; }
+    forge slots = xeno_words(out);
+    forge i = 0;
+    while (i < ofs_array_len(_xt_att_name)) {
+        forge nm: obsidian = ofs_array_get(_xt_att_name, i);
+        if (xeno_word_has(slots, 16384, nm)) {
+            forge why: obsidian = ofs_array_get(_xt_att_why, i);
+            forge fl: obsidian = ofs_array_get(_xt_att_file, i);
+            forge ln: stone = ofs_array_get(_xt_att_line, i);
+            xeno_error(fl, ln, "funcao '" + nm + "' do C nao foi traduzida: " + why, "use o cabecalho com xenolith:<arquivo.h> ou reescreva a funcao em OFS");
+        }
+        i++;
+    }
+}

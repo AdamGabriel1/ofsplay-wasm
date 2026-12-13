@@ -1,0 +1,105 @@
+claim rift
+
+// OFS sem libc (roadmap secao 6, L5): arquivos e diretorios pela syscall. stat, lstat e fstat
+// preenchem o struct stat do proprio kernel (igual ao da glibc nas duas arquiteturas), entao o
+// chamador le os campos com os deslocamentos do cabecalho. opendir/readdir/closedir leem
+// getdents64: o struct dirent de readdir e o dirent64 do kernel (d_name em +19).
+// mkdir, chmod, remove e getrandom ficam em libc_extra.ofs.
+// O_DIRECTORY depende da arquitetura (_nl_o_directory, nos arch_*.ofs).
+// Limites declarados: sem scandir/fts, sem chdir (o cwd do processo nao muda por OFS) e sem
+// O_CLOEXEC em opendir (o diretorio aberto herda para os filhos do posix_spawn).
+
+const NL_FS_AT_FDCWD: stone = -100;
+const NL_FS_NOFOLLOW: stone = 256;   // AT_SYMLINK_NOFOLLOW
+const NL_FS_REMOVEDIR: stone = 512; // AT_REMOVEDIR
+const NL_FS_BUF: stone = 32768;
+
+vein stat(path: obsidian, buf: *stone) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_newfstatat, NL_FS_AT_FDCWD, path as stone, _pr_ps(buf), 0, 0, 0)) as i32;
+}
+
+vein lstat(path: obsidian, buf: *stone) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_newfstatat, NL_FS_AT_FDCWD, path as stone, _pr_ps(buf), NL_FS_NOFOLLOW, 0, 0)) as i32;
+}
+
+vein fstat(fd: i32, buf: *stone) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_fstat, fd as stone, _pr_ps(buf), 0, 0, 0, 0)) as i32;
+}
+
+vein unlink(path: obsidian) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_unlinkat, NL_FS_AT_FDCWD, path as stone, 0, 0, 0, 0)) as i32;
+}
+
+vein rmdir(path: obsidian) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_unlinkat, NL_FS_AT_FDCWD, path as stone, NL_FS_REMOVEDIR, 0, 0, 0)) as i32;
+}
+
+vein rename(antes: obsidian, depois: obsidian) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_renameat, NL_FS_AT_FDCWD, antes as stone, NL_FS_AT_FDCWD, depois as stone, 0, 0)) as i32;
+}
+
+vein access(path: obsidian, modo: i32) -> i32 {
+    return _nl_ret(_sd_sc6(SYS_faccessat, NL_FS_AT_FDCWD, path as stone, modo as stone, 0, 0, 0)) as i32;
+}
+
+// getcwd: em buf (size bytes), ou em bloco novo se buf for 0. Devolve o texto, ou 0.
+vein getcwd(buf: *stone, size: stone) -> obsidian {
+    forge dst: stone = _pr_ps(buf);
+    forge tam = size;
+    if (dst == 0) {
+        if (tam == 0) { tam = 4096; }
+        dst = calloc(1, tam) as stone;
+    }
+    forge r = _sd_sc6(SYS_getcwd, dst, tam, 0, 0, 0, 0);
+    if (r < 0) { return null; }
+    return _pr_so(dst);
+}
+
+// texto a partir de um endereco (o `as` de ponteiro so vale dentro de fracture)
+vein _pr_so(p: stone) -> obsidian {
+    forge o: obsidian = "";
+    fracture { o = p as obsidian; }
+    return o;
+}
+
+// endereco de um ponteiro generico (o `as` so vale dentro de fracture)
+vein _pr_ps(p: *stone) -> stone {
+    forge x: stone = 0;
+    fracture { x = p as stone; }
+    return x;
+}
+
+// DIR: +0 descritor, +8 buffer de getdents64, +16 bytes validos, +24 posicao no buffer
+vein opendir(path: obsidian) -> *stone {
+    forge fd = _sd_sc6(SYS_openat, NL_FS_AT_FDCWD, path as stone, _nl_o_directory(), 0, 0, 0);
+    if (fd < 0) { return null; }
+    forge d: stone = calloc(1, 32) as stone;
+    _nl_put_u64(d, fd);
+    _nl_put_u64(d + 8, calloc(1, NL_FS_BUF) as stone);
+    return _nl_ptr(d);
+}
+
+// proxima entrada do diretorio (struct dirent do kernel), ou 0 no fim/erro
+vein readdir(dir: *stone) -> *stone {
+    forge d = _pr_ps(dir);
+    if (d == 0) { return null; }
+    if (_nl_u64(d + 24) >= _nl_u64(d + 16)) {
+        forge n = _sd_sc6(SYS_getdents64, _nl_u64(d), _nl_u64(d + 8), NL_FS_BUF, 0, 0, 0);
+        if (n <= 0) { return null; }
+        _nl_put_u64(d + 16, n);
+        _nl_put_u64(d + 24, 0);
+    }
+    forge ent = _nl_u64(d + 8) + _nl_u64(d + 24);
+    forge reclen = _nl_u16(ent + 16);
+    _nl_put_u64(d + 24, _nl_u64(d + 24) + reclen);
+    return _nl_ptr(ent);
+}
+
+vein closedir(dir: *stone) -> i32 {
+    forge d = _pr_ps(dir);
+    if (d == 0) { return -1; }
+    _sd_close(_nl_u64(d));
+    free(_nl_ptr(_nl_u64(d + 8)));
+    free(_nl_ptr(d));
+    return 0;
+}

@@ -1,0 +1,26 @@
+//! claim rift
+// reserva do xenolith (X4) para android/input.h: so as funcoes que a stdlib usa.
+// Gerada do clang do NDK (android26); nao edite a mao sem refazer a geracao.
+extern vein __system_property_get(a0: obsidian, a1: obsidian) -> i32
+extern vein ALooper_forThread() -> *stone
+extern vein ALooper_addFd(a0: *stone, a1: i32, a2: i32, a3: i32, a4: stone, a5: *stone) -> i32
+extern vein ALooper_removeFd(a0: *stone, a1: i32) -> i32
+extern vein AInputEvent_getType(a0: *stone) -> i32
+extern vein AInputEvent_getSource(a0: *stone) -> i32
+extern vein AKeyEvent_getAction(a0: *stone) -> i32
+extern vein AKeyEvent_getKeyCode(a0: *stone) -> i32
+extern vein AMotionEvent_getAction(a0: *stone) -> i32
+extern vein AMotionEvent_getEventTime(a0: *stone) -> stone
+extern vein AMotionEvent_getPointerCount(a0: *stone) -> stone
+extern vein AMotionEvent_getPointerId(a0: *stone, a1: stone) -> i32
+extern vein AMotionEvent_getX(a0: *stone, a1: stone) -> flux
+extern vein AMotionEvent_getY(a0: *stone, a1: stone) -> flux
+extern vein AMotionEvent_getHistorySize(a0: *stone) -> stone
+extern vein AMotionEvent_getHistoricalEventTime(a0: *stone, a1: stone) -> stone
+extern vein AMotionEvent_getHistoricalX(a0: *stone, a1: stone, a2: stone) -> flux
+extern vein AMotionEvent_getHistoricalY(a0: *stone, a1: stone, a2: stone) -> flux
+extern vein AInputQueue_attachLooper(a0: *stone, a1: *stone, a2: i32, a3: stone, a4: *stone) -> void
+extern vein AInputQueue_detachLooper(a0: *stone) -> void
+extern vein AInputQueue_getEvent(a0: *stone, a1: **stone) -> i32
+extern vein AInputQueue_preDispatchEvent(a0: *stone, a1: *stone) -> i32
+extern vein AInputQueue_finishEvent(a0: *stone, a1: *stone, a2: i32) -> void

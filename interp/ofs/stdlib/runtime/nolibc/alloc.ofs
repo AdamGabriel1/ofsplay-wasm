@@ -1,0 +1,266 @@
+claim rift
+
+attach {F:core.ofs}
+
+// OFS sem libc (roadmap, secao 6, L2c): alocador sobre mmap/munmap/mremap. Substitui o
+// xen_alloc.ofs e o malloc/calloc/realloc/free da libc nas variantes nolibc.
+//  - cabecalho de 16 bytes antes do ponteiro: pequeno = [classe 1..16, NL_MAGIC] (o mesmo
+//    formato que o reservoir.ofs da libc e o caminho inline do llvmgen leem: alloc/free
+//    inline funcionam sem libc); grande = [tamanho do mapa, NL_BIG];
+//  - classes pequenas de 16 em 16 bytes ate 256 (16 classes), lista livre por classe,
+//    blocos novos saem de uma slab de 256 KiB (mmap, ja zerada);
+//  - blocos maiores: mmap proprio (tamanho arredondado para pagina, marca BIG);
+//    realloc grande usa mremap (MREMAP_MAYMOVE), sem copia quando cresce no lugar;
+//  - memoria entregue sempre zerada (calloc e malloc);
+//  - threads (L3): a trava do alocador (__nl_hlock) nasce na primeira thread; sem threads o
+//    caminho e o de antes (sem trava, sem chamadas extras).
+// Um bloco liberado com free e so de quem o alocou (todos saem daqui).
+
+const NL_MAGIC: stone = 5712344846200426316;
+const NL_BIG: stone = 1234567892;
+const NL_SLAB: stone = 262144;
+
+forge __nl_heads: stone = 0;
+forge __nl_cur: stone = 0;
+forge __nl_end: stone = 0;
+
+vein _nl_heads() -> stone {
+    if (__nl_heads == 0) {
+        __nl_heads = _nl_map(4096);
+    }
+    return __nl_heads;
+}
+
+// zera n bytes (n multiplo de 16) em passos de 16: para blocos pequenos o rep stosb da
+// memset custa mais que a conta; o laco pode virar memset (sem recursao: memset e asm)
+vein _nl_zero(p: *stone, n: stone) -> void {
+    forge a: stone = p as stone;
+    forge i: stone = 0;
+    while (i < n) {
+        fracture {
+            forge w: *stone = (a + i) as *stone;
+            *w = 0;
+            forge w2: *stone = (a + i + 8) as *stone;
+            *w2 = 0;
+        }
+        i = i + 16;
+    }
+}
+
+// blocos ate 1 MiB (cabecalho incluso): classes de potencia de dois, com lista livre
+// (como os bins da libc: nao devolve ao sistema a cada free); acima, mmap proprio.
+const NL_BIGCACHE_MAX: stone = 1048576;
+
+vein _nl_pow2_ge(n: stone) -> stone {
+    forge k: stone = 12;
+    while ((1 << k) < n) { k = k + 1; }
+    return k;
+}
+
+vein _nl_alloc_big(size: stone) -> *stone {
+    if (size + 16 <= NL_BIGCACHE_MAX) {
+        forge k: stone = _nl_pow2_ge(size + 16);
+        forge slot: stone = _nl_heads() + (16 + k) * 8;
+        forge hp: stone = _nl_u64(slot);
+        if (hp != 0) {
+            _nl_put_u64(slot, _nl_u64(hp + 16));
+            // calloc so garante zero nos `size` bytes pedidos; zerar a classe inteira (ate o dobro)
+            // custava mais que a copia de um concat grande
+            _nl_zero((hp + 16) as *stone, (size + 15) & (0 - 16));
+            return (hp + 16) as *stone;
+        }
+        forge tot0: stone = 1 << k;
+        forge b0: stone = _nl_map(tot0);
+        if (b0 == 0) { return null; }
+        _nl_put_u64(b0, tot0);
+        _nl_put_u64(b0 + 8, NL_BIG);
+        return (b0 + 16) as *stone;
+    }
+    forge tot: stone = ((size + 16 + 4095) / 4096) * 4096;
+    forge b: stone = _nl_map(tot);
+    if (b == 0) { return null; }
+    _nl_put_u64(b, tot);
+    _nl_put_u64(b + 8, NL_BIG);
+    return (b + 16) as *stone;
+}
+
+vein _nl_alloc_small(size: stone) -> *stone {
+    forge k: stone = (size + 15) / 16;
+    forge cap: stone = k * 16;
+    forge heads: stone = _nl_heads();
+    if (heads == 0) { return null; }
+    forge slot: stone = heads + (k - 1) * 8;
+    forge hp: stone = _nl_u64(slot);
+    if (hp != 0) {
+        _nl_put_u64(slot, _nl_u64(hp));
+        _nl_zero(hp, cap);
+        return hp as *stone;
+    }
+    forge need: stone = cap + 16;
+    if (__nl_cur + need > __nl_end) {
+        forge sl: stone = _nl_map(NL_SLAB);
+        if (sl == 0) { return null; }
+        __nl_cur = sl;
+        __nl_end = sl + NL_SLAB;
+    }
+    forge base: stone = __nl_cur;
+    __nl_cur = base + need;
+    _nl_put_u64(base, k);
+    _nl_put_u64(base + 8, NL_MAGIC);
+    return (base + 16) as *stone;
+}
+
+// bloco zerado de pelo menos `size` bytes; null se a memoria acabar
+// trava do alocador: __nl_hlock nasce na primeira thread (thread.ofs); 0 = sem threads,
+// e entao a trava nao custa nada. Os nomes _nl_*_u sao as versoes sem trava (uso interno).
+forge __nl_hlock: stone = 0;
+
+vein _nl_hlk() -> void {
+    if (__nl_hlock != 0) { _nl_mtx_lock(__nl_hlock as *stone); }
+}
+
+vein _nl_hul() -> void {
+    if (__nl_hlock != 0) { _nl_mtx_unlock(__nl_hlock as *stone); }
+}
+
+vein xen_alloc(size: stone) -> *stone {
+    // caminho curto (sem threads, bloco pequeno com lista livre): sem chamadas e com poucos
+    // registradores, para nao pagar o quadro do caminho geral em todo malloc
+    if (__nl_hlock == 0 && size > 0 && size <= 256) {
+        forge k: stone = (size + 15) / 16;
+        forge slot: stone = __nl_heads + (k - 1) * 8;
+        forge hp: stone = _nl_u64(slot);
+        if (hp != 0) {
+            _nl_put_u64(slot, _nl_u64(hp));
+            _nl_zero(hp as *stone, k * 16);
+            return hp as *stone;
+        }
+    }
+    return _nl_alloc_geral(size);
+}
+
+// caminho geral: com trava quando ha threads, e o alocador completo
+vein _nl_alloc_geral(size: stone) -> *stone {
+    if (__nl_hlock == 0) { return _nl_xalloc(size); }
+    _nl_hlk();
+    forge r: *stone = _nl_xalloc(size);
+    _nl_hul();
+    return r;
+}
+
+vein _nl_xalloc(size: stone) -> *stone {
+    if (size <= 0) { size = 1; }
+    if (size > 256) { return _nl_alloc_big(size); }
+    return _nl_alloc_small(size);
+}
+
+vein malloc(size: stone) -> *stone {
+    return xen_alloc(size);
+}
+
+vein calloc(num: stone, size: stone) -> *stone {
+    return xen_alloc(num * size);
+}
+
+vein _nl_free_u(ptr: *stone) -> void {
+    if (ptr == null) { return; }
+    forge base: stone = (ptr as stone) - 16;
+    forge cap: stone = _nl_u64(base);
+    forge mk: stone = _nl_u64(base + 8);
+    if (mk == NL_MAGIC) {
+        forge k: stone = cap;
+        forge slot: stone = _nl_heads() + (k - 1) * 8;
+        _nl_put_u64(ptr as stone, _nl_u64(slot));
+        _nl_put_u64(slot, ptr as stone);
+        return;
+    }
+    if (mk == NL_BIG) {
+        if (cap <= NL_BIGCACHE_MAX) {
+            forge kf: stone = _nl_pow2_ge(cap);
+            forge slotf: stone = _nl_heads() + (16 + kf) * 8;
+            // o proximo da lista fica no 1o bloco util (base+16); o cabecalho nao muda
+            _nl_put_u64(base + 16, _nl_u64(slotf));
+            _nl_put_u64(slotf, base);
+        } else {
+            _sd_munmap(base, cap);
+        }
+    }
+}
+
+vein free(ptr: *stone) -> void {
+    // caminho curto (sem threads, bloco pequeno da classe): pequeno o bastante para o LLVM
+    // embutir em ofs_free; o resto vai ao _nl_free_geral
+    if (__nl_hlock == 0 && ptr != null) {
+        forge base: stone = (ptr as stone) - 16;
+        if (_nl_u64(base + 8) == NL_MAGIC) {
+            forge k: stone = _nl_u64(base);
+            forge slot: stone = __nl_heads + (k - 1) * 8;
+            _nl_put_u64(ptr as stone, _nl_u64(slot));
+            _nl_put_u64(slot, ptr as stone);
+            return;
+        }
+    }
+    _nl_free_geral(ptr);
+}
+
+vein _nl_free_geral(ptr: *stone) -> void {
+    if (__nl_hlock == 0) {
+        if (ptr == null) { return; }
+        _nl_free_u(ptr);
+        return;
+    }
+    _nl_hlk();
+    _nl_free_u(ptr);
+    _nl_hul();
+}
+
+vein xen_free(ptr: *stone) -> void {
+    free(ptr);
+}
+
+// bloco com pelo menos `size` bytes, preservando o conteudo antigo
+vein realloc(ptr: *stone, size: stone) -> *stone {
+    if (__nl_hlock == 0) { return _nl_realloc_u(ptr, size); }
+    _nl_hlk();
+    forge r: *stone = _nl_realloc_u(ptr, size);
+    _nl_hul();
+    return r;
+}
+
+vein _nl_realloc_u(ptr: *stone, size: stone) -> *stone {
+    if (ptr == null) { return _nl_xalloc(size); }
+    if (size <= 0) { size = 1; }
+    forge base: stone = (ptr as stone) - 16;
+    forge cap: stone = _nl_u64(base);
+    forge mk: stone = _nl_u64(base + 8);
+    if (mk == NL_BIG) {
+        // grande: mremap (move paginas, sem copiar). Ate 1 MiB as classes sao de potencia
+        // de dois (crescer dobra: poucas chamadas, como o realloc que cresce no lugar da libc)
+        forge need: stone = size + 16;
+        forge tot: stone = 0;
+        if (need <= NL_BIGCACHE_MAX) {
+            tot = 1 << _nl_pow2_ge(need);
+        } else {
+            tot = ((need + 4095) / 4096) * 4096;
+        }
+        if (tot == cap) { return ptr; }
+        // mremap(old, oldlen, newlen, MREMAP_MAYMOVE = 1)
+        forge nb: stone = _sd_sc6(SYS_mremap, base, cap, tot, 1, 0, 0);
+        if (nb < 0 && nb > -4096) { return null; }
+        _nl_put_u64(nb, tot);
+        _nl_put_u64(nb + 8, NL_BIG);
+        return (nb + 16) as *stone;
+    }
+    // pequeno: a capacidade e a classe (cap no cabecalho) vezes 16
+    cap = cap * 16;
+    if (size <= cap) { return ptr; }
+    forge np: *stone = _nl_xalloc(size);
+    if (np == null) { return null; }
+    memcpy(np, ptr, cap);
+    _nl_free_u(ptr);
+    return np;
+}
+
+vein xen_realloc(ptr: *stone, size: stone) -> *stone {
+    return realloc(ptr, size);
+}

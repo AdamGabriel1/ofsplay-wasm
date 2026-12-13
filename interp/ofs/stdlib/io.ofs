@@ -1,0 +1,192 @@
+// OFS Standard Library — I/O Module
+// Input/Output utility functions
+
+extern vein ofs_read_line() -> obsidian
+extern vein echo_obsidian_nn(s: obsidian) -> void
+extern vein ofs_obsidian_to_stone(s: obsidian) -> stone
+extern vein ofs_input_eof() -> stone
+
+// Note: echo() is a built-in. ofs_read_line() is provided by the runtime.
+
+// Mantido como era, para não mudar a saída de programas antigos.
+// Para código novo, use etch().
+vein prompt(message: obsidian) -> obsidian {
+    echo(message);
+    return ofs_read_line();
+}
+
+// ---------------------------------------------------------------
+// etch: entrada de dados
+//
+//   forge nome   = etch("Nome: ")               // texto
+//   forge cidade = etch("Cidade: ", "Cabedelo") // padrão se der só Enter
+//   forge idade  = etch_stone("Idade: ")        // inteiro, pergunta de novo se inválido
+//   forge altura = etch_crystal("Altura: ")     // decimal, aceita 1.75 ou 1,75
+//
+// A mensagem aparece na mesma linha da resposta (como cout << ... ; cin >> ...).
+// O \r do Windows é removido.
+// ---------------------------------------------------------------
+
+vein etch_is_space(c: stone) -> bool {
+    return c == 32 || c == 9 || c == 13 || c == 10;
+}
+
+// Tira espaços, tabs e \r/\n do começo e do fim.
+vein etch_trim(s: obsidian) -> obsidian {
+    if (s == null) { return ""; }
+    forge n = ofs_str_len(s);
+    forge ini = 0;
+    while (ini < n && etch_is_space(ofs_str_char_at(s, ini))) { ini++; }
+    forge fim = n;
+    while (fim > ini && etch_is_space(ofs_str_char_at(s, fim - 1))) { fim--; }
+    return ofs_str_substr(s, ini, fim - ini);
+}
+
+// Lê uma linha sem o \r final (Windows). Espaços do usuário são mantidos.
+vein etch_raw() -> obsidian {
+    forge s = ofs_read_line();
+    if (s == null) { return ""; }
+    forge n = ofs_str_len(s);
+    while (n > 0 && (ofs_str_char_at(s, n - 1) == 13 || ofs_str_char_at(s, n - 1) == 10)) { n--; }
+    return ofs_str_substr(s, 0, n);
+}
+
+vein etch(message: obsidian = "", fallback: obsidian = "") -> obsidian {
+    if (ofs_str_len(message) > 0) { echo_obsidian_nn(message); }
+    forge linha = etch_raw();
+    if (ofs_str_len(etch_trim(linha)) == 0) { return fallback; }
+    return linha;
+}
+
+// true se o texto é um inteiro: [+|-]digitos
+vein etch_is_stone(s: obsidian) -> bool {
+    forge n = ofs_str_len(s);
+    if (n == 0) { return false; }
+    forge i = 0;
+    forge c = ofs_str_char_at(s, 0);
+    if (c == 43 || c == 45) { i = 1; }
+    if (i >= n) { return false; }
+    while (i < n) {
+        c = ofs_str_char_at(s, i);
+        if (c < 48 || c > 57) { return false; }
+        i++;
+    }
+    return true;
+}
+
+// true se o texto é um decimal: [+|-]digitos[(.|,)digitos]
+vein etch_is_crystal(s: obsidian) -> bool {
+    forge n = ofs_str_len(s);
+    if (n == 0) { return false; }
+    forge i = 0;
+    forge c = ofs_str_char_at(s, 0);
+    if (c == 43 || c == 45) { i = 1; }
+    forge digitos = 0;
+    forge pontos = 0;
+    while (i < n) {
+        c = ofs_str_char_at(s, i);
+        if (c == 46 || c == 44) {
+            pontos++;
+            if (pontos > 1) { return false; }
+        } else {
+            if (c < 48 || c > 57) { return false; }
+            digitos++;
+        }
+        i++;
+    }
+    return digitos > 0;
+}
+
+// Converte "1.75", "-0,5", "3" em crystal (texto já validado por etch_is_crystal).
+vein etch_to_crystal(s: obsidian) -> crystal {
+    forge n = ofs_str_len(s);
+    forge i = 0;
+    forge neg = false;
+    forge c = ofs_str_char_at(s, 0);
+    if (c == 43 || c == 45) {
+        neg = c == 45;
+        i = 1;
+    }
+    forge valor: crystal = 0.0;
+    forge escala: crystal = 0.0;
+    while (i < n) {
+        c = ofs_str_char_at(s, i);
+        if (c == 46 || c == 44) {
+            escala = 1.0;
+        } else {
+            forge d: crystal = (c - 48) as crystal;
+            if (escala > 0.0) {
+                escala = escala / 10.0;
+                valor = valor + d * escala;
+            } else {
+                valor = valor * 10.0 + d;
+            }
+        }
+        i++;
+    }
+    if (neg) { return 0.0 - valor; }
+    return valor;
+}
+
+// Lê um inteiro. Se a resposta for inválida, mostra 'erro' e pergunta de novo.
+// Depois de 'tentativas' respostas inválidas (ou fim da entrada), devolve 'fallback'.
+// true se a ultima leitura do etch chegou ao fim da entrada (nada foi lido)
+vein etch_eof() -> bool {
+    return ofs_input_eof() != 0;
+}
+
+vein etch_stone(message: obsidian = "", erro: obsidian = "Digite um numero inteiro.", tentativas: stone = 5, fallback: stone = 0) -> stone {
+    forge t = 0;
+    while (t < tentativas) {
+        if (ofs_str_len(message) > 0) { echo_obsidian_nn(message); }
+        forge s = etch_trim(etch_raw());
+        if (etch_is_stone(s)) { return ofs_obsidian_to_stone(s); }
+        if (etch_eof()) { return fallback; }
+        t++;
+        if (t < tentativas && ofs_str_len(erro) > 0) { echo(erro); }
+    }
+    return fallback;
+}
+
+// Lê um decimal (aceita ponto ou vírgula). Mesmas regras do etch_stone.
+vein etch_crystal(message: obsidian = "", erro: obsidian = "Digite um numero.", tentativas: stone = 5, fallback: crystal = 0.0) -> crystal {
+    forge t = 0;
+    while (t < tentativas) {
+        if (ofs_str_len(message) > 0) { echo_obsidian_nn(message); }
+        forge s = etch_trim(etch_raw());
+        if (etch_is_crystal(s)) { return etch_to_crystal(s); }
+        if (etch_eof()) { return fallback; }
+        t++;
+        if (t < tentativas && ofs_str_len(erro) > 0) { echo(erro); }
+    }
+    return fallback;
+}
+
+// Le uma linha e devolve os valores separados por espaco ou tab: "1 2  3" da
+// tres textos ("1", "2", "3"). Com a entrada acabada, devolve uma lista vazia.
+vein etch_split(message: obsidian = "") -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    if (ofs_str_len(message) > 0) { echo_obsidian_nn(message); }
+    forge linha = etch_raw();
+    forge n = ofs_str_len(linha);
+    forge i = 0;
+    while (i < n) {
+        while (i < n && etch_is_space(ofs_str_char_at(linha, i))) { i++; }
+        forge ini = i;
+        while (i < n && !etch_is_space(ofs_str_char_at(linha, i))) { i++; }
+        if (i > ini) { ofs_array_push(out, ofs_str_substr(linha, ini, i - ini)); }
+    }
+    return out;
+}
+
+vein print_separator(ch: obsidian, count: stone) {
+    forge line: obsidian = "";
+    cycle (forge i = 0; i < count; i++) {
+        line = line + ch;
+    }
+    echo(line);
+}
+
+vein print_header(title: obsidian) {
+    echo("=== " + title + " ===");
+}

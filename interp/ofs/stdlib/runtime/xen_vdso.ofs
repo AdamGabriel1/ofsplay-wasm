@@ -1,0 +1,214 @@
+claim abyss
+
+// xen_vdso (L1b): o vDSO do Linux, lido em OFS, sem libc. Serve so a via direta do
+// xen_sys (xen_sys_direta_linux_<arq>.ofs, antes de xen_sys_direta_wrap.ofs).
+// Passos:
+//  1. AT_SYSINFO_EHDR (33) do /proc/self/auxv: endereco da imagem ELF do vDSO na
+//     memoria do processo (o kernel a mapeia la; o auxv e lido pelo arquivo, sem
+//     getauxval, para nao criar um simbolo da libc).
+//  2. Cabecalho ELF64 (little-endian) e program headers: PT_LOAD (o bias: endereco
+//     real = ehdr + p_offset - p_vaddr do primeiro PT_LOAD) e PT_DYNAMIC.
+//  3. Entradas do dynamic: DT_HASH/DT_GNU_HASH (contagem de simbolos), DT_STRTAB,
+//     DT_SYMTAB e DT_VERSYM. Todos os enderecos das entradas sao do link: somam-se
+//     ao bias.
+//  4. Procura __vdso_clock_gettime (x86-64) ou __kernel_clock_gettime (aarch64):
+//     simbolo FUNC definido e sem o bit de versao oculta (0x8000 em versym).
+// O endereco fica num global, resolvido uma vez (estado 0 = nao procurado,
+// 1 = achado, -1 = nao existe, ou OFS_VDSO=off). Sem vDSO, o xen_sys usa a syscall.
+// Le-se so memoria do proprio processo, em little-endian (x86-64 e aarch64).
+// Tags do dynamic em decimal (a linguagem nao tem o literal hex aqui): DT_GNU_HASH
+// 0x6ffffef5 = 1879047925; DT_VERSYM 0x6ffffff0 = 1879048176; ELF 0x464c457f = 1179403647.
+
+forge _vd_estado: stone = 0;
+forge _vd_fn: stone = 0;
+forge _vd_bias: stone = 0;
+forge _vd_strtab: stone = 0;
+forge _vd_symtab: stone = 0;
+forge _vd_versym: stone = 0;
+forge _vd_nsym: stone = 0;
+
+abyss vein _vd_u8(a: stone) -> stone {
+    forge r: stone = 0;
+    fracture { forge p: *u8 = a as *u8; r = *p as stone; }
+    return r;
+}
+
+abyss vein _vd_u16(a: stone) -> stone {
+    forge r: stone = 0;
+    fracture { forge p: *u16 = a as *u16; r = *p as stone; }
+    return r;
+}
+
+abyss vein _vd_u32(a: stone) -> stone {
+    forge r: stone = 0;
+    fracture { forge p: *u32 = a as *u32; r = *p as stone; }
+    return r;
+}
+
+abyss vein _vd_u64(a: stone) -> stone {
+    forge r: stone = 0;
+    fracture { forge p: *u64 = a as *u64; r = *p as stone; }
+    return r;
+}
+
+// AT_SYSINFO_EHDR do auxv do processo, ou 0.
+vein _vd_auxv_ehdr() -> stone {
+    forge fd = _sd_openat(-100, _sd_t("/proc/self/auxv"), 0, 0);
+    if (fd < 0) { return 0; }
+    forge n: stone = 4096;
+    forge buf: *stone = xen_alloc(n);
+    forge base = _sd_p(buf);
+    forge tot: stone = 0;
+    forge lidos: stone = 1;
+    while (lidos > 0 && tot < n) {
+        lidos = _sd_read(fd, base + tot, n - tot);
+        if (lidos < 0) { lidos = 0; }
+        tot = tot + lidos;
+    }
+    _sd_close(fd);
+    forge achado: stone = 0;
+    forge k: stone = 0;
+    while (k + 16 <= tot) {
+        forge tipo = _vd_u64(base + k);
+        if (tipo == 0) { k = tot; }
+        else {
+            if (tipo == 33) { achado = _vd_u64(base + k + 8); k = tot; }
+            else { k = k + 16; }
+        }
+    }
+    xen_free(buf);
+    return achado;
+}
+
+// Contagem de simbolos pelo DT_GNU_HASH: o maior indice de bucket, andado pela
+// cadeia ate o bit de fim (1) de um elemento.
+abyss vein _vd_conta_gnu(g: stone) -> stone {
+    forge nb = _vd_u32(g);
+    forge symoff = _vd_u32(g + 4);
+    forge bloom = _vd_u32(g + 8);
+    forge buckets = g + 16 + bloom * 8;
+    forge chain = buckets + nb * 4;
+    forge m: stone = 0;
+    forge i: stone = 0;
+    while (i < nb) {
+        forge b = _vd_u32(buckets + i * 4);
+        if (b > m) { m = b; }
+        i = i + 1;
+    }
+    if (m < symoff) { return symoff; }
+    forge idx = m;
+    while ((_vd_u32(chain + (idx - symoff) * 4) & 1) == 0) { idx = idx + 1; }
+    return idx + 1;
+}
+
+// Compara o nome C na memoria com a string OFS (inclusive o NUL final).
+abyss vein _vd_igual(a: stone, nome: obsidian) -> bool {
+    forge n = ofs_str_len(nome);
+    forge j: stone = 0;
+    while (j < n) {
+        if (_vd_u8(a + j) != ofs_str_char_at(nome, j)) { return false; }
+        j = j + 1;
+    }
+    return _vd_u8(a + n) == 0;
+}
+
+// Procura um simbolo FUNC definido e visivel com esse nome. Devolve o endereco ou 0.
+abyss vein _vd_acha(nome: obsidian) -> stone {
+    forge i: stone = 0;
+    while (i < _vd_nsym) {
+        forge sym = _vd_symtab + i * 24;
+        forge info = _vd_u8(sym + 4);
+        forge shndx = _vd_u16(sym + 6);
+        if ((info & 15) == 2 && shndx != 0) {
+            forge oculto: stone = 0;
+            if (_vd_versym != 0) { oculto = _vd_u16(_vd_versym + i * 2) & 32768; }
+            if (oculto == 0 && _vd_igual(_vd_strtab + _vd_u32(sym), nome)) {
+                return _vd_bias + _vd_u64(sym + 8);
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Le o ELF do vDSO e preenche os globais _vd_*. Devolve 1 se achou o relogio.
+abyss vein _vd_le_elf(ehdr: stone) -> stone {
+    if (_vd_u32(ehdr) != 1179403647) { return 0; }
+    forge phoff = _vd_u64(ehdr + 32);
+    forge phent = _vd_u16(ehdr + 54);
+    forge phnum = _vd_u16(ehdr + 56);
+    forge bias: stone = 0;
+    forge bias_ok: stone = 0;
+    forge dyn: stone = 0;
+    forge i: stone = 0;
+    while (i < phnum) {
+        forge ph = ehdr + phoff + i * phent;
+        forge tipo = _vd_u32(ph);
+        if (tipo == 1 && bias_ok == 0) {
+            bias = ehdr + _vd_u64(ph + 8) - _vd_u64(ph + 16);
+            bias_ok = 1;
+        }
+        if (tipo == 2) { dyn = _vd_u64(ph + 16); }
+        i = i + 1;
+    }
+    if (bias_ok == 0 || dyn == 0) { return 0; }
+    dyn = bias + dyn;
+    forge hash: stone = 0;
+    forge gnu: stone = 0;
+    forge strtab: stone = 0;
+    forge symtab: stone = 0;
+    forge versym: stone = 0;
+    forge d: stone = dyn;
+    forge tag = _vd_u64(d);
+    while (tag != 0) {
+        forge val = _vd_u64(d + 8);
+        if (tag == 4) { hash = bias + val; }
+        if (tag == 5) { strtab = bias + val; }
+        if (tag == 6) { symtab = bias + val; }
+        if (tag == 1879047925) { gnu = bias + val; }
+        if (tag == 1879048176) { versym = bias + val; }
+        d = d + 16;
+        tag = _vd_u64(d);
+    }
+    if (strtab == 0 || symtab == 0) { return 0; }
+    forge nsym: stone = 0;
+    if (hash != 0) { nsym = _vd_u32(hash + 4); }
+    else { if (gnu != 0) { nsym = _vd_conta_gnu(gnu); } }
+    if (nsym <= 0) { return 0; }
+    _vd_bias = bias;
+    _vd_strtab = strtab;
+    _vd_symtab = symtab;
+    _vd_versym = versym;
+    _vd_nsym = nsym;
+    return 1;
+}
+
+// Resolve o endereco do relogio do vDSO uma vez. Devolve 0 se nao ha vDSO.
+abyss vein _vd_inicia() -> stone {
+    _vd_estado = -1;
+    if (ofs_str_eq(ofs_getenv("OFS_VDSO"), "off")) { _met_log("vdso desligado (OFS_VDSO=off)"); return 0; }
+    forge ehdr = _vd_auxv_ehdr();
+    if (ehdr == 0) { return 0; }
+    if (_vd_le_elf(ehdr) == 0) { return 0; }
+    forge f = _vd_acha("__vdso_clock_gettime");
+    if (f == 0) { f = _vd_acha("__kernel_clock_gettime"); }
+    if (f == 0) { return 0; }
+    _vd_fn = f;
+    _vd_estado = 1;
+    _met_log("vdso clock_gettime achado");
+    return f;
+}
+
+// Endereco de clock_gettime do vDSO, ou 0 (usar a syscall).
+abyss vein xen_vdso_clock() -> stone {
+    if (_vd_estado == 0) { return _vd_inicia(); }
+    if (_vd_estado == 1) { return _vd_fn; }
+    return 0;
+}
+
+// Chamada ao clock_gettime do vDSO (ABI C). 0 em sucesso, -1 em erro.
+abyss vein xen_vdso_chama(f: stone, clk: stone, ts: stone) -> stone {
+    forge r = fault_call(f, clk, ts);
+    if ((r & 4294967295) != 0) { return -1; }
+    return 0;
+}

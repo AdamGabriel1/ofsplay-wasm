@@ -1,0 +1,361 @@
+// OFS Standard Library — vecmath: vetores e matrizes 3D (fase G5 do plano GPU).
+//
+// Representacao: vetor = Array<crystal> de 3 (v3) ou 4 (v4) valores; matriz =
+// Array<crystal> de 16 valores em COLUNA-MAIOR (como o OpenGL): o elemento
+// (linha r, coluna c) fica em m[c * 4 + r]. Tudo em f64 (crystal); a conversao
+// para f32 (upload para a GPU) e feita pelo gpu3d.
+//
+// Funcoes (todas devolvem um Array novo; nao alteram as entradas):
+//   v3(x, y, z)  v4(x, y, z, w)  v3_add  v3_sub  v3_scale  v3_dot  v3_cross
+//   v3_len  v3_norm
+//   mat4_identity()        mat4_mul(a, b)  (a * b: aplica b antes de a)
+//   mat4_translate(x, y, z)  mat4_scale(x, y, z)
+//   mat4_rotate(eixo_x, eixo_y, eixo_z, radianos)   (rotacao em torno do eixo)
+//   mat4_perspective(fovy_rad, aspecto, perto, longe)  (clip do OpenGL, z em -1..1)
+//   mat4_ortho(esq, dir, baixo, cima, perto, longe)
+//   mat4_look_at(olho, alvo, cima)   (matriz de visao)
+//   mat4_transpose(m)  mat4_inverse(m)  mat4_normal(m) (inversa-transposta: normais)
+//   mat4_mul_v4(m, v)  mat4_point(m, x, y, z) -> v3 ja dividido por w
+//
+// mat4_inverse de matriz singular devolve a identidade (use mat4_det para checar).
+// Constantes: vecmath.PI.
+//
+//   attach {vecmath}
+//   forge m = vecmath.mat4_mul(vecmath.mat4_perspective(0.9, 1.33, 0.1, 100.0),
+//                              vecmath.mat4_translate(0.0, 0.0, -5.0));
+
+claim rift, abyss
+
+attach {canvas}
+
+extern vein sin(x: crystal) -> crystal
+extern vein cos(x: crystal) -> crystal
+extern vein tan(x: crystal) -> crystal
+extern vein sqrt(x: crystal) -> crystal
+extern vein fabs(x: crystal) -> crystal
+
+namespace vecmath {
+    forge PI: crystal = 3.141592653589793;
+
+    vein _zeros(n: stone) -> Array<crystal> {
+        forge a: Array<crystal> = [];
+        forge i: stone = 0;
+        while (i < n) {
+            ofs_array_push(a, 0.0);
+            i = i + 1;
+        }
+        return a;
+    }
+
+    vein v3(x: crystal, y: crystal, z: crystal) -> Array<crystal> {
+        forge a = _zeros(3);
+        a[0] = x;
+        a[1] = y;
+        a[2] = z;
+        return a;
+    }
+
+    vein v4(x: crystal, y: crystal, z: crystal, w: crystal) -> Array<crystal> {
+        forge a = _zeros(4);
+        a[0] = x;
+        a[1] = y;
+        a[2] = z;
+        a[3] = w;
+        return a;
+    }
+
+    vein v3_add(a: Array<crystal>, b: Array<crystal>) -> Array<crystal> {
+        return v3(a[0] + b[0], a[1] + b[1], a[2] + b[2]);
+    }
+
+    vein v3_sub(a: Array<crystal>, b: Array<crystal>) -> Array<crystal> {
+        return v3(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    }
+
+    vein v3_scale(a: Array<crystal>, s: crystal) -> Array<crystal> {
+        return v3(a[0] * s, a[1] * s, a[2] * s);
+    }
+
+    vein v3_dot(a: Array<crystal>, b: Array<crystal>) -> crystal {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    }
+
+    vein v3_cross(a: Array<crystal>, b: Array<crystal>) -> Array<crystal> {
+        return v3(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
+    }
+
+    vein v3_len(a: Array<crystal>) -> crystal {
+        return sqrt(v3_dot(a, a));
+    }
+
+    // Vetor de comprimento 1; zero continua zero
+    vein v3_norm(a: Array<crystal>) -> Array<crystal> {
+        forge l = v3_len(a);
+        if (l == 0.0) { return v3(0.0, 0.0, 0.0); }
+        return v3_scale(a, 1.0 / l);
+    }
+
+    vein mat4_identity() -> Array<crystal> {
+        forge m = _zeros(16);
+        m[0] = 1.0;
+        m[5] = 1.0;
+        m[10] = 1.0;
+        m[15] = 1.0;
+        return m;
+    }
+
+    // a * b (coluna-maior): res[c][r] = sum_k a[k][r] * b[c][k]
+    vein mat4_mul(a: Array<crystal>, b: Array<crystal>) -> Array<crystal> {
+        forge m = _zeros(16);
+        forge c = 0;
+        while (c < 4) {
+            forge r = 0;
+            while (r < 4) {
+                forge s: crystal = 0.0;
+                forge k = 0;
+                while (k < 4) {
+                    s = s + a[k * 4 + r] * b[c * 4 + k];
+                    k = k + 1;
+                }
+                m[c * 4 + r] = s;
+                r = r + 1;
+            }
+            c = c + 1;
+        }
+        return m;
+    }
+
+    vein mat4_translate(x: crystal, y: crystal, z: crystal) -> Array<crystal> {
+        forge m = mat4_identity();
+        m[12] = x;
+        m[13] = y;
+        m[14] = z;
+        return m;
+    }
+
+    vein mat4_scale(x: crystal, y: crystal, z: crystal) -> Array<crystal> {
+        forge m = mat4_identity();
+        m[0] = x;
+        m[5] = y;
+        m[10] = z;
+        return m;
+    }
+
+    // Rotacao de `ang` radianos em torno do eixo (ex, ey, ez); o eixo e normalizado
+    vein mat4_rotate(ex: crystal, ey: crystal, ez: crystal, ang: crystal) -> Array<crystal> {
+        forge eixo = v3_norm(v3(ex, ey, ez));
+        forge x = eixo[0];
+        forge y = eixo[1];
+        forge z = eixo[2];
+        forge c = cos(ang);
+        forge s = sin(ang);
+        forge t = 1.0 - c;
+        forge m = mat4_identity();
+        m[0] = t * x * x + c;
+        m[1] = t * x * y + s * z;
+        m[2] = t * x * z - s * y;
+        m[4] = t * x * y - s * z;
+        m[5] = t * y * y + c;
+        m[6] = t * y * z + s * x;
+        m[8] = t * x * z + s * y;
+        m[9] = t * y * z - s * x;
+        m[10] = t * z * z + c;
+        return m;
+    }
+
+    vein mat4_perspective(fovy: crystal, aspecto: crystal, perto: crystal, longe: crystal) -> Array<crystal> {
+        forge f = 1.0 / tan(fovy / 2.0);
+        forge m = _zeros(16);
+        m[0] = f / aspecto;
+        m[5] = f;
+        m[10] = (longe + perto) / (perto - longe);
+        m[11] = -1.0;
+        m[14] = 2.0 * longe * perto / (perto - longe);
+        return m;
+    }
+
+    vein mat4_ortho(esq: crystal, dir: crystal, baixo: crystal, cima: crystal, perto: crystal, longe: crystal) -> Array<crystal> {
+        forge m = mat4_identity();
+        m[0] = 2.0 / (dir - esq);
+        m[5] = 2.0 / (cima - baixo);
+        m[10] = -2.0 / (longe - perto);
+        m[12] = -(dir + esq) / (dir - esq);
+        m[13] = -(cima + baixo) / (cima - baixo);
+        m[14] = -(longe + perto) / (longe - perto);
+        return m;
+    }
+
+    // Matriz de visao: olha de `olho` para `alvo`, com `cima` como "para cima"
+    vein mat4_look_at(olho: Array<crystal>, alvo: Array<crystal>, cima: Array<crystal>) -> Array<crystal> {
+        forge f = v3_norm(v3_sub(alvo, olho));
+        forge s = v3_norm(v3_cross(f, cima));
+        forge u = v3_cross(s, f);
+        forge m = mat4_identity();
+        m[0] = s[0];
+        m[4] = s[1];
+        m[8] = s[2];
+        m[1] = u[0];
+        m[5] = u[1];
+        m[9] = u[2];
+        m[2] = -f[0];
+        m[6] = -f[1];
+        m[10] = -f[2];
+        m[12] = -v3_dot(s, olho);
+        m[13] = -v3_dot(u, olho);
+        m[14] = v3_dot(f, olho);
+        return m;
+    }
+
+    vein mat4_transpose(a: Array<crystal>) -> Array<crystal> {
+        forge m = _zeros(16);
+        forge c = 0;
+        while (c < 4) {
+            forge r = 0;
+            while (r < 4) {
+                m[c * 4 + r] = a[r * 4 + c];
+                r = r + 1;
+            }
+            c = c + 1;
+        }
+        return m;
+    }
+
+    // Determinante (expansao por linhas da matriz 4x4)
+    vein mat4_det(a: Array<crystal>) -> crystal {
+        forge aug = _zeros(16);
+        forge i = 0;
+        while (i < 16) {
+            aug[i] = a[i];
+            i = i + 1;
+        }
+        forge det: crystal = 1.0;
+        forge col = 0;
+        while (col < 4) {
+            // pivo: maior |valor| na coluna, a partir da linha col
+            forge piv = col;
+            forge r = col + 1;
+            while (r < 4) {
+                if (fabs(aug[col * 4 + r]) > fabs(aug[col * 4 + piv])) { piv = r; }
+                r = r + 1;
+            }
+            if (aug[col * 4 + piv] == 0.0) { return 0.0; }
+            if (piv != col) {
+                forge k = 0;
+                while (k < 4) {
+                    forge tmp = aug[k * 4 + col];
+                    aug[k * 4 + col] = aug[k * 4 + piv];
+                    aug[k * 4 + piv] = tmp;
+                    k = k + 1;
+                }
+                det = -det;
+            }
+            forge p = aug[col * 4 + col];
+            det = det * p;
+            r = col + 1;
+            while (r < 4) {
+                forge fator = aug[col * 4 + r] / p;
+                forge k2 = col;
+                while (k2 < 4) {
+                    aug[k2 * 4 + r] = aug[k2 * 4 + r] - fator * aug[k2 * 4 + col];
+                    k2 = k2 + 1;
+                }
+                r = r + 1;
+            }
+            col = col + 1;
+        }
+        return det;
+    }
+
+    // Inversa por Gauss-Jordan com pivo parcial; singular -> identidade
+    vein mat4_inverse(a: Array<crystal>) -> Array<crystal> {
+        // aumentada: linhas r, colunas 0..3 = a, 4..7 = identidade (indice r * 8 + c)
+        forge aug = _zeros(32);
+        forge r = 0;
+        while (r < 4) {
+            forge c = 0;
+            while (c < 4) {
+                aug[r * 8 + c] = a[c * 4 + r];
+                if (r == c) { aug[r * 8 + 4 + c] = 1.0; }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        forge col = 0;
+        while (col < 4) {
+            forge piv = col;
+            forge i = col + 1;
+            while (i < 4) {
+                if (fabs(aug[i * 8 + col]) > fabs(aug[piv * 8 + col])) { piv = i; }
+                i = i + 1;
+            }
+            if (aug[piv * 8 + col] == 0.0) { return mat4_identity(); }
+            if (piv != col) {
+                forge k = 0;
+                while (k < 8) {
+                    forge tmp = aug[col * 8 + k];
+                    aug[col * 8 + k] = aug[piv * 8 + k];
+                    aug[piv * 8 + k] = tmp;
+                    k = k + 1;
+                }
+            }
+            forge p = aug[col * 8 + col];
+            forge k3 = 0;
+            while (k3 < 8) {
+                aug[col * 8 + k3] = aug[col * 8 + k3] / p;
+                k3 = k3 + 1;
+            }
+            forge lin = 0;
+            while (lin < 4) {
+                if (lin != col) {
+                    forge f = aug[lin * 8 + col];
+                    forge k4 = 0;
+                    while (k4 < 8) {
+                        aug[lin * 8 + k4] = aug[lin * 8 + k4] - f * aug[col * 8 + k4];
+                        k4 = k4 + 1;
+                    }
+                }
+                lin = lin + 1;
+            }
+            col = col + 1;
+        }
+        forge m = _zeros(16);
+        r = 0;
+        while (r < 4) {
+            forge c2 = 0;
+            while (c2 < 4) {
+                m[c2 * 4 + r] = aug[r * 8 + 4 + c2];
+                c2 = c2 + 1;
+            }
+            r = r + 1;
+        }
+        return m;
+    }
+
+    // Matriz das normais: inversa transposta (correta com escala nao uniforme)
+    vein mat4_normal(a: Array<crystal>) -> Array<crystal> {
+        return mat4_transpose(mat4_inverse(a));
+    }
+
+    vein mat4_mul_v4(a: Array<crystal>, v: Array<crystal>) -> Array<crystal> {
+        forge out = _zeros(4);
+        forge r = 0;
+        while (r < 4) {
+            forge s: crystal = 0.0;
+            forge k = 0;
+            while (k < 4) {
+                s = s + a[k * 4 + r] * v[k];
+                k = k + 1;
+            }
+            out[r] = s;
+            r = r + 1;
+        }
+        return out;
+    }
+
+    // Ponto x,y,z transformado pela matriz, dividido por w (projecao)
+    vein mat4_point(a: Array<crystal>, x: crystal, y: crystal, z: crystal) -> Array<crystal> {
+        forge p = mat4_mul_v4(a, v4(x, y, z, 1.0));
+        if (p[3] == 0.0) { return v3(p[0], p[1], p[2]); }
+        return v3(p[0] / p[3], p[1] / p[3], p[2] / p[3]);
+    }
+}

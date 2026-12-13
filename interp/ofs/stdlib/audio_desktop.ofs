@@ -1,0 +1,763 @@
+// OFS Standard Library — audio_desktop: saida de som no desktop (Linux), com a
+// mesma API do audio_android.ofs (namespace `audio`):
+//
+//   attach {F:audio_desktop.ofs}
+//   audio.open()                          // 44100 Hz, estereo, i16
+//   forge s = wav.load("/.../musica.wav")
+//   audio.play(audio.CH_MUSIC, s, true)   // canal, som (wav.*), em loop
+//   audio.set_volume(audio.CH_MUSIC, 80)  // 0-100
+//   audio.pump()                          // 1x por quadro: mistura 1/60 s
+//   audio.stop(audio.CH_MUSIC)
+//   audio.position(audio.CH_MUSIC)        // quadros de saida ja tocados
+//   audio.pause() / audio.resume() / audio.close()
+//
+// Backend, por OFS_AUDIO (sem ele, a ordem automatica do fim do cabecalho):
+//   audioqueue  macOS: AudioToolbox por dlopen (AudioQueue*), 3 buffers de 1/60 s
+//   waveout Windows: winmm.dll por dlopen (waveOutOpen/WriteHeader...), anel de 8 blocos
+//   pulse  PulseAudio: libpulse-simple.so por dlopen (pa_simple_*)
+//   alsa   ALSA: libasound.so por dlopen (snd_pcm_*)
+//   wav    grava a mistura em OFS_AUDIO_FILE (padrao ofs_audio.wav), sem placa
+//   null   sem saida e sem espera: so a mistura (testes)
+// Nos backends wav e null, um pump e 1/60 s de som, sem relogio: a saida e
+// igual a cada execucao. Com pulse/alsa/waveout, a escrita bloqueia e marca o ritmo.
+// audio.checksum() soma (mod 2^32) todas as amostras mixadas: serve para testar
+// o PCM gerado sem ouvir.
+// Auto: audioqueue no Apple, waveout onde existe winmm.dll (Windows), depois pulse,
+// alsa e null. WASAPI ainda nao tem backend aqui.
+
+claim rift, abyss
+
+attach {F:wav.ofs}
+
+extern vein dlopen(path: obsidian, flags: i32) -> *stone
+extern vein dlsym(handle: *stone, name: obsidian) -> *stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memset(dst: *stone, val: i32, size: stone) -> *stone
+extern vein getenv(name: obsidian) -> obsidian
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fwrite(buf: *stone, sz: stone, n: stone, f: *stone) -> stone
+extern vein fseek(f: *stone, offset: stone, whence: i32) -> i32
+extern vein fclose(f: *stone) -> i32
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein access(path: obsidian, mode: i32) -> i32
+extern vein usleep(us: u32) -> i32
+
+namespace audio {
+    forge CHANNELS: stone = 4;
+    forge CH_MUSIC: stone = 0;
+    forge CH_VOICE: stone = 1;
+    forge CH_SFX: stone = 2;
+    forge CH_EXTRA: stone = 3;
+
+    forge last_error: obsidian = "";
+    forge _ok: bool = false;
+    forge _paused: bool = false;
+    forge _be: obsidian = "";        // "pulse", "alsa", "wav" ou "null"
+    forge _dev: *stone = null;       // pa_simple* ou snd_pcm_t*
+    forge _file: *stone = null;      // arquivo do backend wav
+    forge _out: *stone = null;       // quadro de saida: i16 estereo
+    forge _err: *stone = null;       // int de erro das chamadas de biblioteca
+    forge _ss: *stone = null;        // pa_sample_spec
+    forge _out_rate: stone = 44100;
+    forge _frames_per_pump: stone = 735;
+    forge _master: stone = 100;
+    forge _mixed: stone = 0;         // quadros de saida mixados (todos os canais)
+    forge _check: stone = 0;         // soma (mod 2^32) das amostras mixadas
+    forge _f_pa_new: stone = 0;
+    forge _f_pa_write: stone = 0;
+    forge _f_pa_drain: stone = 0;
+    forge _f_pa_free: stone = 0;
+    forge _f_snd_open: stone = 0;
+    forge _f_snd_params: stone = 0;
+    forge _f_snd_writei: stone = 0;
+    forge _f_snd_recover: stone = 0;
+    forge _f_snd_drain: stone = 0;
+    forge _f_snd_close: stone = 0;
+    forge _f_wo_open: stone = 0;     // waveOutOpen (winmm.dll), e as outras de waveOut*
+    forge _f_wo_prepare: stone = 0;
+    forge _f_wo_write: stone = 0;
+    forge _f_wo_unprepare: stone = 0;
+    forge _f_wo_close: stone = 0;
+    forge _f_sleep: stone = 0;       // Sleep (kernel32)
+    forge _wo_h: stone = 0;          // HWAVEOUT
+    forge _wo_fmt: *stone = null;    // WAVEFORMATEX
+    forge _wo_hdr: *stone = null;    // anel de WAVEHDR
+    forge _wo_buf: *stone = null;    // buffers do anel (16 KiB cada)
+    forge _wo_next: stone = 0;       // proximo cabecalho do anel
+    forge _wo_used: stone = 0;       // blocos ja escritos
+    // macOS (audioqueue): AudioQueue* por dlopen; _aq_bufs e um anel de 3 buffers
+    forge _f_aq_new: stone = 0;
+    forge _f_aq_alloc: stone = 0;
+    forge _f_aq_enq: stone = 0;
+    forge _f_aq_start: stone = 0;
+    forge _f_aq_stop: stone = 0;
+    forge _f_aq_dispose: stone = 0;
+    forge _aq: stone = 0;             // AudioQueueRef
+    forge _aq_bufs: Array<stone> = [0, 0, 0];
+    forge _aq_enq: stone = 0;         // buffers enfileirados desde o open
+    forge _aq_done: *stone = null;    // celula (heap) com os buffers devolvidos pelo callback
+    forge _aq_started: bool = false;
+    // canais: som (id de wav.*), posicao (16.16 no som), passo (16.16),
+    // quadros de saida tocados, loop (0/1), volume 0-100, ativo (0/1)
+    forge _snd: Array<stone> = [-1, -1, -1, -1];
+    forge _pos: Array<stone> = [0, 0, 0, 0];
+    forge _step: Array<stone> = [0, 0, 0, 0];
+    forge _played: Array<stone> = [0, 0, 0, 0];
+    forge _loop: Array<stone> = [0, 0, 0, 0];
+    forge _vol: Array<stone> = [100, 100, 100, 100];
+    forge _on: Array<stone> = [0, 0, 0, 0];
+
+    vein _put_le(buf: *stone, off: stone, v: stone, n: stone) -> void {
+        fracture {
+            forge i: stone = 0;
+            while (i < n) {
+                forge b: *u8 = ((buf as stone) + off + i) as *u8;
+                *b = ((v / pow2(i * 8)) % 256) as u8;
+                i++;
+            }
+        }
+    }
+
+    vein pow2(k: stone) -> stone {
+        forge r: stone = 1;
+        forge i: stone = 0;
+        while (i < k) { r = r * 2; i++; }
+        return r;
+    }
+
+    vein _put16(buf: *stone, idx: stone, v: stone) -> void {
+        fracture {
+            forge p: *i16 = ((buf as stone) + idx * 2) as *i16;
+            *p = v as i16;
+        }
+    }
+
+    vein _get16(base: stone, idx: stone) -> stone {
+        forge v: stone = 0;
+        fracture {
+            forge p: *i16 = ((base) + idx * 2) as *i16;
+            v = *p as stone;
+        }
+        return v;
+    }
+
+    vein _sym(lib: *stone, name: obsidian) -> stone {
+        if (lib == null) { return 0; }
+        abyss {
+            return dlsym(lib, name) as stone;
+        }
+    }
+
+    // carrega as bibliotecas do backend pedido; false se nenhuma existe
+    vein _load_alsa() -> bool {
+        forge lib: *stone = dlopen("libasound.so.2", 2);
+        if (lib == null) { lib = dlopen("libasound.so", 2); }
+        if (lib == null) { return false; }
+        _f_snd_open = _sym(lib, "snd_pcm_open");
+        _f_snd_params = _sym(lib, "snd_pcm_set_params");
+        _f_snd_writei = _sym(lib, "snd_pcm_writei");
+        _f_snd_recover = _sym(lib, "snd_pcm_recover");
+        _f_snd_drain = _sym(lib, "snd_pcm_drain");
+        _f_snd_close = _sym(lib, "snd_pcm_close");
+        return _f_snd_open != 0 && _f_snd_params != 0 && _f_snd_writei != 0 && _f_snd_recover != 0 && _f_snd_close != 0;
+    }
+
+    vein _load_pulse() -> bool {
+        forge lib: *stone = dlopen("libpulse-simple.so.0", 2);
+        if (lib == null) { lib = dlopen("libpulse-simple.so", 2); }
+        if (lib == null) { return false; }
+        _f_pa_new = _sym(lib, "pa_simple_new");
+        _f_pa_write = _sym(lib, "pa_simple_write");
+        _f_pa_drain = _sym(lib, "pa_simple_drain");
+        _f_pa_free = _sym(lib, "pa_simple_free");
+        return _f_pa_new != 0 && _f_pa_write != 0 && _f_pa_free != 0;
+    }
+
+    vein _open_pulse() -> bool {
+        if (!_load_pulse()) { return false; }
+        // pa_sample_spec: format (S16LE = 3), rate (u32), channels (u8)
+        _ss = ofs_alloc(16);
+        fracture {
+            *(_ss as *i32) = 3;
+            *(((_ss as stone) + 4) as *u32) = _out_rate as u32;
+            *(((_ss as stone) + 8) as *u8) = 2 as u8;
+        }
+        abyss {
+            forge f = _f_pa_new as vein(obsidian, obsidian, i32, obsidian, obsidian, *stone, *stone, *stone, *stone) -> *stone;
+            _dev = f(null, "ofs", 1, null, "ofs audio", _ss, null, null, _err);
+        }
+        return _dev != null;
+    }
+
+    // ── Windows: waveOut (winmm.dll por dlopen; so existe no Windows) ──────
+    // WAVEFORMATEX PCM i16 estereo (18 bytes); anel de 8 WAVEHDR (48 bytes cada),
+    // preparados uma vez. A escrita espera o cabecalho voltar (WHDR_DONE, bit 0 de
+    // dwFlags), com Sleep de 1 ms; o limite de espera e ~2 s.
+    vein _load_waveout() -> bool {
+        forge lib: *stone = dlopen("winmm.dll", 2);
+        if (lib == null) { return false; }
+        forge k32: *stone = dlopen("kernel32.dll", 2);
+        if (k32 == null) { return false; }
+        _f_sleep = _sym(k32, "Sleep");
+        _f_wo_open = _sym(lib, "waveOutOpen");
+        _f_wo_prepare = _sym(lib, "waveOutPrepareHeader");
+        _f_wo_write = _sym(lib, "waveOutWrite");
+        _f_wo_unprepare = _sym(lib, "waveOutUnprepareHeader");
+        _f_wo_close = _sym(lib, "waveOutClose");
+        return _f_sleep != 0 && _f_wo_open != 0 && _f_wo_prepare != 0 && _f_wo_write != 0 && _f_wo_unprepare != 0 && _f_wo_close != 0;
+    }
+
+    vein _wo_hdr_at(k: stone) -> stone {
+        forge a: stone = 0;
+        fracture { a = (_wo_hdr as stone) + k * 48; }
+        return a;
+    }
+
+    // buffer do bloco k do anel (16 KiB: 4096 quadros estereo i16)
+    vein _wo_slot(k: stone) -> *stone {
+        forge p: *stone = null;
+        fracture { p = ((_wo_buf as stone) + k * 16384) as *stone; }
+        return p;
+    }
+
+    vein _get_u32(addr: stone) -> stone {
+        forge v: stone = 0;
+        fracture {
+            forge p: *u32 = addr as *u32;
+            v = *p as stone;
+        }
+        return v;
+    }
+
+    vein _sleep_ms(ms: stone) -> void {
+        abyss {
+            forge fs = _f_sleep as vein(i32) -> void;
+            fs(ms as i32);
+        }
+    }
+
+    vein _open_waveout() -> bool {
+        if (!_load_waveout()) { return false; }
+        _wo_fmt = ofs_alloc(24);
+        memset(_wo_fmt, 0, 24);
+        _put_le(_wo_fmt, 0, 1, 2);
+        _put_le(_wo_fmt, 2, 2, 2);
+        _put_le(_wo_fmt, 4, _out_rate, 4);
+        _put_le(_wo_fmt, 8, _out_rate * 4, 4);
+        _put_le(_wo_fmt, 12, 4, 2);
+        _put_le(_wo_fmt, 14, 16, 2);
+        _put_le(_wo_fmt, 16, 0, 2);
+        forge hp: *stone = ofs_alloc(8);
+        fracture { *hp = 0; }
+        forge rc: i32 = 0;
+        abyss {
+            // WAVE_MAPPER = (UINT)-1, callback nulo (CALLBACK_NULL), sem flags
+            forge fo = _f_wo_open as vein(*stone, i32, *stone, stone, stone, i32) -> i32;
+            rc = fo(hp, -1, _wo_fmt, 0, 0, 0);
+        }
+        if (rc != 0) {
+            ofs_free(hp);
+            last_error = "waveOutOpen falhou (sem dispositivo de som?)";
+            return false;
+        }
+        fracture { _wo_h = *hp as stone; }
+        ofs_free(hp);
+        _wo_hdr = ofs_alloc(48 * 8);
+        memset(_wo_hdr, 0, 48 * 8);
+        _wo_buf = ofs_alloc(4 * 4096 * 8);
+        forge k: stone = 0;
+        while (k < 8) {
+            forge hd: stone = _wo_hdr_at(k);
+            forge bp: stone = 0;
+            fracture { bp = (_wo_buf as stone) + k * 16384; }
+            fracture { _put_le(hd as *stone, 0, bp, 8); }
+            abyss {
+                forge fp = _f_wo_prepare as vein(stone, stone, i32) -> i32;
+                rc = fp(_wo_h, hd, 48);
+            }
+            if (rc != 0) {
+                last_error = "waveOutPrepareHeader falhou";
+                return false;
+            }
+            k++;
+        }
+        return true;
+    }
+
+    // espera o cabecalho k voltar; false se passarem ~2 s
+    vein _wo_wait(k: stone) -> bool {
+        forge n: stone = 0;
+        while ((_get_u32(_wo_hdr_at(k) + 24) & 1) == 0) {
+            if (n >= 2000) { return false; }
+            _sleep_ms(1);
+            n++;
+        }
+        return true;
+    }
+
+    vein _write_waveout(frames: stone) -> void {
+        forge k: stone = _wo_next;
+        if (_wo_used >= 8) {
+            if (!_wo_wait(k)) {
+                last_error = "waveout nao devolveu o bloco";
+                return;
+            }
+        }
+        forge hd: stone = _wo_hdr_at(k);
+        forge bytes: stone = frames * 4;
+        memcpy(_wo_slot(k), _out, bytes);
+        fracture { _put_le(hd as *stone, 8, bytes, 4); }
+        abyss {
+            forge fw = _f_wo_write as vein(stone, stone, i32) -> i32;
+            if (fw(_wo_h, hd, 48) != 0) { last_error = "waveOutWrite falhou"; }
+        }
+        _wo_next = (k + 1) % 8;
+        _wo_used = _wo_used + 1;
+    }
+
+    vein _close_waveout() -> void {
+        forge k: stone = 0;
+        while (k < 8) {
+            if (k < _wo_used) { _wo_wait(k); }
+            k++;
+        }
+        k = 0;
+        while (k < 8) {
+            forge hd: stone = _wo_hdr_at(k);
+            abyss {
+                forge fu = _f_wo_unprepare as vein(stone, stone, i32) -> i32;
+                fu(_wo_h, hd, 48);
+            }
+            k++;
+        }
+        abyss {
+            forge fc = _f_wo_close as vein(stone) -> i32;
+            fc(_wo_h);
+        }
+        _wo_h = 0;
+    }
+
+    vein _open_alsa() -> bool {
+        if (!_load_alsa()) { return false; }
+        forge pp: *stone = ofs_alloc(8);
+        fracture { *pp = 0; }
+        forge rc: i32 = 0;
+        abyss {
+            forge fo = _f_snd_open as vein(*stone, obsidian, i32, i32) -> i32;
+            rc = fo(pp, "default", 0, 0);
+        }
+        if (rc < 0) { return false; }
+        fracture { _dev = *pp as *stone; }
+        ofs_free(pp);
+        // SND_PCM_FORMAT_S16_LE = 2, SND_PCM_ACCESS_RW_INTERLEAVED = 3, latencia 100 ms
+        abyss {
+            forge fp = _f_snd_params as vein(stone, i32, i32, i32, i32, i32, i32) -> i32;
+            rc = fp(_dev as stone, 2, 3, 2, _out_rate as i32, 1, 100000);
+        }
+        if (rc < 0) {
+            abyss {
+                forge fc = _f_snd_close as vein(stone) -> i32;
+                fc(_dev as stone);
+            }
+            _dev = null;
+            return false;
+        }
+        return true;
+    }
+
+    // ── macOS: AudioQueue (AudioToolbox por dlopen, sem -framework) ──────
+    // Callback da fila: um buffer voltou para o anel. Roda na thread do audio, e
+    // por isso so mexe num contador. A celula e do heap (nao um global) para o
+    // LLVM reler o valor depois do usleep de _write_aq, e nao o tirar do laco.
+    vein _aq_cb(user: *stone, q: stone, buf: stone) -> void {
+        fracture {
+            *_aq_done = *_aq_done + 1;
+        }
+    }
+
+    // true no Apple (o AudioToolbox fica em /System/Library/Frameworks)
+    vein _is_apple() -> bool {
+        return access("/System/Library/Frameworks/AudioToolbox.framework", 0) == 0;
+    }
+
+    vein _load_aq() -> bool {
+        forge lib: *stone = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 2);
+        if (lib == null) { return false; }
+        _f_aq_new = _sym(lib, "AudioQueueNewOutput");
+        _f_aq_alloc = _sym(lib, "AudioQueueAllocateBuffer");
+        _f_aq_enq = _sym(lib, "AudioQueueEnqueueBuffer");
+        _f_aq_start = _sym(lib, "AudioQueueStart");
+        _f_aq_stop = _sym(lib, "AudioQueueStop");
+        _f_aq_dispose = _sym(lib, "AudioQueueDispose");
+        return _f_aq_new != 0 && _f_aq_alloc != 0 && _f_aq_enq != 0 && _f_aq_start != 0 && _f_aq_stop != 0 && _f_aq_dispose != 0;
+    }
+
+    // Para e libera a fila (e os buffers com ela)
+    vein _close_aq() -> void {
+        if (_aq == 0) { return; }
+        abyss {
+            forge fst = _f_aq_stop as vein(stone, stone) -> i32;
+            fst(_aq, 1);
+            forge fdp = _f_aq_dispose as vein(stone, stone) -> i32;
+            fdp(_aq, 1);
+        }
+        _aq = 0;
+    }
+
+    // Fila de saida LPCM i16 estereo na taxa de saida, com 3 buffers de 1/60 s
+    vein _open_aq() -> bool {
+        if (!_load_aq()) { return false; }
+        forge pq: *stone = ofs_alloc(8);
+        forge pb: *stone = ofs_alloc(8);
+        // AudioStreamBasicDescription (40 bytes, little-endian, como o arm64 e o x86_64)
+        forge fmt: *stone = ofs_alloc(40);
+        memset(fmt, 0, 40);
+        _put_le(fmt, 0, 0, 4);                 // mSampleRate (f64) = 44100.0: 0x40E5888000000000
+        _put_le(fmt, 4, 0x40E58880, 4);
+        _put_le(fmt, 8, 0x6C70636D, 4);        // mFormatID = 'lpcm'
+        _put_le(fmt, 12, 12, 4);               // kAudioFormatFlagIsSignedInteger | IsPacked
+        _put_le(fmt, 16, 4, 4);                // mBytesPerPacket
+        _put_le(fmt, 20, 1, 4);                // mFramesPerPacket
+        _put_le(fmt, 24, 4, 4);                // mBytesPerFrame
+        _put_le(fmt, 28, 2, 4);                // mChannelsPerFrame
+        _put_le(fmt, 32, 16, 4);               // mBitsPerChannel
+        fracture { *pq = 0; }
+        forge rc: i32 = 0;
+        abyss {
+            // OSStatus AudioQueueNewOutput(fmt, callback, user, runloop, mode, flags, &q)
+            forge fnew = _f_aq_new as vein(stone, stone, stone, stone, stone, stone, stone) -> i32;
+            rc = fnew(fmt as stone, fault_addr(_aq_cb), 0, 0, 0, 0, pq as stone);
+        }
+        ofs_free(fmt);
+        if (rc != 0) { return false; }
+        fracture { _aq = *pq; }
+        if (_aq_done == null) { _aq_done = ofs_alloc(8); }
+        fracture { *_aq_done = 0; }
+        _aq_enq = 0;
+        _aq_started = false;
+        forge nbytes: stone = (_out_rate / 60) * 4;
+        forge k: stone = 0;
+        while (k < 3) {
+            fracture { *pb = 0; }
+            forge rc2: i32 = 0;
+            abyss {
+                forge fal = _f_aq_alloc as vein(stone, stone, stone) -> i32;
+                rc2 = fal(_aq, nbytes, pb as stone);
+            }
+            if (rc2 != 0) {
+                _close_aq();
+                return false;
+            }
+            forge bref: stone = 0;
+            fracture { bref = *pb; }
+            ofs_array_set(_aq_bufs, k, bref);
+            k++;
+        }
+        return true;
+    }
+
+    // enfileira `frames` quadros no proximo buffer do anel; espera (ate 2 s) se os
+    // 3 buffers ainda estiverem na fila: e isso que marca o ritmo de 1/60 s
+    vein _write_aq(frames: stone) -> void {
+        forge espera: stone = 0;
+        forge feitos: stone = 0;
+        fracture { feitos = *_aq_done; }
+        while (_aq_enq - feitos >= 3 && espera < 2000) {
+            usleep(1000);
+            espera++;
+            fracture { feitos = *_aq_done; }
+        }
+        forge bref: stone = ofs_array_get(_aq_bufs, _aq_enq % 3);
+        // AudioQueueBuffer: mAudioDataBytesCapacity (0), mAudioData (8), mAudioDataByteSize (16)
+        forge dados: stone = 0;
+        fracture {
+            forge pd: *stone = (bref + 8) as *stone;
+            dados = *pd;
+        }
+        fracture {
+            _put_le(bref as *stone, 16, frames * 4, 4);
+            memcpy(dados as *stone, _out, frames * 4);
+        }
+        abyss {
+            forge fenq = _f_aq_enq as vein(stone, stone, stone, stone) -> i32;
+            if (fenq(_aq, bref, 0, 0) != 0) { last_error = "AudioQueueEnqueueBuffer falhou"; }
+        }
+        _aq_enq = _aq_enq + 1;
+        if (!_aq_started) {
+            abyss {
+                forge fsta = _f_aq_start as vein(stone, stone) -> i32;
+                fsta(_aq, 0);
+            }
+            _aq_started = true;
+        }
+    }
+
+    // escreve `frames` quadros estereo do quadro de saida no backend
+    vein _write_out(frames: stone) -> void {
+        if (_be == "wav") {
+            if (_file != null) { fwrite(_out, 4, frames, _file); }
+            return;
+        }
+        if (_be == "audioqueue") {
+            _write_aq(frames);
+            return;
+        }
+        if (_be == "pulse") {
+            abyss {
+                forge fw = _f_pa_write as vein(*stone, *stone, stone, *stone) -> i32;
+                if (fw(_dev, _out, frames * 4, _err) < 0) {
+                    last_error = "pa_simple_write falhou";
+                }
+            }
+            return;
+        }
+        if (_be == "waveout") {
+            _write_waveout(frames);
+            return;
+        }
+        if (_be == "alsa") {
+            abyss {
+                forge fw2 = _f_snd_writei as vein(stone, *stone, stone) -> stone;
+                forge fr = _f_snd_recover as vein(stone, i32, i32) -> i32;
+                forge n = fw2(_dev as stone, _out, frames) as i32;
+                if (n < 0) { fr(_dev as stone, n, 1); }
+            }
+        }
+    }
+
+    vein _put_byte(buf: *stone, off: stone, b: stone) -> void {
+        fracture {
+            forge p: *u8 = ((buf as stone) + off) as *u8;
+            *p = b as u8;
+        }
+    }
+
+    // cabecalho WAV de 44 bytes (PCM i16 estereo, 44100 Hz) para `bytes` de PCM
+    vein _write_wav_header(f: *stone, bytes: stone) -> void {
+        forge hb: *stone = ofs_alloc(44);
+        forge riff = [82, 73, 70, 70];
+        forge wave = [87, 65, 86, 69];
+        forge fmt = [102, 109, 116, 32];
+        forge data = [100, 97, 116, 97];
+        forge k: stone = 0;
+        while (k < 4) {
+            _put_byte(hb, k, ofs_array_get(riff, k));
+            _put_byte(hb, 8 + k, ofs_array_get(wave, k));
+            _put_byte(hb, 12 + k, ofs_array_get(fmt, k));
+            _put_byte(hb, 36 + k, ofs_array_get(data, k));
+            k++;
+        }
+        _put_le(hb, 4, 36 + bytes, 4);
+        _put_le(hb, 16, 16, 4);
+        _put_le(hb, 20, 1, 2);
+        _put_le(hb, 22, 2, 2);
+        _put_le(hb, 24, _out_rate, 4);
+        _put_le(hb, 28, _out_rate * 4, 4);
+        _put_le(hb, 32, 4, 2);
+        _put_le(hb, 34, 16, 2);
+        _put_le(hb, 40, bytes, 4);
+        fwrite(hb, 1, 44, f);
+        ofs_free(hb);
+    }
+
+    // abre a saida: OFS_AUDIO escolhe o backend; sem ele, pulse, alsa, null
+    vein open() -> bool {
+        if (_ok) { return true; }
+        last_error = "";
+        if (_out == null) {
+            _out = ofs_alloc(4 * 4096);
+            _err = ofs_alloc(16);
+        }
+        forge want: obsidian = getenv("OFS_AUDIO");
+        if (want == null) { want = ""; }
+        _be = "";
+        if (want == "null") {
+            _be = "null";
+        } else if (want == "wav") {
+            _be = "wav";
+        } else if (want == "alsa") {
+            if (_open_alsa()) { _be = "alsa"; }
+        } else if (want == "pulse") {
+            if (_open_pulse()) { _be = "pulse"; }
+        } else if (want == "audioqueue") {
+            if (_open_aq()) { _be = "audioqueue"; }
+        } else if (want == "waveout") {
+            if (_open_waveout()) { _be = "waveout"; }
+        } else {
+            if (_is_apple() && _open_aq()) { _be = "audioqueue"; }
+            else if (_open_waveout()) { _be = "waveout"; }
+            else if (_open_pulse()) { _be = "pulse"; }
+            else if (_open_alsa()) { _be = "alsa"; }
+            else { _be = "null"; }
+        }
+        if (_be == "") {
+            last_error = "sem backend de audio (OFS_AUDIO=" + want + ")";
+            return false;
+        }
+        if (_be == "wav") {
+            forge nome: obsidian = getenv("OFS_AUDIO_FILE");
+            if (nome == null) { nome = "ofs_audio.wav"; }
+            _file = fopen(nome, "wb");
+            if (_file == null) {
+                last_error = "nao abriu " + nome;
+                return false;
+            }
+            _write_wav_header(_file, 0);
+        }
+        _frames_per_pump = _out_rate / 60;
+        _paused = false;
+        _ok = true;
+        return true;
+    }
+
+    vein backend() -> obsidian { return _be; }
+
+    vein pause() -> void { _paused = true; }
+    vein resume() -> void { _paused = false; }
+
+    vein set_master(pct: stone) -> void {
+        if (pct < 0) { pct = 0; }
+        if (pct > 100) { pct = 100; }
+        _master = pct;
+    }
+
+    vein set_volume(ch: stone, pct: stone) -> void {
+        if (ch < 0 || ch >= CHANNELS) { return; }
+        if (pct < 0) { pct = 0; }
+        if (pct > 100) { pct = 100; }
+        ofs_array_set(_vol, ch, pct);
+    }
+
+    // inicia o som `s` (id de wav.*) no canal `ch`, do comeco
+    vein play(ch: stone, s: stone, loop: bool) -> void {
+        if (ch < 0 || ch >= CHANNELS || s < 0) { return; }
+        ofs_array_set(_snd, ch, s);
+        ofs_array_set(_pos, ch, 0);
+        ofs_array_set(_played, ch, 0);
+        ofs_array_set(_step, ch, (wav.rate(s) * 65536) / _out_rate);
+        forge lp: stone = 0;
+        if (loop) { lp = 1; }
+        ofs_array_set(_loop, ch, lp);
+        ofs_array_set(_on, ch, 1);
+    }
+
+    vein stop(ch: stone) -> void {
+        if (ch < 0 || ch >= CHANNELS) { return; }
+        ofs_array_set(_on, ch, 0);
+    }
+
+    vein stop_all() -> void {
+        forge c: stone = 0;
+        while (c < CHANNELS) {
+            ofs_array_set(_on, c, 0);
+            c++;
+        }
+    }
+
+    vein playing(ch: stone) -> bool {
+        if (ch < 0 || ch >= CHANNELS) { return false; }
+        return ofs_array_get(_on, ch) != 0;
+    }
+
+    // quadros de saida ja tocados no canal (relogio do canal)
+    vein position(ch: stone) -> stone {
+        if (ch < 0 || ch >= CHANNELS) { return 0; }
+        return ofs_array_get(_played, ch);
+    }
+
+    // mistura 1/60 s de som e entrega ao backend. Chame 1x por quadro.
+    vein pump() -> void {
+        if (!_ok || _paused) { return; }
+        forge n = _frames_per_pump;
+        forge i: stone = 0;
+        while (i < n) {
+            forge l: stone = 0;
+            forge r: stone = 0;
+            forge c: stone = 0;
+            while (c < CHANNELS) {
+                if (ofs_array_get(_on, c) != 0) {
+                    forge sid = ofs_array_get(_snd, c);
+                    forge src_n = wav.frames(sid);
+                    forge idx = ofs_array_get(_pos, c) / 65536;
+                    if (idx >= src_n) {
+                        if (ofs_array_get(_loop, c) != 0 && src_n > 0) {
+                            ofs_array_set(_pos, c, 0);
+                            idx = 0;
+                        } else {
+                            ofs_array_set(_on, c, 0);
+                            idx = -1;
+                        }
+                    }
+                    if (idx >= 0) {
+                        forge base = wav.pcm(sid);
+                        forge g = ofs_array_get(_vol, c) * _master;
+                        forge sl: stone = 0;
+                        forge sr: stone = 0;
+                        if (wav.channels(sid) == 2) {
+                            sl = _get16(base, idx * 2);
+                            sr = _get16(base, idx * 2 + 1);
+                        } else {
+                            sl = _get16(base, idx);
+                            sr = sl;
+                        }
+                        l = l + ((sl * g) / 10000);
+                        r = r + ((sr * g) / 10000);
+                        ofs_array_set(_pos, c, ofs_array_get(_pos, c) + ofs_array_get(_step, c));
+                        ofs_array_set(_played, c, ofs_array_get(_played, c) + 1);
+                    }
+                }
+                c++;
+            }
+            if (l > 32767) { l = 32767; }
+            if (l < -32768) { l = -32768; }
+            if (r > 32767) { r = 32767; }
+            if (r < -32768) { r = -32768; }
+            _put16(_out, i * 2, l);
+            _put16(_out, i * 2 + 1, r);
+            _check = (_check * 31 + (l & 65535) * 3 + (r & 65535)) % 4294967296;
+            i++;
+        }
+        _mixed = _mixed + n;
+        _write_out(n);
+    }
+
+    // soma das amostras mixadas (mod 2^32), para testes
+    vein checksum() -> stone { return _check; }
+
+    // quadros de saida mixados desde o open
+    vein frames_mixed() -> stone { return _mixed; }
+
+    vein close() -> void {
+        if (!_ok) { return; }
+        if (_be == "wav" && _file != null) {
+            // cabecalho com o tamanho certo do PCM
+            fseek(_file, 0, 0);
+            _write_wav_header(_file, _mixed * 4);
+            fclose(_file);
+            _file = null;
+        }
+        if (_be == "pulse" && _dev != null) {
+            abyss {
+                forge fd = _f_pa_drain as vein(*stone, *stone) -> i32;
+                fd(_dev, _err);
+                forge ff = _f_pa_free as vein(*stone) -> void;
+                ff(_dev);
+            }
+        }
+        if (_be == "alsa" && _dev != null) {
+            abyss {
+                forge fdr = _f_snd_drain as vein(stone) -> i32;
+                fdr(_dev as stone);
+                forge fcl = _f_snd_close as vein(stone) -> i32;
+                fcl(_dev as stone);
+            }
+        }
+        if (_be == "audioqueue") { _close_aq(); }
+        if (_be == "waveout" && _wo_h != 0) { _close_waveout(); }
+        _dev = null;
+        _ok = false;
+        _be = "";
+    }
+}

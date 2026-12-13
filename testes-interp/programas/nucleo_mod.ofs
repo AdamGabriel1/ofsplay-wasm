@@ -1,0 +1,8 @@
+// Divisao inteira e resto
+core main() {
+    forge x: stone = 17;
+    forge y: stone = 5;
+    echo(x / y);
+    echo(x % y);
+    echo(x * y - x);
+}

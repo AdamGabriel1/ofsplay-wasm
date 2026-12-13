@@ -1,0 +1,366 @@
+// OFS Compiler — File I/O Wrapper
+// FFI declarations and file utilities
+// claim em forma de comentario: a semente (ofs/dist/ofscc) e anterior a onda 5
+//! claim rift
+
+// ── C FFI Declarations ──────────────────────────────────────────────────
+
+// assinaturas do C real (FILE* = *stone; int = i32): iguais as de xenolith:stdio.h
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fclose(f: *stone) -> i32
+extern vein fread(buf: *stone, sz: stone, n: stone, f: *stone) -> stone
+extern vein fwrite(buf: *stone, sz: stone, n: stone, f: *stone) -> stone
+extern vein fputs(s: obsidian, f: *stone) -> i32
+extern vein fseek(f: *stone, offset: stone, whence: i32) -> i32
+extern vein ftell(f: *stone) -> stone
+extern vein system(cmd: obsidian) -> i32
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(p: *stone) -> void
+extern vein exit(code: stone) -> void
+extern vein ofs_str_eq(a: obsidian, b: obsidian) -> bool
+extern vein ofs_str_concat(a: obsidian, b: obsidian) -> obsidian
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, index: stone) -> stone
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+extern vein ofs_stone_to_obsidian(value: stone) -> obsidian
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein ofs_array_set(a: Array, index: stone, value: stone) -> void
+extern vein ofs_array_pop(a: Array) -> stone
+
+// ── File Reading ────────────────────────────────────────────────────────
+
+vein read_file(path: obsidian) -> obsidian {
+    forge f = fopen(path, "rb");
+    if (f == null) {
+        // echo e nao diag_plain: fileio.ofs e anexado sozinho por programas
+        // de usuario (ofs/examples/native_site/build.ofs), sem o reporter
+        echo("erro: nao foi possivel abrir arquivo: " + path);
+        exit(1);
+    }
+    
+    // seek to end to get size
+    fseek(f, 0, 2);
+    forge size = ftell(f);
+    fseek(f, 0, 0);
+    
+    // allocate buffer
+    forge buf = ofs_alloc(size + 1);
+    fread(buf, 1, size, f);
+    fclose(f);
+    
+    forge texto: obsidian = "";
+    fracture { texto = buf as obsidian; }
+    return texto;
+}
+
+// ── File Writing ────────────────────────────────────────────────────────
+
+vein write_file(path: obsidian, content: obsidian) -> bool {
+    forge f = fopen(path, "w");
+    if (f == null) {
+        return false;
+    }
+    fputs(content, f);
+    fclose(f);
+    return true;
+}
+
+// Grava os bytes como estao ("wb": no Windows nao troca \n por \r\n)
+vein write_file_raw(path: obsidian, content: obsidian) -> bool {
+    forge f = fopen(path, "wb");
+    if (f == null) {
+        return false;
+    }
+    fputs(content, f);
+    fclose(f);
+    return true;
+}
+
+// ── Codegen Output ──────────────────────────────────────────────────────
+
+forge _out_file: *stone = null;
+
+vein cg_open(path: obsidian) -> void {
+    _out_file = fopen(path, "w");
+    cg_unroll_env();
+}
+
+// Cada funcao (`define ... {` ate `}`) fica num buffer e sai reorganizada
+// (cg_fn_flush): todo `alloca` de tamanho fixo vai para o bloco de entrada,
+// onde o mem2reg do LLVM o promove para registrador. O `store` inicial fica
+// no ponto da declaracao, entao cada volta de loop ainda reinicia a
+// variavel. Sem alloca de tamanho variavel, os llvm.stacksave/stackrestore
+// por volta de loop (%loop_stk*) saem: nao ha mais o que liberar.
+forge _cg_fn_on: bool = false;
+forge _cg_fn_buf: Array<obsidian> = [];
+forge _cg_pending: obsidian = "";
+
+vein _cg_starts(s: obsidian, p: obsidian) -> bool {
+    forge n = ofs_str_len(p);
+    if (ofs_str_len(s) < n) { return false; }
+    return ofs_str_eq(ofs_str_substr(s, 0, n), p);
+}
+
+vein _cg_ends(s: obsidian, p: obsidian) -> bool {
+    forge n = ofs_str_len(p);
+    forge l = ofs_str_len(s);
+    if (l < n) { return false; }
+    return ofs_str_eq(ofs_str_substr(s, l - n, n), p);
+}
+
+// "  %x = alloca T, align N" (sem contagem de elementos)
+vein _cg_fixed_alloca(s: obsidian) -> bool {
+    if (!_cg_starts(s, "  %")) { return false; }
+    forge l = ofs_str_len(s);
+    forge i = 3;
+    while (i < l && ofs_str_char_at(s, i) != 32) { i++; }
+    if (i + 10 > l || !ofs_str_eq(ofs_str_substr(s, i, 10), " = alloca ")) { return false; }
+    i = i + 10;
+    forge commas = 0;
+    forge cpos = -1;
+    forge j = i;
+    while (j < l) {
+        if (ofs_str_char_at(s, j) == 44) {
+            commas++;
+            cpos = j;
+        }
+        j++;
+    }
+    if (commas != 1) { return false; }
+    if (cpos + 8 > l || !ofs_str_eq(ofs_str_substr(s, cpos, 8), ", align ")) { return false; }
+    forge k = cpos + 8;
+    if (k >= l) { return false; }
+    while (k < l) {
+        forge c = ofs_str_char_at(s, k);
+        if (c < 48 || c > 57) { return false; }
+        k++;
+    }
+    return true;
+}
+
+vein _cg_any_alloca(s: obsidian) -> bool {
+    if (!_cg_starts(s, "  %")) { return false; }
+    return ofs_str_contains(s, " = alloca ");
+}
+
+vein _cg_is_loop_save(s: obsidian) -> bool {
+    return _cg_starts(s, "  %loop_stk") && _cg_ends(s, " = call ptr @llvm.stacksave()");
+}
+
+vein _cg_is_loop_restore(s: obsidian) -> bool {
+    return _cg_starts(s, "  call void @llvm.stackrestore(ptr %loop_stk") && _cg_ends(s, ")");
+}
+
+vein _cg_put(s: obsidian) -> void {
+    fputs(s, _out_file);
+    fputs("\n", _out_file);
+}
+
+// Desenrolamento da recursao direta (ver cg_fn_flush). Liga por padrao com k = 2;
+// OFSCC_UNROLL=0 desliga e 1, 2 ou 3 escolhe k. cg_unroll_block() (refract ou
+// magma.cast no modulo) desliga de vez. Medido no fib do bench/: k = 2 leva o
+// fib de ~20 ms para ~3,5 ms (o LLVM inlina a cadeia de clones, como o GCC faz
+// com a recursao); k = 3 fica um pouco pior.
+forge _cg_unroll_k: stone = 2;
+forge _cg_unroll_on: bool = true;
+
+vein cg_unroll_block() -> void {
+    _cg_unroll_on = false;
+}
+
+vein cg_unroll_env() -> void {
+    forge u = getenv("OFSCC_UNROLL");
+    if (u == null) { return; }
+    if (ofs_str_eq(u, "0")) { _cg_unroll_k = 0; }
+    if (ofs_str_eq(u, "1")) { _cg_unroll_k = 1; }
+    if (ofs_str_eq(u, "2")) { _cg_unroll_k = 2; }
+    if (ofs_str_eq(u, "3")) { _cg_unroll_k = 3; }
+}
+
+vein _cg_index_of(s: obsidian, p: obsidian) -> stone {
+    forge n = ofs_str_len(s);
+    forge m = ofs_str_len(p);
+    forge i = 0;
+    while (i + m <= n) {
+        if (ofs_str_eq(ofs_str_substr(s, i, m), p)) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+vein _cg_replace_all(s: obsidian, from: obsidian, to: obsidian) -> obsidian {
+    forge out: obsidian = "";
+    forge n = ofs_str_len(s);
+    forge m = ofs_str_len(from);
+    forge i = 0;
+    while (i < n) {
+        if (m > 0 && i + m <= n && ofs_str_eq(ofs_str_substr(s, i, m), from)) {
+            out = out + to;
+            i = i + m;
+        } else {
+            out = out + ofs_str_substr(s, i, 1);
+            i++;
+        }
+    }
+    return out;
+}
+
+// nome da funcao de uma linha `define ... @nome(...) {`
+vein _cg_fn_name(h: obsidian) -> obsidian {
+    forge at = _cg_index_of(h, "@");
+    if (at < 0) { return ""; }
+    forge par = _cg_index_of(h, "(");
+    if (par < at) { return ""; }
+    return ofs_str_substr(h, at + 1, par - at - 1);
+}
+
+// a funcao chama a si mesma por `call ... @nome(` (recursao direta)
+vein _cg_is_direct_rec(buf: Array<obsidian>, name: obsidian) -> bool {
+    forge n = ofs_array_len(buf);
+    forge pat = "@" + name + "(";
+    forge i = 1;
+    while (i < n) {
+        forge l: obsidian = ofs_array_get(buf, i);
+        if (_cg_index_of(l, pat) >= 0 && _cg_index_of(l, " call ") >= 0) { return true; }
+        i++;
+    }
+    return false;
+}
+
+// copia da funcao: as chamadas `@name(` viram `@target(`; com clone != "" a
+// linha do define vira `define internal ...` com o nome `clone`
+vein _cg_fn_copy(buf: Array<obsidian>, name: obsidian, target: obsidian, clone: obsidian) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge n = ofs_array_len(buf);
+    forge call_from = "@" + name + "(";
+    forge call_to = "@" + target + "(";
+    forge i = 0;
+    while (i < n) {
+        forge l: obsidian = ofs_array_get(buf, i);
+        if (i == 0) {
+            if (ofs_str_len(clone) > 0) {
+                forge h: obsidian = l;
+                if (!_cg_starts(h, "define internal ")) {
+                    h = "define internal " + ofs_str_substr(h, 7, ofs_str_len(h) - 7);
+                }
+                l = _cg_replace_all(h, call_from, "@" + clone + "(");
+            }
+        } else {
+            l = _cg_replace_all(l, call_from, call_to);
+        }
+        ofs_array_push(out, l);
+        i++;
+    }
+    return out;
+}
+
+vein _cg_write_fn(buf: Array<obsidian>) -> void {
+    forge n = ofs_array_len(buf);
+    forge dyn = false;
+    forge i = 0;
+    while (i < n) {
+        forge l: obsidian = ofs_array_get(buf, i);
+        if (_cg_any_alloca(l) && !_cg_fixed_alloca(l)) { dyn = true; }
+        i++;
+    }
+    // insercao depois do rotulo inicial (ou da linha do define)
+    forge ins = 0;
+    if (n >= 2) {
+        forge l1: obsidian = ofs_array_get(buf, 1);
+        if (ofs_str_len(l1) > 0 && ofs_str_char_at(l1, 0) != 32 && _cg_ends(l1, ":")) { ins = 1; }
+    }
+    i = 0;
+    while (i < n) {
+        forge l: obsidian = ofs_array_get(buf, i);
+        forge skip = false;
+        if (i > ins && _cg_fixed_alloca(l)) { skip = true; }
+        if (!dyn && (_cg_is_loop_save(l) || _cg_is_loop_restore(l))) { skip = true; }
+        if (!skip) { _cg_put(l); }
+        if (i == ins) {
+            forge j = ins + 1;
+            while (j < n) {
+                forge lj: obsidian = ofs_array_get(buf, j);
+                if (_cg_fixed_alloca(lj)) { _cg_put(lj); }
+                j++;
+            }
+        }
+        i++;
+    }
+}
+
+// Recursao direta de funcao pequena: sai o original (que chama `nome.urK`) mais
+// K clones internos em cadeia, `nome.ur1` chama o original e `nome.urL` chama
+// `nome.ur(L-1)`. O LLVM inlina a cadeia dentro do original: menos chamadas.
+// Mesma semantica (copias exatas do corpo); so muda o IR, nao a linguagem.
+vein cg_fn_flush() -> void {
+    forge k = _cg_unroll_k;
+    forge name: obsidian = "";
+    forge nl = ofs_array_len(_cg_fn_buf);
+    // so funcao pequena (ate 200 linhas de IR): nas maiores os clones so incham o codigo
+    // (sort: quick com 676 linhas ficou 8,4 -> 9,0 ms com clones)
+    if (_cg_unroll_on && k > 0 && nl > 1 && nl <= 200) {
+        name = _cg_fn_name(ofs_array_get(_cg_fn_buf, 0));
+        if (ofs_str_len(name) > 0 && !_cg_is_direct_rec(_cg_fn_buf, name)) { name = ""; }
+    }
+    if (ofs_str_len(name) == 0) {
+        _cg_write_fn(_cg_fn_buf);
+    } else {
+        forge L = 1;
+        while (L <= k) {
+            forge target: obsidian = name;
+            if (L > 1) { target = name + ".ur" + ofs_stone_to_obsidian(L - 1); }
+            _cg_write_fn(_cg_fn_copy(_cg_fn_buf, name, target, name + ".ur" + ofs_stone_to_obsidian(L)));
+            L++;
+        }
+        _cg_write_fn(_cg_fn_copy(_cg_fn_buf, name, name + ".ur" + ofs_stone_to_obsidian(k), ""));
+    }
+    _cg_fn_buf = [];
+}
+
+vein cg_emit(line: obsidian) -> void {
+    if (ofs_str_len(_cg_pending) > 0) {
+        line = _cg_pending + line;
+        _cg_pending = "";
+    }
+    if (_cg_fn_on) {
+        ofs_array_push(_cg_fn_buf, line);
+        if (ofs_str_eq(line, "}")) {
+            _cg_fn_on = false;
+            cg_fn_flush();
+        }
+        return;
+    }
+    if (_cg_starts(line, "define ") && _cg_ends(line, "{")) {
+        _cg_fn_on = true;
+        _cg_fn_buf = [];
+        ofs_array_push(_cg_fn_buf, line);
+        return;
+    }
+    _cg_put(line);
+}
+
+// texto parcial (a linha `define` sai em pedacos): junta ate o cg_emit
+vein cg_emit_raw(s: obsidian) -> void {
+    _cg_pending = _cg_pending + s;
+}
+
+vein cg_close() -> void {
+    // funcao sem `}` (nao deveria acontecer): sai como esta
+    if (_cg_fn_on) {
+        forge i = 0;
+        while (i < ofs_array_len(_cg_fn_buf)) {
+            forge l: obsidian = ofs_array_get(_cg_fn_buf, i);
+            _cg_put(l);
+            i++;
+        }
+        _cg_fn_on = false;
+        _cg_fn_buf = [];
+    }
+    if (ofs_str_len(_cg_pending) > 0) {
+        fputs(_cg_pending, _out_file);
+        _cg_pending = "";
+    }
+    fclose(_out_file);
+}

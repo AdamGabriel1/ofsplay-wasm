@@ -1,0 +1,144 @@
+// OFS Standard Library — conduit (canal entre plumes) e clasp (trava). Onda 4.
+//
+//   attach {F:conduit.ofs}
+//   forge c = conduit.new<stone>(4)
+//   forge t = plume(geode () -> void {
+//       c.send(10)
+//       c.close()
+//   })
+//   forge v = c.recv()        // 10
+//   t.join()
+//
+//   forge m = clasp.new()
+//   m.lock()
+//   m.unlock()
+//
+// Os tipos seguem o padrao de Map: o tipo e Conduit<T> e Clasp, e o construtor
+// e conduit.new<T>(cap) e clasp.new().
+//
+// Conduit<T> e uma fila circular de capacidade fixa. send espera se estiver
+// cheia, recv espera se estiver vazia e nao fechada, try_recv nao espera.
+// Espera e trava usam fault_plume_*: no nativo, pthread (cond_timedwait); no
+// ofs run, a espera roda uma plume pendente. Se nao ha quem envie, a espera
+// vira erro de deadlock (mesma mensagem e rc 1 nos dois modos).
+// Lancar com conduit fechado (send) ou recv em fila fechada e vazia: throw.
+
+claim rift
+
+extern vein __ofs_plume_obj() -> *stone
+
+// O estado que muda (_st: [cabeca, quantidade, fechado]) fica num Array: copias
+// rasas do monolith (captura por valor num geode) compartilham o array, entao
+// todas as plumes veem o mesmo estado.
+monolith Conduit<T> {
+    _buf: Array<T>
+    _st: Array<stone>
+    _cap: stone
+    _m: *stone
+    _c: *stone
+}
+
+impl Conduit<T> {
+    vein send(self, v: T) -> void {
+        fault_plume_lock(self._m);
+        if (ofs_array_get(self._st, 2) != 0) {
+            fault_plume_unlock(self._m);
+            throw "send em conduit fechado";
+        }
+        while (ofs_array_get(self._st, 1) >= self._cap) {
+            fault_plume_wait(self._m, self._c);
+        }
+        forge pos: stone = (ofs_array_get(self._st, 0) + ofs_array_get(self._st, 1)) % self._cap;
+        ofs_array_set(self._buf, pos, v);
+        ofs_array_set(self._st, 1, ofs_array_get(self._st, 1) + 1);
+        fault_plume_signal(self._c);
+        fault_plume_unlock(self._m);
+    }
+
+    vein recv(self) -> T {
+        fault_plume_lock(self._m);
+        while (ofs_array_get(self._st, 1) == 0 && ofs_array_get(self._st, 2) == 0) {
+            fault_plume_wait(self._m, self._c);
+        }
+        if (ofs_array_get(self._st, 1) == 0) {
+            fault_plume_unlock(self._m);
+            throw "recv em conduit fechado e vazio";
+        }
+        forge v: T = ofs_array_get(self._buf, ofs_array_get(self._st, 0));
+        ofs_array_set(self._st, 0, (ofs_array_get(self._st, 0) + 1) % self._cap);
+        ofs_array_set(self._st, 1, ofs_array_get(self._st, 1) - 1);
+        fault_plume_signal(self._c);
+        fault_plume_unlock(self._m);
+        return v;
+    }
+
+    // sem esperar: se houver valor, o empilha em `out` e devolve true
+    vein try_recv(self, out: Array<T>) -> bool {
+        fault_plume_lock(self._m);
+        if (ofs_array_get(self._st, 1) == 0) {
+            fault_plume_unlock(self._m);
+            return false;
+        }
+        ofs_array_push(out, ofs_array_get(self._buf, ofs_array_get(self._st, 0)));
+        ofs_array_set(self._st, 0, (ofs_array_get(self._st, 0) + 1) % self._cap);
+        ofs_array_set(self._st, 1, ofs_array_get(self._st, 1) - 1);
+        fault_plume_signal(self._c);
+        fault_plume_unlock(self._m);
+        return true;
+    }
+
+    vein close(self) -> void {
+        fault_plume_lock(self._m);
+        ofs_array_set(self._st, 2, 1);
+        fault_plume_signal(self._c);
+        fault_plume_unlock(self._m);
+    }
+
+    vein len(self) -> stone {
+        fault_plume_lock(self._m);
+        forge n: stone = ofs_array_get(self._st, 1);
+        fault_plume_unlock(self._m);
+        return n;
+    }
+}
+
+namespace conduit {
+    vein new<T>(cap: stone) -> Conduit<T> {
+        forge c: Conduit<T>;
+        if (cap < 1) { cap = 1; }
+        c._buf = [];
+        c._st = [0, 0, 0];
+        forge z: T;
+        forge i: stone = 0;
+        while (i < cap) {
+            ofs_array_push(c._buf, z);
+            i++;
+        }
+        c._cap = cap;
+        c._m = __ofs_plume_obj();
+        c._c = __ofs_plume_obj();
+        return c;
+    }
+}
+
+monolith Clasp {
+    _m: *stone
+}
+
+impl Clasp {
+    vein lock(self) -> void {
+        fault_plume_lock(self._m);
+    }
+
+    vein unlock(self) -> void {
+        fault_plume_unlock(self._m);
+    }
+}
+
+namespace clasp {
+    vein new() -> Clasp {
+        forge k: Clasp;
+        k._m = __ofs_plume_obj();
+        return k;
+    }
+}

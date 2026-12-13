@@ -1,0 +1,590 @@
+// OFS stdlib — oal_android: backend Android da OAL (NativeActivity, OFS puro)
+// Liga o nucleo oal_runtime ao stdlib android.ofs: eventos do ciclo de vida,
+// toque e voltar viram chamadas oal.*; cada EV_FRAME redesenha se preciso.
+//
+// Caminho de desenho (escolhido por janela):
+//   gpu  (padrao quando o EGL/GLES abre): superficie EGL sobre o ANativeWindow;
+//        o canvas vai para uma textura e um retangulo cheio a desenha (a GPU faz
+//        a ampliacao do oal.render_scale). Um eglSwapBuffers por quadro alterado.
+//   cpu  (fallback automatico): ANativeWindow_lock + copia por linha (android.blit).
+// Forcar o cpu: propriedade `debug.ofs.gpu=cpu` (adb shell setprop, sem root),
+// env OFS_GPU=cpu, ou oal_android.set_gpu(false) em tempo de execucao.
+// Medir: `debug.ofs.perf=1` (log tag oal, uma linha por segundo).
+
+claim rift
+
+attach {F:android.ofs}
+attach {F:oal_runtime.ofs}
+attach {F:android_input.ofs}
+attach {gpu}
+
+// AConfiguration_* e __system_property_get pelo xenolith (o `char *` do buffer vira obsidian)
+attach {xenolith:android/configuration.h}
+attach {xenolith:sys/system_properties.h}
+vein _sys_prop_get(name: obsidian, value: *stone) -> stone { fracture { return __system_property_get(name, value as obsidian) as stone; } }
+// strdup pelo string.h do xenolith (o wrapper mantem a assinatura de antes)
+attach {xenolith:string.h}
+vein _prop_strdup(p: obsidian) -> obsidian { return strdup(p); }
+
+vein oal_backend_quit() -> void { android.finish(); }
+vein oal_backend_request_frame() -> void { android.request_frame(); }
+vein oal_backend_orientation(req: stone) -> bool {
+    forge r = android.ORIENT_REQ_FULL_SENSOR;
+    if (req == oal.ORIENT_PORTRAIT) { r = android.ORIENT_REQ_SENSOR_PORTRAIT; }
+    if (req == oal.ORIENT_LANDSCAPE) { r = android.ORIENT_REQ_SENSOR_LANDSCAPE; }
+    if (req == oal.ORIENT_AUTO) { r = android.ORIENT_REQ_AUTO; }
+    return android.set_orientation(r);
+}
+vein oal_backend_text_open(title: obsidian, text: obsidian, multiline: bool) -> bool {
+    ainput.ok_label = oal.edit_ok_label;
+    ainput.cancel_label = oal.edit_cancel_label;
+    return ainput.open(title, text, multiline);
+}
+vein oal_backend_text_poll() -> stone { return ainput.poll(); }
+vein oal_backend_text_get() -> obsidian { return ainput.text(); }
+vein oal_backend_log(text: obsidian) -> void { android.log_tag("oal", text); }
+
+vein _oal_android_density() -> stone {
+    fracture {
+        if (android.activity == null) { return 160; }
+        forge am = android.peek(android.activity, 8) as *stone;      // +64 assetManager
+        forge cfg = AConfiguration_new();
+        AConfiguration_fromAssetManager(cfg, am);
+        forge d = android.s32(AConfiguration_getDensity(cfg) as stone);
+        AConfiguration_delete(cfg);
+        if (d <= 0 || d > 1000) { d = 160; }
+        return d;
+    }
+}
+
+// propriedade do sistema ("" se nao existir)
+vein _prop(name: obsidian) -> obsidian {
+    forge buf = ofs_alloc(96);
+    forge i = 0;
+    while (i < 12) {
+        android.poke(buf, i, 0);
+        i++;
+    }
+    forge n = _sys_prop_get(name, buf);
+    if (n <= 0) { return ""; }
+    fracture { return _prop_strdup(buf as obsidian); }
+}
+
+// escala de renderizacao (oal.render_scale): buffer da janela reduzido
+forge _rs_cur: stone = 100;      // escala aplicada no buffer agora
+forge _real_w: stone = 0;        // tamanho real da janela (medido sem escala)
+forge _real_h: stone = 0;
+forge _base_dpi: stone = 160;
+
+vein _rs_reset() -> void {
+    if (_rs_cur != 100 && android.window != null) {
+        android.set_buffer_size(0, 0);
+        android._update_size();
+    }
+    _rs_cur = 100;
+}
+
+// Aplica oal.render_scale ao buffer da janela; devolve a escala em uso.
+// No caminho gpu o buffer nao muda (set_buffer_size nao faz nada): a escala so
+// muda o tamanho do canvas, e a GPU estica para a janela.
+vein _rs_apply() -> stone {
+    forge want = oal.render_scale;
+    if (want < 40) { want = 40; }
+    if (want > 100) { want = 100; }
+    if (_rs_cur == 100) {
+        _real_w = android.win_w;
+        _real_h = android.win_h;
+    }
+    if (want != _rs_cur && android.window != null && _real_w > 0) {
+        if (want == 100) {
+            android.set_buffer_size(0, 0);
+        } else {
+            android.set_buffer_size((_real_w * want) / 100, (_real_h * want) / 100);
+        }
+        _rs_cur = want;
+        oal.set_density((_base_dpi * want) / 100);
+        android.redraw_needed = true;
+    }
+    return _rs_cur;
+}
+
+vein _rs(v: stone) -> stone { return (v * _rs_cur) / 100; }
+
+// ── caminho GPU ──────────────────────────────────────────────────────────
+forge _touching: bool = false;    // ha dedo na tela (EV_TOUCH_DOWN ate o UP/CANCEL)
+forge _gpu_forced: stone = 0;     // set_gpu: 0 = automatico, 1 = cpu, 2 = gpu
+forge _gpu_tried: bool = false;   // contexto EGL/GLES ja foi aberto (ou tentado)
+forge _gpu_on: bool = false;      // superficie EGL presa a janela agora
+forge _gkind: stone = 0;          // gpu.KIND_* do contexto (0 = sem GPU); o Gpu e montado em _gobj()
+forge _gtex: stone = 0;           // textura do canvas (uma so, atualizada por glTexSubImage2D)
+forge _gtex_lin: bool = false;    // filtro linear na textura (render_scale < 100)
+forge _gw: stone = 0;             // tamanho em que a superficie foi criada
+forge _gh: stone = 0;
+
+// O Gpu do contexto (monolith local: so o kind e usado aqui)
+vein _gobj() -> Gpu {
+    forge g: Gpu;
+    g.kind = _gkind;
+    g.w = _gw;
+    g.h = _gh;
+    g.janela = true;
+    return g;
+}
+
+vein _gpu_wanted() -> bool {
+    if (_gpu_forced == 1) { return false; }
+    if (_gpu_forced == 2) { return true; }
+    if (gpu._env("OFS_GPU") == "cpu") { return false; }
+    if (_prop("debug.ofs.gpu") == "cpu") { return false; }
+    return true;
+}
+
+// Prende uma superficie EGL a janela atual. false: fica no caminho cpu.
+vein _gpu_up() -> bool {
+    if (android.window == null || !_gpu_wanted()) { return false; }
+    fracture {
+        forge win = android.window as stone;
+        if (!_gpu_tried) {
+            _gpu_tried = true;
+            forge g0 = gpu.open_native(0, win, android.win_w, android.win_h);
+            _gkind = g0.kind;
+            if (!gpu.ok(_gobj())) {
+                oal.log("oal: GPU indisponivel (" + gpu._crack + "); usando o caminho cpu");
+                return false;
+            }
+        } else {
+            if (!gpu.ok(_gobj())) { return false; }
+            if (!gpu.surface_attach(_gobj(), win, android.win_w, android.win_h)) {
+                oal.log("oal: GPU: superficie nova falhou; usando o caminho cpu");
+                return false;
+            }
+        }
+    }
+    android.set_buffer_size(0, 0);       // a janela volta ao tamanho nativo antes de ser da EGL
+    android.native_draw = true;
+    _gw = android.win_w;
+    _gh = android.win_h;
+    _gpu_on = true;
+    android.redraw_needed = true;
+    oal.log("oal: desenho pela GPU (" + ofs_stone_to_obsidian(android.win_w) + "x" + ofs_stone_to_obsidian(android.win_h) + ")");
+    return true;
+}
+
+// Solta a superficie EGL. restaura = true: a janela volta a ser do ANativeWindow_lock
+// (com o buffer no tamanho da escala). Na janela destruida, restaura = false.
+vein _gpu_down(restaura: bool) -> void {
+    if (gpu.ok(_gobj())) { gpu.surface_drop(_gobj()); }
+    _gpu_on = false;
+    android.native_draw = false;
+    if (restaura && _rs_cur != 100 && _real_w > 0 && android.window != null) {
+        // o caminho cpu precisa do buffer no tamanho da escala atual
+        android.set_buffer_size((_real_w * _rs_cur) / 100, (_real_h * _rs_cur) / 100);
+    }
+}
+
+// Sai do caminho gpu (falha ou troca pelo programa): cai para o cpu no proximo quadro.
+vein _gpu_leave(motivo: obsidian) -> void {
+    if (!_gpu_on) { return; }
+    oal.log("oal: GPU -> cpu (" + motivo + ")");
+    _gpu_down(true);
+    android.redraw_needed = true;
+    android.request_frame();
+}
+
+// Troca de tamanho da janela (rotacao): a superficie EGL e refeita no tamanho novo.
+vein _gpu_resize() -> void {
+    if (!_gpu_on) { return; }
+    if (android.win_w == _gw && android.win_h == _gh) { return; }
+    forge ok = false;
+    fracture {
+        ok = gpu.surface_attach(_gobj(), android.window as stone, android.win_w, android.win_h);
+    }
+    if (!ok) {
+        _gpu_leave("superficie nova falhou");
+        return;
+    }
+    _gw = android.win_w;
+    _gh = android.win_h;
+    android.redraw_needed = true;
+}
+
+// Desenha o canvas atual na superficie: textura + retangulo cheio + swap.
+// false = a GPU falhou (o chamador cai para o cpu).
+vein _present_gpu(rs: stone) -> bool {
+    if (oal.pixels == null || oal.width <= 0 || oal.height <= 0) { return true; }
+    forge cv = oal._canvas();
+    forge t0 = gpu._now_us();
+    _gtex = gpu.canvas_texture(_gobj(), cv, _gtex);
+    if (_gtex == 0) { return false; }
+    forge lin = rs < 100;
+    if (lin != _gtex_lin) {
+        gpu.texture_filter(_gobj(), _gtex, lin);
+        _gtex_lin = lin;
+    }
+    forge t1 = gpu._now_us();
+    if (!gpu.frame_begin(_gobj())) { return false; }
+    gpu.sprite_rect(_gobj(), _gtex, 0.0, 0.0, android.win_w as crystal, android.win_h as crystal);
+    forge t2 = gpu._now_us();
+    gpu.frame_end(_gobj());
+    forge t3 = gpu._now_us();
+    if (_perf) {
+        _pm_up = _pm_max(_pm_up, t1 - t0);
+        _pm_dr = _pm_max(_pm_dr, t2 - t1);
+        _pm_fim = _pm_max(_pm_fim, t3 - t2);
+        if (t3 - t2 > 16000) { _pm_over = _pm_over + 1; }
+        _ps_up = _ps_up + (t1 - t0);
+        _ps_dr = _ps_dr + (t2 - t1);
+        _ps_fim = _ps_fim + (t3 - t2);
+    }
+    return gpu.surface_ok(_gobj());
+}
+
+// Caminho ativo agora (para o programa e para o log)
+vein backend() -> obsidian {
+    if (_gpu_on) { return "gpu"; }
+    return "cpu";
+}
+
+// Liga (true) ou desliga (false) o caminho GPU em tempo de execucao. Devolve true
+// se o caminho GPU ficou ativo (false tambem se a GPU nao abrir neste aparelho).
+vein set_gpu(on: bool) -> bool {
+    if (on) {
+        _gpu_forced = 2;
+        if (!_gpu_on) { _gpu_up(); }
+    } else {
+        _gpu_forced = 1;
+        _gpu_leave("set_gpu(false)");
+    }
+    return _gpu_on;
+}
+
+// ── medicao (debug.ofs.perf=1): intervalo entre quadros e tempo de desenho ──
+forge _perf: bool = false;
+forge _pf_n: stone = 0;           // quadros desenhados no segundo
+forge _pf_us: stone = 0;          // soma do tempo de desenho (us)
+forge _pf_max: stone = 0;
+forge _iv_last: stone = 0;        // frame_ns do quadro anterior (ns)
+forge _iv_t0: stone = 0;          // inicio da janela de 1 s
+forge _iv_cnt: stone = 0;         // intervalos medidos no segundo
+forge _iv_sum: stone = 0;         // em us
+forge _iv_max: stone = 0;
+forge _iv_over16: stone = 0;      // > 16.7 ms
+forge _iv_over33: stone = 0;      // > 33 ms
+forge _iv_ring: Array<stone> = [];// ultimos 256 intervalos (us), para o p99
+forge _iv_pos: stone = 0;
+
+vein _ring_p99() -> stone {
+    return _p99_de(_iv_ring);
+}
+
+vein _p99_de(src: Array<stone>) -> stone {
+    forge n = ofs_array_len(src);
+    if (n == 0) { return 0; }
+    forge v: Array<stone> = [];
+    forge i = 0;
+    while (i < n) {
+        ofs_array_push(v, ofs_array_get(src, i));
+        i = i + 1;
+    }
+    i = 1;
+    while (i < n) {
+        forge x = ofs_array_get(v, i);
+        forge j = i - 1;
+        while (j >= 0 && ofs_array_get(v, j) > x) {
+            ofs_array_set(v, j + 1, ofs_array_get(v, j));
+            j = j - 1;
+        }
+        ofs_array_set(v, j + 1, x);
+        i = i + 1;
+    }
+    forge k = (n * 99) / 100;
+    if (k >= n) { k = n - 1; }
+    return ofs_array_get(v, k);
+}
+
+vein _perf_present(us: stone) -> void {
+    if (!_perf) { return; }
+    _pf_n = _pf_n + 1;
+    _pf_us = _pf_us + us;
+    if (us > _pf_max) { _pf_max = us; }
+}
+
+// fases de um quadro (us): pico no segundo. up = textura, dr = lote, fim = flush+eglSwapBuffers
+forge _pm_frame: stone = 0;       // oal.frame + redimensionar
+forge _pm_render: stone = 0;      // oal.render (layout e canvas)
+forge _pm_up: stone = 0;          // upload da textura
+forge _pm_dr: stone = 0;          // frame_begin + sprite
+forge _pm_fim: stone = 0;         // gpu.frame_end (lote + swap)
+forge _pm_lat: stone = 0;         // do vsync ate o EV_FRAME (atraso do callback)
+forge _pm_over: stone = 0;        // quadros com fim > 16 ms
+forge _pm_tot: stone = 0;         // quadro inteiro (EV_FRAME) pico
+forge _pm_tot_over: stone = 0;    // quadros inteiros > 16 ms
+forge _tot_ring: Array<stone> = [];   // trabalho (us) dos ultimos 256 EV_FRAME com desenho: p99
+forge _tot_pos: stone = 0;
+forge _ps_tot: stone = 0;         // somas para a media (us) e n de EV_FRAME com desenho
+forge _ps_up: stone = 0;
+forge _ps_dr: stone = 0;
+forge _ps_fim: stone = 0;
+forge _ps_render: stone = 0;
+forge _ps_n: stone = 0;
+forge _mv_n: stone = 0;           // EV_TOUCH_MOVE desde o ultimo quadro
+forge _pm_mv: stone = 0;          // maximo de MOVE num quadro (no segundo)
+forge _ps_mv: stone = 0;          // total de MOVE no segundo
+forge _tl_on: bool = false;       // toque (DOWN) ainda sem quadro na tela
+forge _tl_ns: stone = 0;          // instante do DOWN (AMotionEvent_getEventTime)
+
+vein _pm_max(cur: stone, v: stone) -> stone {
+    if (v > cur) { return v; }
+    return cur;
+}
+
+vein _perf_log() -> void {
+    forge avg = 0;
+    if (_iv_cnt > 0) { avg = _iv_sum / _iv_cnt; }
+    forge pavg = 0;
+    if (_pf_n > 0) { pavg = _pf_us / _pf_n; }
+    oal.log("perf " + backend() + " quadros=" + ofs_stone_to_obsidian(_iv_cnt) + " int_avg_us=" + ofs_stone_to_obsidian(avg) + " int_p99_us=" + ofs_stone_to_obsidian(_ring_p99()) + " int_max_us=" + ofs_stone_to_obsidian(_iv_max) + " >16.7ms=" + ofs_stone_to_obsidian(_iv_over16) + " >33ms=" + ofs_stone_to_obsidian(_iv_over33) + " desenho_n=" + ofs_stone_to_obsidian(_pf_n) + " desenho_avg_us=" + ofs_stone_to_obsidian(pavg) + " desenho_max_us=" + ofs_stone_to_obsidian(_pf_max));
+    forge nn = _ps_n;
+    if (nn < 1) { nn = 1; }
+    oal.log("perf fases frame_max=" + ofs_stone_to_obsidian(_pm_frame) + " render_max=" + ofs_stone_to_obsidian(_pm_render) + " up_max=" + ofs_stone_to_obsidian(_pm_up) + " dr_max=" + ofs_stone_to_obsidian(_pm_dr) + " fim_max=" + ofs_stone_to_obsidian(_pm_fim) + " fim>16ms=" + ofs_stone_to_obsidian(_pm_over) + " lat_max=" + ofs_stone_to_obsidian(_pm_lat) + " moves_max=" + ofs_stone_to_obsidian(_pm_mv) + " moves_seg=" + ofs_stone_to_obsidian(_ps_mv) + " tot_p99_us=" + ofs_stone_to_obsidian(_p99_de(_tot_ring)) + " tot_max=" + ofs_stone_to_obsidian(_pm_tot) + " tot>16ms=" + ofs_stone_to_obsidian(_pm_tot_over) + " media_render=" + ofs_stone_to_obsidian(_ps_render / nn) + " media_up=" + ofs_stone_to_obsidian(_ps_up / nn) + " media_dr=" + ofs_stone_to_obsidian(_ps_dr / nn) + " media_fim=" + ofs_stone_to_obsidian(_ps_fim / nn) + " media_tot=" + ofs_stone_to_obsidian(_ps_tot / nn));
+    _pm_tot = 0;
+    _pm_mv = 0;
+    _ps_mv = 0;
+    _pm_tot_over = 0;
+    _ps_tot = 0;
+    _ps_up = 0;
+    _ps_dr = 0;
+    _ps_fim = 0;
+    _ps_render = 0;
+    _ps_n = 0;
+    _pf_n = 0;
+    _pf_us = 0;
+    _pf_max = 0;
+    _iv_cnt = 0;
+    _iv_sum = 0;
+    _iv_max = 0;
+    _iv_over16 = 0;
+    _iv_over33 = 0;
+    _pm_frame = 0;
+    _pm_render = 0;
+    _pm_up = 0;
+    _pm_dr = 0;
+    _pm_fim = 0;
+    _pm_lat = 0;
+    _pm_over = 0;
+}
+
+// Chamado a cada EV_FRAME com o instante do vsync (frame_ns). So conta intervalos
+// entre quadros seguidos (ate 100 ms): pausas ociosas nao entram no p99.
+vein _perf_frame(now_ns: stone) -> void {
+    if (!_perf || now_ns == 0) { return; }
+    if (_iv_t0 == 0) { _iv_t0 = now_ns; }
+    if (_iv_last != 0) {
+        forge dt = now_ns - _iv_last;
+        if (dt > 0 && dt < 100000000) {
+            forge us = dt / 1000;
+            _iv_cnt = _iv_cnt + 1;
+            _iv_sum = _iv_sum + us;
+            if (us > _iv_max) { _iv_max = us; }
+            if (us > 16667) { _iv_over16 = _iv_over16 + 1; }
+            if (us > 33000) { _iv_over33 = _iv_over33 + 1; }
+            if (ofs_array_len(_iv_ring) < 256) {
+                ofs_array_push(_iv_ring, us);
+            } else {
+                ofs_array_set(_iv_ring, _iv_pos, us);
+            }
+            _iv_pos = (_iv_pos + 1) % 256;
+        }
+    }
+    _iv_last = now_ns;
+    if (now_ns - _iv_t0 >= 1000000000) {
+        _perf_log();
+        _iv_t0 = now_ns;
+    }
+}
+
+// ── rolagem de teste (debug.ofs.autoscroll): gera o gesto sem processo externo ──
+// 1 = um gesto de 250 ms a cada 1 s (mesmo ritmo do teste com `input swipe`);
+// 2 = gestos seguidos (estresse). Idle: pede quadro a cada vsync (so para o
+// relogio do gesto; quadro sem mudanca nao desenha nem troca buffer).
+forge _auto: stone = 0;           // 0 desligado (padrao), 1 ou 2
+forge _as_on: bool = false;       // gesto em curso
+forge _as_t0: stone = 0;          // inicio do gesto (ns)
+forge _as_next: stone = 0;        // a partir de quando pode comecar outro (ns)
+forge _as_up: bool = true;        // true: dedo sobe (conteudo desce)
+
+vein _autoscroll(now_ns: stone) -> void {
+    if (_auto == 0 || now_ns == 0 || android.win_h <= 0) { return; }
+    android.request_frame();     // a cadeia de quadros nunca para enquanto o teste roda
+    forge dur: stone = 250000000;
+    forge h = android.win_h;
+    forge x = _rs(android.win_w / 2);
+    forge ya = _rs((h * 79) / 100);
+    forge yb = _rs((h * 26) / 100);
+    if (!_as_up) {
+        forge tmp = ya;
+        ya = yb;
+        yb = tmp;
+    }
+    if (!_as_on) {
+        android.request_frame();
+        if (now_ns < _as_next) { return; }
+        _as_on = true;
+        _touching = true;
+        _as_t0 = now_ns;
+        if (_perf) {
+            _tl_on = true;
+            _tl_ns = now_ns;
+        }
+        oal.touch_down_id(0, x, ya);
+        return;
+    }
+    forge p = now_ns - _as_t0;
+    if (p >= dur) {
+        oal.touch_up_id(0, x, yb);
+        _as_on = false;
+        _touching = false;
+        _as_up = !_as_up;
+        if (_auto == 1) {
+            _as_next = _as_t0 + 1000000000;
+        } else {
+            _as_next = now_ns;
+        }
+        android.request_frame();
+        return;
+    }
+    oal.touch_move_id(0, x, ya + ((yb - ya) * p) / dur);
+}
+
+// pixels do canvas ja na ordem do ANativeWindow (RGBA_8888): o blit vira uma
+// copia por linha. Inicializado com os globais, antes de qualquer canvas.
+forge _oal_android_rgba: bool = canvas.set_rgba_order(true);
+
+vein android_event(ev: stone) -> void {
+    if (ev == android.EV_CREATE) {
+        canvas.set_rgba_order(true);
+        _perf = (_prop("debug.ofs.perf") == "1");
+        if (_prop("debug.ofs.autoscroll") == "1") { _auto = 1; }
+        if (_prop("debug.ofs.autoscroll") == "2") { _auto = 2; }
+        oal.prof = _perf;
+        oal.content_cache = (_prop("debug.ofs.cc") != "0");
+        _base_dpi = _oal_android_density();
+        oal.set_density(_base_dpi);
+        oal.start("/system/fonts/Roboto-Regular.ttf", "/system/fonts/Roboto-Bold.ttf", "/system/fonts/DroidSans.ttf");
+        oal.log("oal: dpi " + ofs_stone_to_obsidian(oal.density_dpi) + " dados " + android.internal_data_path());
+        return;
+    }
+    if (ev == android.EV_FRAME) {
+        forge tf0 = gpu._now_us();
+        if (_perf && android.frame_ns != 0) {
+            forge lat = tf0 - android.frame_ns / 1000;     // do vsync ate agora
+            if (lat > _pm_lat) { _pm_lat = lat; }
+        }
+        _autoscroll(android.frame_ns);
+        oal.frame(android.frame_ns / 1000000);
+        // quadro por vsync enquanto anima ou com dedo na tela (arrastar): sem isso o toque
+        // so gera quadro quando alguem pede, e o arrasto sai em ~30 Hz
+        android.continuous = oal.wants_frames() || _touching;
+        _perf_frame(android.frame_ns);
+        _gpu_resize();
+        forge rs = _rs_apply();
+        if (rs == 100) {
+            oal.resize(android.win_w, android.win_h);
+            if (android.content_bottom > 0) {
+                oal.set_insets4(android.content_top, android.win_h - android.content_bottom, android.content_left, android.win_w - android.content_right);
+            }
+        } else {
+            oal.resize(_rs(_real_w), _rs(_real_h));
+            if (android.content_bottom > 0) {
+                oal.set_insets4(_rs(android.content_top), _rs(_real_h - android.content_bottom), _rs(android.content_left), _rs(_real_w - android.content_right));
+            }
+        }
+        if (_perf) {
+            if (_mv_n > _pm_mv) { _pm_mv = _mv_n; }
+            _ps_mv = _ps_mv + _mv_n;
+        }
+        _mv_n = 0;
+        forge tf1 = gpu._now_us();
+        // so desenha na janela quando algo mudou (ou o sistema pediu)
+        forge dirty = oal.render();
+        forge tf2 = gpu._now_us();
+        if (_perf) {
+            _pm_frame = _pm_max(_pm_frame, tf1 - tf0);
+            _pm_render = _pm_max(_pm_render, tf2 - tf1);
+            _ps_render = _ps_render + (tf2 - tf1);
+            _ps_n = _ps_n + 1;
+        }
+        if (dirty || android.redraw_needed) {
+            android.redraw_needed = false;
+            forge t0 = gpu._now_us();
+            if (_gpu_on) {
+                if (!_present_gpu(rs)) {
+                    _gpu_leave("falha ao desenhar");
+                }
+            } else if (android.lock()) {
+                android.blit(oal.pixels, oal.width, oal.height);
+                android.unlock_post();
+            }
+            _perf_present(gpu._now_us() - t0);
+            if (_perf && _tl_on) {
+                // do DOWN ate o fim do primeiro quadro apresentado depois dele (sem o
+                // atraso de exibicao do painel, que vem depois do swap)
+                _tl_on = false;
+                oal.log("perf toque ate_quadro_us=" + ofs_stone_to_obsidian(gpu._now_us() - _tl_ns / 1000));
+            }
+        }
+        if (_perf) {
+            forge tot = gpu._now_us() - tf0;
+            _ps_tot = _ps_tot + tot;
+            if (ofs_array_len(_tot_ring) < 256) {
+                ofs_array_push(_tot_ring, tot);
+            } else {
+                ofs_array_set(_tot_ring, _tot_pos, tot);
+            }
+            _tot_pos = (_tot_pos + 1) % 256;
+            _pm_tot = _pm_max(_pm_tot, tot);
+            if (tot > 16667) { _pm_tot_over = _pm_tot_over + 1; }
+        }
+        return;
+    }
+    if (ev == android.EV_TOUCH_DOWN) {
+        _touching = true;
+        if (_perf) {
+            _tl_on = true;
+            _tl_ns = android.touch_time_ns;
+        }
+    }
+    if (ev == android.EV_TOUCH_UP || ev == android.EV_TOUCH_CANCEL) { _touching = false; }
+    if (ev == android.EV_WINDOW_CREATED) {
+        _rs_cur = 100;                                             // android.ofs volta o buffer ao tamanho nativo
+        _gpu_up();
+    }
+    if (ev == android.EV_WINDOW_DESTROYED) { _gpu_down(false); }   // antes de a ANativeWindow sair
+    if (ev == android.EV_RESIZE) { _rs_reset(); }                  // mede o tamanho real de novo no proximo quadro
+    if (ev == android.EV_TOUCH_DOWN || ev == android.EV_POINTER_DOWN) {
+        oal.touch_down_id(android.touch_id, _rs(android.touch_x), _rs(android.touch_y));
+    } else if (ev == android.EV_TOUCH_MOVE) {
+        _mv_n = _mv_n + 1;
+        oal.touch_move_id(android.touch_id, _rs(android.touch_x), _rs(android.touch_y));
+    } else if (ev == android.EV_TOUCH_UP || ev == android.EV_POINTER_UP) {
+        oal.touch_up_id(android.touch_id, _rs(android.touch_x), _rs(android.touch_y));
+    } else if (ev == android.EV_TOUCH_CANCEL) {
+        oal.touch_cancel();
+    } else if (ev == android.EV_KEY) {
+        if (oal.on_key(android.key_code, android.key_action, android.key_source)) { android.key_handled = true; }
+    } else if (ev == android.EV_BACK) {
+        oal.on_back();
+    } else if (ev == android.EV_PAUSE) {
+        oal.on_lifecycle(oal.ON_PAUSE);
+    } else if (ev == android.EV_RESUME) {
+        oal.pad_connected = false;
+        oal.on_lifecycle(oal.ON_RESUME);
+    } else if (ev == android.EV_LOW_MEMORY) {
+        oal.on_lifecycle(oal.ON_LOW_MEMORY);
+    }
+    if (ev == android.EV_CONFIG) {
+        _base_dpi = _oal_android_density();
+        oal.set_density((_base_dpi * _rs_cur) / 100);
+        return;
+    }
+}

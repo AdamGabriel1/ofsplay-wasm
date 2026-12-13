@@ -1,0 +1,256 @@
+// OFS Standard Library — textmap: mapa e conjunto com chave de texto
+//
+// Tabela hash FNV-1a com enderecamento aberto (sondagem linear) e tumulos
+// para remocao; cresce quando passa de 3/4 de ocupacao (contando tumulos).
+// Todos os mapas vivem num pool global: `m = textmap.new()` devolve um id
+// (stone). Um mapa nao e liberado: textmap.clear() esvazia e mantem o espaco.
+//
+//   attach {textmap}
+//   forge m = textmap.new();
+//   textmap.set(m, "ana", 31);
+//   textmap.set_str(m, "cidade", "Recife");
+//   textmap.get(m, "ana");              // 31
+//   textmap.get_or(m, "bia", -1);       // -1
+//   textmap.get_str(m, "cidade");       // "Recife"
+//   textmap.remove(m, "ana");
+//
+//   forge s = textset.new();
+//   textset.add(s, "x");
+//   textset.has(s, "x");                // true
+//
+// get(m, k) devolve -1 se a chave nao existe (use get_or ou has se -1 for
+// um valor valido). keys/items saem na ordem da tabela, nao na de insercao.
+
+namespace textmap {
+    forge _mbase: Array<stone> = [];   // inicio da regiao do mapa em _hst/_hk/...
+    forge _mcap: Array<stone> = [];    // capacidade da regiao (potencia de 2)
+    forge _mlive: Array<stone> = [];   // chaves vivas
+    forge _mdead: Array<stone> = [];   // tumulos
+    forge _hst: Array<stone> = [];     // estado do slot: 0 vazio, 1 cheio, 2 tumulo
+    // chaves e textos guardados como ponteiros (stone): Array<obsidian> com
+    // muitas insercoes trava o interpretador (ofs run); leitura faz `as obsidian`
+    forge _hk: Array<stone> = [];      // chave
+    forge _hv: Array<stone> = [];      // valor inteiro
+    forge _hsv: Array<stone> = [];     // valor texto (set_str)
+
+    // FNV-1a de 64 bits sobre os bytes da chave
+    vein _hash(s: obsidian) -> stone {
+        forge h: stone = 0 - 3750763034362895579;
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        while (i < n) {
+            h = (h ^ ofs_str_char_at(s, i)) * 1099511628211;
+            i++;
+        }
+        return h ^ (h >> 29);
+    }
+
+    // Abre uma regiao nova de `cap` slots no fim dos arrays; devolve a base.
+    vein _alloc(cap: stone) -> stone {
+        forge base = ofs_array_len(_hst);
+        forge i = 0;
+        while (i < cap) {
+            ofs_array_push(_hst, 0);
+            ofs_array_push(_hk, "" as stone);
+            ofs_array_push(_hv, 0);
+            ofs_array_push(_hsv, "" as stone);
+            i++;
+        }
+        return base;
+    }
+
+    // Slot global da chave: o slot dela se existe; senao o primeiro tumulo
+    // ou vazio do caminho (quem le confere o estado do slot).
+    vein _find(m: stone, k: obsidian) -> stone {
+        forge base = ofs_array_get(_mbase, m);
+        forge mask = ofs_array_get(_mcap, m) - 1;
+        forge i = _hash(k) & mask;
+        forge first_t: stone = -1;
+        while (true) {
+            forge g = base + i;
+            forge st = ofs_array_get(_hst, g);
+            if (st == 0) {
+                if (first_t >= 0) { return first_t; }
+                return g;
+            }
+            if (st == 1) {
+                if (ofs_str_eq((ofs_array_get(_hk, g) as obsidian), k)) { return g; }
+            } else if (first_t < 0) {
+                first_t = g;
+            }
+            i = (i + 1) & mask;
+        }
+        return -1;
+    }
+
+    // Insere (ou troca o valor de) uma chave; `sv` e o valor texto.
+    vein _put(m: stone, k: obsidian, v: stone, sv: obsidian, is_text: bool) -> void {
+        forge g = _find(m, k);
+        if (ofs_array_get(_hst, g) != 1) {
+            forge live = ofs_array_get(_mlive, m);
+            forge dead = ofs_array_get(_mdead, m);
+            forge cap = ofs_array_get(_mcap, m);
+            if ((live + dead + 1) * 4 > cap * 3) {
+                // dobra se estiver cheio de chaves; senao so limpa os tumulos
+                forge ncap = cap;
+                if ((live + 1) * 2 > cap) { ncap = cap * 2; }
+                _rebuild(m, ncap);
+                g = _find(m, k);
+            }
+            if (ofs_array_get(_hst, g) == 2) {
+                ofs_array_set(_mdead, m, ofs_array_get(_mdead, m) - 1);
+            }
+            ofs_array_set(_hst, g, 1);
+            ofs_array_set(_hk, g, k as stone);
+            ofs_array_set(_mlive, m, ofs_array_get(_mlive, m) + 1);
+        }
+        if (is_text) {
+            ofs_array_set(_hsv, g, sv as stone);
+            ofs_array_set(_hv, g, 0);
+        } else {
+            ofs_array_set(_hv, g, v);
+            ofs_array_set(_hsv, g, "" as stone);
+        }
+    }
+
+    // Reconstroi o mapa com capacidade `ncap` (regiao nova se mudou; senao
+    // a mesma regiao, zerada). Os vivos sao reinseridos.
+    vein _rebuild(m: stone, ncap: stone) -> void {
+        forge base = ofs_array_get(_mbase, m);
+        forge ocap = ofs_array_get(_mcap, m);
+        forge tk: Array<stone> = [];
+        forge tv: Array<stone> = [];
+        forge tsv: Array<stone> = [];
+        forge i = 0;
+        while (i < ocap) {
+            forge g = base + i;
+            if (ofs_array_get(_hst, g) == 1) {
+                ofs_array_push(tk, ofs_array_get(_hk, g));
+                ofs_array_push(tv, ofs_array_get(_hv, g));
+                ofs_array_push(tsv, ofs_array_get(_hsv, g));
+            }
+            i++;
+        }
+        if (ncap != ocap) {
+            base = _alloc(ncap);
+            ofs_array_set(_mbase, m, base);
+            ofs_array_set(_mcap, m, ncap);
+        } else {
+            i = 0;
+            while (i < ncap) {
+                ofs_array_set(_hst, base + i, 0);
+                i++;
+            }
+        }
+        ofs_array_set(_mlive, m, 0);
+        ofs_array_set(_mdead, m, 0);
+        forge n = ofs_array_len(tk);
+        forge j = 0;
+        while (j < n) {
+            forge g2 = _find(m, (ofs_array_get(tk, j) as obsidian));
+            ofs_array_set(_hst, g2, 1);
+            ofs_array_set(_hk, g2, ofs_array_get(tk, j));
+            ofs_array_set(_hv, g2, ofs_array_get(tv, j));
+            ofs_array_set(_hsv, g2, ofs_array_get(tsv, j));
+            ofs_array_set(_mlive, m, ofs_array_get(_mlive, m) + 1);
+            j++;
+        }
+    }
+
+    // ── API ──────────────────────────────────────────────────────────────
+    // Mapa novo e vazio (capacidade inicial 16).
+    vein new() -> stone {
+        forge m = ofs_array_len(_mbase);
+        ofs_array_push(_mbase, _alloc(16));
+        ofs_array_push(_mcap, 16);
+        ofs_array_push(_mlive, 0);
+        ofs_array_push(_mdead, 0);
+        return m;
+    }
+
+    // Grava valor inteiro (o valor texto da chave, se havia, some).
+    vein set(m: stone, k: obsidian, v: stone) -> void {
+        _put(m, k, v, "", false);
+    }
+
+    // Grava valor texto.
+    vein set_str(m: stone, k: obsidian, v: obsidian) -> void {
+        _put(m, k, 0, v, true);
+    }
+
+    // Valor inteiro da chave, ou -1 se nao existe.
+    vein get(m: stone, k: obsidian) -> stone {
+        return get_or(m, k, -1);
+    }
+
+    vein get_or(m: stone, k: obsidian, dflt: stone) -> stone {
+        forge g = _find(m, k);
+        if (ofs_array_get(_hst, g) != 1) { return dflt; }
+        return ofs_array_get(_hv, g);
+    }
+
+    // Valor texto da chave, ou "" se nao existe.
+    vein get_str(m: stone, k: obsidian) -> obsidian {
+        forge g = _find(m, k);
+        if (ofs_array_get(_hst, g) != 1) { return ""; }
+        return (ofs_array_get(_hsv, g) as obsidian);
+    }
+
+    vein has(m: stone, k: obsidian) -> bool {
+        return ofs_array_get(_hst, _find(m, k)) == 1;
+    }
+
+    // Remove a chave (se existir). O slot vira tumulo.
+    vein remove(m: stone, k: obsidian) -> void {
+        forge g = _find(m, k);
+        if (ofs_array_get(_hst, g) == 1) {
+            ofs_array_set(_hst, g, 2);
+            ofs_array_set(_hk, g, "" as stone);
+            ofs_array_set(_mlive, m, ofs_array_get(_mlive, m) - 1);
+            ofs_array_set(_mdead, m, ofs_array_get(_mdead, m) + 1);
+        }
+    }
+
+    vein len(m: stone) -> stone {
+        return ofs_array_get(_mlive, m);
+    }
+
+    // Esvazia o mapa (mantem a capacidade).
+    vein clear(m: stone) -> void {
+        forge base = ofs_array_get(_mbase, m);
+        forge cap = ofs_array_get(_mcap, m);
+        forge i = 0;
+        while (i < cap) {
+            ofs_array_set(_hst, base + i, 0);
+            i++;
+        }
+        ofs_array_set(_mlive, m, 0);
+        ofs_array_set(_mdead, m, 0);
+    }
+
+    // Chaves vivas (ordem da tabela).
+    vein keys(m: stone) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        forge base = ofs_array_get(_mbase, m);
+        forge cap = ofs_array_get(_mcap, m);
+        forge i = 0;
+        while (i < cap) {
+            if (ofs_array_get(_hst, base + i) == 1) {
+                ofs_array_push(out, (ofs_array_get(_hk, base + i) as obsidian));
+            }
+            i++;
+        }
+        return out;
+    }
+}
+
+// Conjunto de textos: uma textmap com valor 1 em cada chave.
+namespace textset {
+    vein new() -> stone { return textmap.new(); }
+    vein add(s: stone, k: obsidian) -> void { textmap.set(s, k, 1); }
+    vein has(s: stone, k: obsidian) -> bool { return textmap.has(s, k); }
+    vein remove(s: stone, k: obsidian) -> void { textmap.remove(s, k); }
+    vein len(s: stone) -> stone { return textmap.len(s); }
+    vein clear(s: stone) -> void { textmap.clear(s); }
+    vein items(s: stone) -> Array<obsidian> { return textmap.keys(s); }
+}

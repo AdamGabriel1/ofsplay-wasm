@@ -1,0 +1,538 @@
+// OFS Standard Library — gpu3d: 3D sobre o modulo gpu (fase G5 do plano GPU).
+//
+// Malhas (vertices pos+normal+uv, indices u32), geradores (cubo, plano, esfera),
+// formato proprio de arquivo (.o3d), camera, luz Lambert + ambiente, texturas e
+// desenho com profundidade. Matrizes vem do modulo vecmath (coluna-maior, f64).
+// Backend: so GLES 3 (gpu_gles / gpu3d_gles). Com o backend cpu ou sem EGL,
+// as funcoes de desenho nao fazem nada e gpu3d.crack() diz o motivo.
+//
+//   attach {gpu}
+//   attach {gpu3d}
+//   forge g = gpu.open("cubo", 640, 480);
+//   forge cubo = gpu3d.mesh_cube();
+//   forge tex = gpu3d.texture_checker(g, 64, 64, 0xFFFFFF, 0x3050C0, 8);
+//   gpu3d.light(0.4, 0.8, 0.6, 0.25, 0.75);             // direcao PARA a luz, ambiente, difusa
+//   forge ang = 0.0;
+//   while (gpu.frame_begin(g)) {
+//       gpu3d.begin(g);
+//       gpu3d.clear(g, 0x202030);
+//       gpu3d.camera(g, 0.0, 1.5, 4.0,  0.0, 0.0, 0.0, 0.9, 0.1, 100.0);
+//       forge m = vecmath.mat4_rotate(0.0, 1.0, 0.0, ang);
+//       gpu3d.draw_mesh(g, cubo, m, tex);
+//       gpu3d.end(g);
+//       gpu.frame_end(g);
+//       ang = ang + 0.02;
+//       if (...) { break; }
+//   }
+//   gpu.close(g);
+//
+// Ordem do quadro: gpu.frame_begin -> gpu3d.begin -> clear/draw -> gpu3d.end ->
+// gpu.frame_end. Depois de gpu3d.end o 2D (gpu.triangle, gpu.sprite) volta a funcionar.
+// gpu.read_pixels(g) devolve a imagem 3D (o gpu3d.end blita para o alvo do quadro).
+//
+// Formato .o3d (little-endian): "O3D1", u32 nv, u32 ni, nv * (pos f32 x3, normal f32 x3,
+// uv f32 x2), ni * u32. gpu3d.mesh_save / mesh_load.
+//
+// Ids de mesh e de textura: inteiros (mesh_* devolve -1 em erro). Textura 0 = branca.
+// Limites: sem glTF (ver docs), sem Vulkan, sem liberar memoria de mesh.
+
+claim rift, abyss
+
+attach {vecmath}
+attach {gpu}
+attach {gpu3d_gles}
+attach {gpu3d_vulkan}
+
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_array_len(a: Array) -> stone
+extern vein ofs_array_get(a: Array, index: stone) -> stone
+extern vein ofs_array_push(a: Array, value: stone) -> void
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fwrite(p: *stone, size: stone, n: stone, f: *stone) -> stone
+extern vein fread(p: *stone, size: stone, n: stone, f: *stone) -> stone
+extern vein fclose(f: *stone) -> i32
+extern vein sin(x: crystal) -> crystal
+extern vein cos(x: crystal) -> crystal
+
+namespace gpu3d {
+    // Registro de malhas (endereco de vertices/indices em memoria do processo)
+    forge _mv: Array<stone> = [];
+    forge _mnv: Array<stone> = [];
+    forge _mi: Array<stone> = [];
+    forge _mni: Array<stone> = [];
+    // Texturas: indice = id; [0] = branca (criada sob demanda)
+    forge _tex: Array<stone> = [];
+    forge _view: Array<crystal> = [];
+    forge _proj: Array<crystal> = [];
+    forge _luz: Array<crystal> = [];
+    forge _amb: crystal = 0.2;
+    forge _dif: crystal = 0.8;
+    forge _pronto: bool = false;
+    forge _crack: obsidian = "";
+    forge _tmp: stone = 0;
+
+    vein _init() -> void {
+        if (_pronto) { return; }
+        _pronto = true;
+        ofs_array_push(_tex, 0);
+        _view = vecmath.mat4_identity();
+        _proj = vecmath.mat4_identity();
+        _luz = vecmath.v3(0.0, 0.0, 1.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Memoria dos vertices (f32) e indices (u32)
+    // ------------------------------------------------------------------
+
+    abyss vein _wf(addr: stone, i: stone, v: crystal) -> void {
+        forge p: *f32 = (addr + i * 4) as *f32;
+        *p = v as f32;
+    }
+
+    abyss vein _vset(addr: stone, i: stone, px: crystal, py: crystal, pz: crystal, nx: crystal, ny: crystal, nz: crystal, u: crystal, v: crystal) -> void {
+        forge base = i * 8;
+        _wf(addr, base, px);
+        _wf(addr, base + 1, py);
+        _wf(addr, base + 2, pz);
+        _wf(addr, base + 3, nx);
+        _wf(addr, base + 4, ny);
+        _wf(addr, base + 5, nz);
+        _wf(addr, base + 6, u);
+        _wf(addr, base + 7, v);
+    }
+
+    abyss vein _iset(addr: stone, i: stone, v: stone) -> void {
+        forge p: *u32 = (addr + i * 4) as *u32;
+        *p = v as u32;
+    }
+
+    abyss vein _iget(addr: stone, i: stone) -> stone {
+        forge p: *u32 = (addr + i * 4) as *u32;
+        forge v: u32 = *p;
+        return v as stone;
+    }
+
+    // Reserva um mesh novo (nv vertices, ni indices) e devolve o id
+    vein _novo(nv: stone, ni: stone) -> stone {
+        _init();
+        forge va: stone = 0;
+        forge ia: stone = 0;
+        abyss {
+            va = ofs_alloc(nv * 32 + 32) as stone;
+            ia = ofs_alloc(ni * 4 + 4) as stone;
+        }
+        ofs_array_push(_mv, va);
+        ofs_array_push(_mnv, nv);
+        ofs_array_push(_mi, ia);
+        ofs_array_push(_mni, ni);
+        return ofs_array_len(_mv) - 1;
+    }
+
+    vein mesh_vertices(id: stone) -> stone {
+        if (id < 0 || id >= ofs_array_len(_mnv)) { return -1; }
+        return ofs_array_get(_mnv, id);
+    }
+
+    vein mesh_triangles(id: stone) -> stone {
+        if (id < 0 || id >= ofs_array_len(_mni)) { return -1; }
+        return ofs_array_get(_mni, id) / 3;
+    }
+
+    // Malha vazia para preencher de fora (glTF, geradores proprios): nv vertices, ni indices.
+    // Devolve o id. Preencha com mesh_put_vertex / mesh_put_index.
+    vein mesh_new(nv: stone, ni: stone) -> stone {
+        _init();
+        if (nv <= 0 || ni <= 0) { return -1; }
+        return _novo(nv, ni);
+    }
+
+    // Grava o vertice i (pos, normal, uv). Ignorado se id ou i estiverem fora do intervalo.
+    vein mesh_put_vertex(id: stone, i: stone, px: crystal, py: crystal, pz: crystal, nx: crystal, ny: crystal, nz: crystal, u: crystal, v: crystal) -> void {
+        if (id < 0 || id >= ofs_array_len(_mnv)) { return; }
+        if (i < 0 || i >= ofs_array_get(_mnv, id)) { return; }
+        abyss { _vset(ofs_array_get(_mv, id), i, px, py, pz, nx, ny, nz, u, v); }
+    }
+
+    // Grava o indice i (aponta para um vertice). Ignorado fora do intervalo.
+    vein mesh_put_index(id: stone, i: stone, v: stone) -> void {
+        if (id < 0 || id >= ofs_array_len(_mni)) { return; }
+        if (i < 0 || i >= ofs_array_get(_mni, id)) { return; }
+        abyss { _iset(ofs_array_get(_mi, id), i, v); }
+    }
+
+    // ------------------------------------------------------------------
+    // Geradores (centro na origem; cubo de lado 2, esfera de raio 1, plano em XY de lado 2)
+    // ------------------------------------------------------------------
+
+    // Cubo: 6 faces, 24 vertices (normal por face), 36 indices
+    vein mesh_cube() -> stone {
+        forge id = _novo(24, 36);
+        forge va = ofs_array_get(_mv, id);
+        forge ia = ofs_array_get(_mi, id);
+        // por face: normal (nx,ny,nz) e eixos a, b (4 cantos: normal + a*s1 + b*s2)
+        forge f = 0;
+        while (f < 6) {
+            forge nx: crystal = 0.0;
+            forge ny: crystal = 0.0;
+            forge nz: crystal = 0.0;
+            forge ax: crystal = 0.0;
+            forge ay: crystal = 0.0;
+            forge az: crystal = 0.0;
+            forge bx: crystal = 0.0;
+            forge by: crystal = 0.0;
+            forge bz: crystal = 0.0;
+            forge sinal: crystal = 1.0;
+            if (f % 2 == 1) { sinal = -1.0; }
+            forge eixo = f / 2;
+            if (eixo == 0) { nx = sinal; ay = 1.0; bz = 1.0; }
+            if (eixo == 1) { ny = sinal; ax = 1.0; bz = 1.0; }
+            if (eixo == 2) { nz = sinal; ax = 1.0; by = 1.0; }
+            forge c = 0;
+            while (c < 4) {
+                forge s1: crystal = -1.0;
+                forge s2: crystal = -1.0;
+                forge u: crystal = 0.0;
+                forge v: crystal = 0.0;
+                if (c == 1) { s1 = 1.0; u = 1.0; }
+                if (c == 2) { s1 = 1.0; s2 = 1.0; u = 1.0; v = 1.0; }
+                if (c == 3) { s2 = 1.0; v = 1.0; }
+                abyss {
+                    _vset(va, f * 4 + c, nx + ax * s1 + bx * s2, ny + ay * s1 + by * s2, nz + az * s1 + bz * s2, nx, ny, nz, u, v);
+                }
+                c = c + 1;
+            }
+            abyss {
+                _iset(ia, f * 6 + 0, f * 4 + 0);
+                _iset(ia, f * 6 + 1, f * 4 + 1);
+                _iset(ia, f * 6 + 2, f * 4 + 2);
+                _iset(ia, f * 6 + 3, f * 4 + 0);
+                _iset(ia, f * 6 + 4, f * 4 + 2);
+                _iset(ia, f * 6 + 5, f * 4 + 3);
+            }
+            f = f + 1;
+        }
+        return id;
+    }
+
+    // Plano em XY (normal +Z) com n x n quadrados, de -1 a 1
+    vein mesh_plane(n: stone) -> stone {
+        forge lado = n;
+        if (lado < 1) { lado = 1; }
+        forge nv = (lado + 1) * (lado + 1);
+        forge id = _novo(nv, lado * lado * 6);
+        forge va = ofs_array_get(_mv, id);
+        forge ia = ofs_array_get(_mi, id);
+        forge j = 0;
+        while (j <= lado) {
+            forge i = 0;
+            while (i <= lado) {
+                forge u = i as crystal / lado as crystal;
+                forge v = j as crystal / lado as crystal;
+                abyss {
+                    _vset(va, j * (lado + 1) + i, u * 2.0 - 1.0, v * 2.0 - 1.0, 0.0, 0.0, 0.0, 1.0, u, v);
+                }
+                i = i + 1;
+            }
+            j = j + 1;
+        }
+        forge q = 0;
+        forge qj = 0;
+        while (qj < lado) {
+            forge qi = 0;
+            while (qi < lado) {
+                forge a = qj * (lado + 1) + qi;
+                forge b = a + lado + 1;
+                abyss {
+                    _iset(ia, q * 6 + 0, a);
+                    _iset(ia, q * 6 + 1, b);
+                    _iset(ia, q * 6 + 2, a + 1);
+                    _iset(ia, q * 6 + 3, a + 1);
+                    _iset(ia, q * 6 + 4, b);
+                    _iset(ia, q * 6 + 5, b + 1);
+                }
+                q = q + 1;
+                qi = qi + 1;
+            }
+            qj = qj + 1;
+        }
+        return id;
+    }
+
+    // Esfera de raio 1: `pilhas` (stacks) x `fatias` (slices); 2 * pilhas * fatias triangulos
+    vein mesh_sphere(pilhas: stone, fatias: stone) -> stone {
+        forge p = pilhas;
+        forge f = fatias;
+        if (p < 2) { p = 2; }
+        if (f < 3) { f = 3; }
+        forge nv = (p + 1) * (f + 1);
+        forge id = _novo(nv, p * f * 6);
+        forge va = ofs_array_get(_mv, id);
+        forge ia = ofs_array_get(_mi, id);
+        forge i = 0;
+        while (i <= p) {
+            forge th = vecmath.PI * i as crystal / p as crystal;
+            forge j = 0;
+            while (j <= f) {
+                forge ph = 2.0 * vecmath.PI * j as crystal / f as crystal;
+                forge x = sin(th) * cos(ph);
+                forge y = cos(th);
+                forge z = sin(th) * sin(ph);
+                abyss {
+                    _vset(va, i * (f + 1) + j, x, y, z, x, y, z, j as crystal / f as crystal, i as crystal / p as crystal);
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        forge q = 0;
+        forge si = 0;
+        while (si < p) {
+            forge sj = 0;
+            while (sj < f) {
+                forge a = si * (f + 1) + sj;
+                forge b = a + f + 1;
+                abyss {
+                    _iset(ia, q * 6 + 0, a);
+                    _iset(ia, q * 6 + 1, b);
+                    _iset(ia, q * 6 + 2, a + 1);
+                    _iset(ia, q * 6 + 3, a + 1);
+                    _iset(ia, q * 6 + 4, b);
+                    _iset(ia, q * 6 + 5, b + 1);
+                }
+                q = q + 1;
+                sj = sj + 1;
+            }
+            si = si + 1;
+        }
+        return id;
+    }
+
+    // ------------------------------------------------------------------
+    // Arquivo .o3d
+    // ------------------------------------------------------------------
+
+    // Salva o mesh. true = ok
+    vein mesh_save(id: stone, caminho: obsidian) -> bool {
+        if (id < 0 || id >= ofs_array_len(_mv)) { return false; }
+        forge nv = ofs_array_get(_mnv, id);
+        forge ni = ofs_array_get(_mni, id);
+        forge va = ofs_array_get(_mv, id);
+        forge ia = ofs_array_get(_mi, id);
+        forge f: *stone = null;
+        forge cab: stone = 0;
+        abyss {
+            cab = ofs_alloc(16) as stone;
+            _iset(cab, 0, 0x3144334F);     // "O3D1" em little-endian
+            _iset(cab, 1, nv);
+            _iset(cab, 2, ni);
+            f = fopen(caminho, "wb");
+            if (f != null) {
+                fwrite(cab as *stone, 1, 12, f);
+                fwrite(va as *stone, 1, nv * 32, f);
+                fwrite(ia as *stone, 1, ni * 4, f);
+                fclose(f);
+            }
+        }
+        return f != null;
+    }
+
+    // Carrega um .o3d. Devolve o id do mesh, ou -1 (arquivo ausente ou formato errado)
+    vein mesh_load(caminho: obsidian) -> stone {
+        forge f: *stone = null;
+        abyss { f = fopen(caminho, "rb"); }
+        if (f == null) { return -1; }
+        forge cab: stone = 0;
+        forge magia: stone = 0;
+        forge nv: stone = 0;
+        forge ni: stone = 0;
+        abyss {
+            cab = ofs_alloc(16) as stone;
+            fread(cab as *stone, 1, 12, f);
+            magia = _iget(cab, 0);
+            nv = _iget(cab, 1);
+            ni = _iget(cab, 2);
+        }
+        if (magia != 0x3144334F || nv <= 0 || ni <= 0) {
+            abyss { fclose(f); }
+            return -1;
+        }
+        forge id = _novo(nv, ni);
+        forge va = ofs_array_get(_mv, id);
+        forge ia = ofs_array_get(_mi, id);
+        abyss {
+            fread(va as *stone, 1, nv * 32, f);
+            fread(ia as *stone, 1, ni * 4, f);
+            fclose(f);
+        }
+        return id;
+    }
+
+    // Soma ponderada dos bits dos vertices e indices (para testes): estavel, inteiro
+    vein mesh_hash(id: stone) -> stone {
+        if (id < 0 || id >= ofs_array_len(_mnv)) { return -1; }
+        forge h: stone = 7;
+        forge nv = ofs_array_get(_mnv, id) * 8;
+        forge ni = ofs_array_get(_mni, id);
+        forge va = ofs_array_get(_mv, id);
+        forge ia = ofs_array_get(_mi, id);
+        abyss {
+            forge k = 0;
+            while (k < nv) {
+                forge p: *u32 = (va + k * 4) as *u32;
+                h = (h * 131 + (*p as stone)) % 1000000007;
+                k = k + 1;
+            }
+            k = 0;
+            while (k < ni) {
+                h = (h * 131 + _iget(ia, k)) % 1000000007;
+                k = k + 1;
+            }
+        }
+        return h;
+    }
+
+    // ------------------------------------------------------------------
+    // Camera, luz e texturas
+    // ------------------------------------------------------------------
+
+    // Camera: olho -> alvo, campo de visao fovy (radianos), planos perto/longe.
+    // A proporcao vem do tamanho do quadro (gpu.width / gpu.height).
+    vein camera(g: Gpu, ex: crystal, ey: crystal, ez: crystal, tx: crystal, ty: crystal, tz: crystal, fovy: crystal, perto: crystal, longe: crystal) -> void {
+        _init();
+        forge aspecto = gpu.width(g) as crystal / gpu.height(g) as crystal;
+        _view = vecmath.mat4_look_at(vecmath.v3(ex, ey, ez), vecmath.v3(tx, ty, tz), vecmath.v3(0.0, 1.0, 0.0));
+        _proj = vecmath.mat4_perspective(fovy, aspecto, perto, longe);
+    }
+
+    // Matrizes prontas (view, proj)
+    vein set_camera(view: Array<crystal>, proj: Array<crystal>) -> void {
+        _init();
+        _view = view;
+        _proj = proj;
+    }
+
+    // Luz direcional: (dx, dy, dz) = direcao PARA a luz; ambiente e difusa (0..1)
+    vein light(dx: crystal, dy: crystal, dz: crystal, ambiente: crystal, difusa: crystal) -> void {
+        _init();
+        _luz = vecmath.v3_norm(vecmath.v3(dx, dy, dz));
+        _amb = ambiente;
+        _dif = difusa;
+    }
+
+    // Textura RGBA a partir de bytes (R,G,B,A por pixel, linha 0 = topo). Devolve o id (>= 1), 0 = erro.
+    vein texture_rgba(g: Gpu, w: stone, h: stone, pixels: stone) -> stone {
+        _init();
+        forge nome: stone = 0;
+        if (gpu.backend(g) == "vulkan") {
+            nome = gpu3d_vulkan.texture_rgba(w, h, pixels);
+        } else {
+            if (gpu.backend(g) != "gles") { return 0; }
+            nome = gpu3d_gles.texture_rgba(w, h, pixels);
+        }
+        if (nome == 0) { return 0; }
+        ofs_array_push(_tex, nome);
+        return ofs_array_len(_tex) - 1;
+    }
+
+    // Xadrez de `quadro` pixels por quadrado, cores 0xRRGGBB
+    vein texture_checker(g: Gpu, w: stone, h: stone, c1: stone, c2: stone, quadro: stone) -> stone {
+        forge n = w * h * 4;
+        forge buf: stone = 0;
+        abyss { buf = ofs_alloc(n + 4) as stone; }
+        forge y = 0;
+        while (y < h) {
+            forge x = 0;
+            while (x < w) {
+                forge cor = c1;
+                if (((x / quadro) + (y / quadro)) % 2 == 1) { cor = c2; }
+                abyss {
+                    forge base = buf + (y * w + x) * 4;
+                    forge p0: *u8 = base as *u8;
+                    forge p1: *u8 = (base + 1) as *u8;
+                    forge p2: *u8 = (base + 2) as *u8;
+                    forge p3: *u8 = (base + 3) as *u8;
+                    *p0 = ((cor >> 16) & 255) as u8;
+                    *p1 = ((cor >> 8) & 255) as u8;
+                    *p2 = (cor & 255) as u8;
+                    *p3 = 255 as u8;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return texture_rgba(g, w, h, buf);
+    }
+
+    // ------------------------------------------------------------------
+    // Desenho
+    // ------------------------------------------------------------------
+
+    // Diagnostico da ultima falha (backend cpu, sem EGL, ...)
+    vein crack() -> obsidian {
+        if (_crack != "") { return _crack; }
+        forge c = gpu3d_gles.crack();
+        if (c != "") { return c; }
+        return gpu3d_vulkan.crack();
+    }
+
+    // Inicia a passagem 3D (depois de gpu.frame_begin). false = backend sem 3D
+    vein begin(g: Gpu) -> bool {
+        _init();
+        if (gpu.backend(g) == "vulkan") { return gpu3d_vulkan.begin(gpu.width(g), gpu.height(g)); }
+        if (gpu.backend(g) != "gles") {
+            _crack = "gpu3d: precisa do backend gles ou vulkan (OFS_GPU=gles|vulkan)";
+            return false;
+        }
+        return gpu3d_gles.begin(gpu.width(g), gpu.height(g));
+    }
+
+    // Limpa cor (0xRRGGBB) e profundidade
+    vein clear(g: Gpu, rgb: stone) -> void {
+        forge r = ((rgb >> 16) & 255) as crystal / 255.0;
+        forge gg = ((rgb >> 8) & 255) as crystal / 255.0;
+        forge b = (rgb & 255) as crystal / 255.0;
+        if (gpu.backend(g) == "vulkan") {
+            gpu3d_vulkan.clear(r, gg, b);
+            return;
+        }
+        gpu3d_gles.clear(r, gg, b);
+    }
+
+    vein draw_mesh(g: Gpu, mesh: stone, model: Array<crystal>, tex: stone) -> void {
+        draw_mesh_rgb(g, mesh, model, tex, 16777215);
+    }
+
+    // Desenha o mesh com `model` (Array de 16, coluna-maior), textura `tex` e tom rgb (0xRRGGBB)
+    vein draw_mesh_rgb(g: Gpu, mesh: stone, model: Array<crystal>, tex: stone, rgb: stone) -> void {
+        _init();
+        if (mesh < 0 || mesh >= ofs_array_len(_mv)) { return; }
+        if (gpu.backend(g) == "vulkan") {
+            forge hv = gpu3d_vulkan.mesh_handle(mesh);
+            if (hv == 0) {
+                hv = gpu3d_vulkan.mesh_upload(mesh, ofs_array_get(_mv, mesh), ofs_array_get(_mnv, mesh), ofs_array_get(_mi, mesh), ofs_array_get(_mni, mesh));
+            }
+            forge tv = gpu3d_vulkan.white();
+            if (tex > 0 && tex < ofs_array_len(_tex)) { tv = ofs_array_get(_tex, tex); }
+            forge mvp_v = vecmath.mat4_mul(_proj, vecmath.mat4_mul(_view, model));
+            forge nm_v = vecmath.mat4_normal(model);
+            gpu3d_vulkan.draw(hv, ofs_array_get(_mni, mesh), mvp_v, nm_v, tv, _luz, _amb, _dif, rgb);
+            return;
+        }
+        forge vao = gpu3d_gles.mesh_vao(mesh);
+        forge ni = ofs_array_get(_mni, mesh);
+        if (vao == 0) {
+            vao = gpu3d_gles.mesh_upload(mesh, ofs_array_get(_mv, mesh), ofs_array_get(_mnv, mesh), ofs_array_get(_mi, mesh), ni);
+        }
+        forge nome = gpu3d_gles.white();
+        if (tex > 0 && tex < ofs_array_len(_tex)) { nome = ofs_array_get(_tex, tex); }
+        forge mvp = vecmath.mat4_mul(_proj, vecmath.mat4_mul(_view, model));
+        forge nm = vecmath.mat4_normal(model);
+        gpu3d_gles.draw(vao, ni, mvp, nm, nome, _luz, _amb, _dif, rgb);
+    }
+
+    // Termina a passagem 3D (antes de gpu.frame_end). Blita para o alvo do quadro.
+    vein end(g: Gpu) -> bool {
+        if (gpu.backend(g) == "vulkan") { return gpu3d_vulkan.end(); }
+        return gpu3d_gles.end();
+    }
+}

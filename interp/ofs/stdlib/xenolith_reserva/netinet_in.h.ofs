@@ -1,0 +1,9 @@
+//! claim rift
+// reserva do xenolith (X4) para netinet/in.h: so as funcoes que a stdlib usa.
+// Gerada do clang do NDK (android26) e conferida contra o leitor proprio.
+// Nao edite a mao sem refazer a conferencia (docs/LANGUAGE_REFERENCE.md, secao xenolith).
+extern vein socket(a0: i32, a1: i32, a2: i32) -> i32
+extern vein send(a0: i32, a1: *stone, a2: stone, a3: i32) -> stone
+extern vein recv(a0: i32, a1: *stone, a2: stone, a3: i32) -> stone
+extern vein accept(a0: i32, a1: *stone, a2: *u32) -> i32
+extern vein htons(a0: u16) -> u16

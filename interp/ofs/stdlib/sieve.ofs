@@ -1,0 +1,969 @@
+// OFS Standard Library — sieve: expressoes regulares em OFS puro
+//
+// Motor sem retrocesso: o padrao vira um NFA de Thompson (programa de
+// instrucoes) e a busca usa uma VM Pike, que roda em tempo linear no texto
+// (sem explosao exponencial como `(a*)*b`). Casamento "leftmost-first": a
+// primeira alternativa e a preferida, como em Perl/Python.
+//
+//   attach {sieve}
+//   forge re = sieve.compile("(\\d+)-(\\d+)")
+//   if (sieve.test(re, "tel 12-34")) { echo(sieve.group(re, 2)); }   // 34
+//   forge partes = sieve.split(sieve.compile(",\\s*"), "a, b,c")      // [a, b, c]
+//
+// Compile: `sieve.compile(pat)` devolve um handle (stone) ou -1; o texto do
+// erro sai em `sieve.crack()`. Um handle e reutilizavel; o `find` guarda o
+// ultimo casamento no handle (group/match_end leem dele).
+//
+// Sintaxe: literais; `.` (qualquer caractere, exceto quebra de linha);
+// classes `[a-z]`, `[^...]`; escapes `\d \w \s \D \W \S`, `\n \t \r \f \v`
+// e `\` + pontuacao (literal); quantificadores `* + ? {m} {m,} {m,n}`, com `?`
+// depois para versao preguicosa (`*?`, `+?`, `{m,n}?`); ancoras `^` e `$`
+// (inicio e fim do texto, sem multilinha); alternativa `|`; grupos
+// capturadores `( )` e nao capturadores `(?: )`.
+//
+// Bytes: o casamento anda por caracteres UTF-8 (sieve usa utf8.ofs): `.`,
+// classes e literais acentuados casam um caractere inteiro. `\w` e ASCII mais
+// Latin-1/Latin Extended-A (letras acentuadas). Sem backreferences, lookaround
+// ou `\b`: pedir um desses da erro de compilacao.
+//
+// Limites: 1000 para o maior `{m,n}`, 200000 instrucoes por padrao.
+
+attach {strbuf}
+attach {utf8}
+
+// instrucoes do programa
+const OP_LIT: stone = 1;
+const OP_ANY: stone = 2;
+const OP_CLS: stone = 3;
+const OP_SPLIT: stone = 4;
+const OP_JMP: stone = 5;
+const OP_SAVE: stone = 6;
+const OP_BOL: stone = 7;
+const OP_EOL: stone = 8;
+const OP_MATCH: stone = 9;
+
+// nos da arvore de sintaxe
+const N_EMPTY: stone = 0;
+const N_LIT: stone = 1;
+const N_ANY: stone = 2;
+const N_CLS: stone = 3;
+const N_BOL: stone = 4;
+const N_EOL: stone = 5;
+const N_CAT: stone = 6;
+const N_ALT: stone = 7;
+const N_REP: stone = 8;
+const N_GRP: stone = 9;
+
+const MAXCP: stone = 1114111;
+
+// estado do analisador e do gerador de codigo (um so, por compilacao)
+monolith Rx {
+    pat: obsidian
+    plen: stone
+    pos: stone
+    ng: stone
+    err: stone
+    msg: obsidian
+    nk: Array<stone>
+    na: Array<stone>
+    nb: Array<stone>
+    nc: Array<stone>
+    nd: Array<stone>
+    cs: Array<stone>
+    ce: Array<stone>
+    cn: Array<stone>
+    rng: Array<stone>
+    ops: Array<stone>
+    ax: Array<stone>
+    ay: Array<stone>
+}
+
+// regex compilada. Campos escalares so mudam na compilacao; o estado de
+// cada busca fica em arrays (copias do monolith compartilham arrays).
+monolith Re {
+    ops: Array<stone>
+    ax: Array<stone>
+    ay: Array<stone>
+    cs: Array<stone>
+    ce: Array<stone>
+    cn: Array<stone>
+    rng: Array<stone>
+    cbit: Array<stone>
+    ng: stone
+    nc: stone
+    p1: Array<stone>
+    p2: Array<stone>
+    c1: Array<stone>
+    c2: Array<stone>
+    marks: Array<stone>
+    work: Array<stone>
+    caps: Array<stone>
+    st: Array<stone>
+    subj: Array<obsidian>
+}
+
+// lista de threads de uma posicao: pc e capturas (nc por thread)
+monolith Thr {
+    pc: Array<stone>
+    caps: Array<stone>
+    n: stone
+    gen: stone
+}
+
+forge regs: Array<Re> = [];
+forge _crack: obsidian = "";
+
+namespace sieve {
+
+    // ============ analise do padrao ============
+
+    vein _fail(rx: Rx, msg: obsidian) -> void {
+        if (rx.err == 0) {
+            rx.err = 1;
+            rx.msg = msg;
+        }
+        rx.pos = rx.plen;
+    }
+
+    vein _node(rx: Rx, k: stone, a: stone, b: stone, c: stone, d: stone) -> stone {
+        ofs_array_push(rx.nk, k);
+        ofs_array_push(rx.na, a);
+        ofs_array_push(rx.nb, b);
+        ofs_array_push(rx.nc, c);
+        ofs_array_push(rx.nd, d);
+        return ofs_array_len(rx.nk) - 1;
+    }
+
+    vein _peek(rx: Rx) -> stone {
+        if (rx.pos >= rx.plen) { return -1; }
+        return ofs_str_char_at(rx.pat, rx.pos);
+    }
+
+    // numero decimal na posicao atual; -1 se nao ha digito
+    vein _digits(rx: Rx) -> stone {
+        forge v = -1;
+        while (rx.pos < rx.plen) {
+            forge c = ofs_str_char_at(rx.pat, rx.pos);
+            if (c < 48 || c > 57) { break; }
+            if (v < 0) { v = 0; }
+            if (v < 100000) { v = v * 10 + (c - 48); }
+            rx.pos = rx.pos + 1;
+        }
+        return v;
+    }
+
+    vein _rng(rx: Rx, lo: stone, hi: stone) -> void {
+        ofs_array_push(rx.rng, lo);
+        ofs_array_push(rx.rng, hi);
+    }
+
+    // \d \w \s \D \W \S dentro de classe (ou sozinhos). False se e outra letra.
+    vein _add_esc(rx: Rx, e: stone) -> bool {
+        if (e == 100) { _rng(rx, 48, 57); return true; }
+        if (e == 119) {
+            _rng(rx, 48, 57);
+            _rng(rx, 65, 90);
+            _rng(rx, 95, 95);
+            _rng(rx, 97, 122);
+            _rng(rx, 192, 214);
+            _rng(rx, 216, 246);
+            _rng(rx, 248, 591);
+            return true;
+        }
+        if (e == 115) {
+            _rng(rx, 9, 13);
+            _rng(rx, 32, 32);
+            return true;
+        }
+        if (e == 68) {
+            _rng(rx, 0, 47);
+            _rng(rx, 58, MAXCP);
+            return true;
+        }
+        if (e == 87) {
+            _rng(rx, 0, 47);
+            _rng(rx, 58, 64);
+            _rng(rx, 91, 94);
+            _rng(rx, 96, 96);
+            _rng(rx, 123, 191);
+            _rng(rx, 215, 215);
+            _rng(rx, 247, 247);
+            _rng(rx, 592, MAXCP);
+            return true;
+        }
+        if (e == 83) {
+            _rng(rx, 0, 8);
+            _rng(rx, 14, 31);
+            _rng(rx, 33, MAXCP);
+            return true;
+        }
+        return false;
+    }
+
+    // Escape de um caractere (fora de \d etc.): \n \t \r \f \v; pontuacao
+    // vale por si. Letra ou digito sem significado e erro. -1 se erro.
+    vein _esc_cp(rx: Rx, e: stone) -> stone {
+        if (e == 110) { return 10; }
+        if (e == 116) { return 9; }
+        if (e == 114) { return 13; }
+        if (e == 102) { return 12; }
+        if (e == 118) { return 11; }
+        if ((e >= 48 && e <= 57) || (e >= 65 && e <= 90) || (e >= 97 && e <= 122)) {
+            _fail(rx, "escape desconhecido (use d w s D W S n t r f v, pontuacao ou caractere literal; sem backreference, \\b ou lookaround)");
+            return -1;
+        }
+        return e;
+    }
+
+    vein _cls_node(rx: Rx, start: stone, neg: stone) -> stone {
+        ofs_array_push(rx.cs, start);
+        ofs_array_push(rx.ce, ofs_array_len(rx.rng));
+        ofs_array_push(rx.cn, neg);
+        return _node(rx, N_CLS, ofs_array_len(rx.cs) - 1, 0, 0, 0);
+    }
+
+    // [ ... ] : a posicao esta no '['
+    vein _class(rx: Rx) -> stone {
+        rx.pos = rx.pos + 1;
+        forge neg = 0;
+        if (_peek(rx) == 94) {
+            neg = 1;
+            rx.pos = rx.pos + 1;
+        }
+        forge start = ofs_array_len(rx.rng);
+        forge first = true;
+        while (rx.err == 0) {
+            if (rx.pos >= rx.plen) {
+                _fail(rx, "classe sem ']'");
+                break;
+            }
+            forge c = _peek(rx);
+            if (c == 93 && first == false) {
+                rx.pos = rx.pos + 1;
+                break;
+            }
+            first = false;
+            forge lo = 0;
+            if (c == 92) {
+                rx.pos = rx.pos + 1;
+                if (rx.pos >= rx.plen) {
+                    _fail(rx, "barra no fim do padrao");
+                    break;
+                }
+                forge e = utf8.cp_at(rx.pat, rx.pos);
+                rx.pos = utf8.next(rx.pat, rx.pos);
+                if (_add_esc(rx, e)) { continue; }
+                lo = _esc_cp(rx, e);
+                if (lo < 0) { break; }
+            } else {
+                lo = utf8.cp_at(rx.pat, rx.pos);
+                rx.pos = utf8.next(rx.pat, rx.pos);
+            }
+            forge hi = lo;
+            // intervalo lo-hi (um '-' antes de ']' e literal)
+            if (_peek(rx) == 45 && rx.pos + 1 < rx.plen && ofs_str_char_at(rx.pat, rx.pos + 1) != 93) {
+                rx.pos = rx.pos + 1;
+                if (_peek(rx) == 92) {
+                    rx.pos = rx.pos + 1;
+                    if (rx.pos >= rx.plen) {
+                        _fail(rx, "barra no fim do padrao");
+                        break;
+                    }
+                    forge e2 = utf8.cp_at(rx.pat, rx.pos);
+                    rx.pos = utf8.next(rx.pat, rx.pos);
+                    hi = _esc_cp(rx, e2);
+                    if (hi < 0) { break; }
+                } else {
+                    hi = utf8.cp_at(rx.pat, rx.pos);
+                    rx.pos = utf8.next(rx.pat, rx.pos);
+                }
+                if (hi < lo) {
+                    _fail(rx, "intervalo invertido na classe");
+                    break;
+                }
+            }
+            _rng(rx, lo, hi);
+        }
+        return _cls_node(rx, start, neg);
+    }
+
+    // \x : a posicao esta na barra
+    vein _escape(rx: Rx) -> stone {
+        rx.pos = rx.pos + 1;
+        if (rx.pos >= rx.plen) {
+            _fail(rx, "barra no fim do padrao");
+            return _node(rx, N_EMPTY, 0, 0, 0, 0);
+        }
+        forge e = utf8.cp_at(rx.pat, rx.pos);
+        rx.pos = utf8.next(rx.pat, rx.pos);
+        forge start = ofs_array_len(rx.rng);
+        if (_add_esc(rx, e)) { return _cls_node(rx, start, 0); }
+        forge cp = _esc_cp(rx, e);
+        if (cp < 0) { return _node(rx, N_EMPTY, 0, 0, 0, 0); }
+        return _node(rx, N_LIT, cp, 0, 0, 0);
+    }
+
+    // (...) : a posicao esta no '('
+    vein _group(rx: Rx) -> stone {
+        rx.pos = rx.pos + 1;
+        forge idx = -1;
+        if (_peek(rx) == 63) {
+            if (rx.pos + 1 >= rx.plen || ofs_str_char_at(rx.pat, rx.pos + 1) != 58) {
+                _fail(rx, "grupo '(?' desconhecido (so (?: e suportado)");
+                return _node(rx, N_EMPTY, 0, 0, 0, 0);
+            }
+            rx.pos = rx.pos + 2;
+        } else {
+            rx.ng = rx.ng + 1;
+            idx = rx.ng;
+        }
+        forge inner = _alt(rx);
+        if (_peek(rx) != 41) {
+            _fail(rx, "'(' sem ')'");
+            return inner;
+        }
+        rx.pos = rx.pos + 1;
+        return _node(rx, N_GRP, inner, idx, 0, 0);
+    }
+
+    vein _atom(rx: Rx) -> stone {
+        forge c = _peek(rx);
+        if (c == 40) { return _group(rx); }
+        if (c == 91) { return _class(rx); }
+        if (c == 92) { return _escape(rx); }
+        if (c == 46) {
+            rx.pos = rx.pos + 1;
+            return _node(rx, N_ANY, 0, 0, 0, 0);
+        }
+        if (c == 94) {
+            rx.pos = rx.pos + 1;
+            return _node(rx, N_BOL, 0, 0, 0, 0);
+        }
+        if (c == 36) {
+            rx.pos = rx.pos + 1;
+            return _node(rx, N_EOL, 0, 0, 0, 0);
+        }
+        if (c == 42 || c == 43 || c == 63) {
+            _fail(rx, "quantificador sem nada antes (* + ?)");
+            return _node(rx, N_EMPTY, 0, 0, 0, 0);
+        }
+        // literal (um caractere UTF-8 inteiro; '{' sem quantificador tambem)
+        forge cp = utf8.cp_at(rx.pat, rx.pos);
+        rx.pos = utf8.next(rx.pat, rx.pos);
+        return _node(rx, N_LIT, cp, 0, 0, 0);
+    }
+
+    // quantificadores depois de um atomo (pode haver mais de um)
+    vein _postfix(rx: Rx, atom: stone) -> stone {
+        forge node = atom;
+        while (rx.err == 0) {
+            forge c = _peek(rx);
+            forge mn = 0;
+            forge mx = -1;
+            if (c == 42) {
+                rx.pos = rx.pos + 1;
+            } else if (c == 43) {
+                mn = 1;
+                rx.pos = rx.pos + 1;
+            } else if (c == 63) {
+                mx = 1;
+                rx.pos = rx.pos + 1;
+            } else if (c == 123) {
+                forge save = rx.pos;
+                rx.pos = rx.pos + 1;
+                forge m1 = _digits(rx);
+                if (m1 < 0) {
+                    rx.pos = save;
+                    break;
+                }
+                mn = m1;
+                mx = m1;
+                if (_peek(rx) == 44) {
+                    rx.pos = rx.pos + 1;
+                    mx = _digits(rx);
+                }
+                if (_peek(rx) != 125) {
+                    rx.pos = save;
+                    break;
+                }
+                rx.pos = rx.pos + 1;
+                if (mn > 1000 || mx > 1000) {
+                    _fail(rx, "repeticao {m,n} grande demais (limite 1000)");
+                    break;
+                }
+                if (mx >= 0 && mx < mn) {
+                    _fail(rx, "quantificador {m,n} com n menor que m");
+                    break;
+                }
+            } else {
+                break;
+            }
+            forge greedy = 1;
+            if (_peek(rx) == 63) {
+                rx.pos = rx.pos + 1;
+                greedy = 0;
+            }
+            node = _node(rx, N_REP, node, mn, mx, greedy);
+        }
+        return node;
+    }
+
+    vein _seq(rx: Rx) -> stone {
+        forge res = -1;
+        while (rx.err == 0 && rx.pos < rx.plen) {
+            forge c = _peek(rx);
+            if (c == 124 || c == 41) { break; }
+            forge atom = _postfix(rx, _atom(rx));
+            if (res < 0) {
+                res = atom;
+            } else {
+                res = _node(rx, N_CAT, res, atom, 0, 0);
+            }
+        }
+        if (res < 0) { res = _node(rx, N_EMPTY, 0, 0, 0, 0); }
+        return res;
+    }
+
+    vein _alt(rx: Rx) -> stone {
+        forge left = _seq(rx);
+        while (rx.err == 0 && _peek(rx) == 124) {
+            rx.pos = rx.pos + 1;
+            forge right = _seq(rx);
+            left = _node(rx, N_ALT, left, right, 0, 0);
+        }
+        return left;
+    }
+
+    // ============ geracao do programa ============
+
+    vein _emit_op(rx: Rx, op: stone, x: stone, y: stone) -> stone {
+        if (ofs_array_len(rx.ops) >= 200000) {
+            _fail(rx, "regex grande demais (limite 200000 instrucoes)");
+            return 0;
+        }
+        ofs_array_push(rx.ops, op);
+        ofs_array_push(rx.ax, x);
+        ofs_array_push(rx.ay, y);
+        return ofs_array_len(rx.ops) - 1;
+    }
+
+    vein _set_split(rx: Rx, sp: stone, body: stone, endp: stone, greedy: stone) -> void {
+        if (greedy != 0) {
+            ofs_array_set(rx.ax, sp, body);
+            ofs_array_set(rx.ay, sp, endp);
+        } else {
+            ofs_array_set(rx.ax, sp, endp);
+            ofs_array_set(rx.ay, sp, body);
+        }
+    }
+
+    vein _emit(rx: Rx, n: stone) -> void {
+        if (rx.err != 0) { return; }
+        forge k = ofs_array_get(rx.nk, n);
+        if (k == N_EMPTY) { return; }
+        if (k == N_LIT) {
+            _emit_op(rx, OP_LIT, ofs_array_get(rx.na, n), 0);
+            return;
+        }
+        if (k == N_ANY) {
+            _emit_op(rx, OP_ANY, 0, 0);
+            return;
+        }
+        if (k == N_CLS) {
+            _emit_op(rx, OP_CLS, ofs_array_get(rx.na, n), 0);
+            return;
+        }
+        if (k == N_BOL) {
+            _emit_op(rx, OP_BOL, 0, 0);
+            return;
+        }
+        if (k == N_EOL) {
+            _emit_op(rx, OP_EOL, 0, 0);
+            return;
+        }
+        if (k == N_CAT) {
+            _emit(rx, ofs_array_get(rx.na, n));
+            _emit(rx, ofs_array_get(rx.nb, n));
+            return;
+        }
+        if (k == N_ALT) {
+            forge sp = _emit_op(rx, OP_SPLIT, 0, 0);
+            ofs_array_set(rx.ax, sp, sp + 1);
+            _emit(rx, ofs_array_get(rx.na, n));
+            forge jp = _emit_op(rx, OP_JMP, 0, 0);
+            ofs_array_set(rx.ay, sp, ofs_array_len(rx.ops));
+            _emit(rx, ofs_array_get(rx.nb, n));
+            ofs_array_set(rx.ax, jp, ofs_array_len(rx.ops));
+            return;
+        }
+        if (k == N_GRP) {
+            forge g = ofs_array_get(rx.nb, n);
+            if (g < 0) {
+                _emit(rx, ofs_array_get(rx.na, n));
+                return;
+            }
+            _emit_op(rx, OP_SAVE, 2 * g, 0);
+            _emit(rx, ofs_array_get(rx.na, n));
+            _emit_op(rx, OP_SAVE, 2 * g + 1, 0);
+            return;
+        }
+        // N_REP: min copias, depois (max-min) opcionais ou um laco
+        forge child = ofs_array_get(rx.na, n);
+        forge mn = ofs_array_get(rx.nb, n);
+        forge mx = ofs_array_get(rx.nc, n);
+        forge greedy = ofs_array_get(rx.nd, n);
+        forge i = 0;
+        while (i < mn && rx.err == 0) {
+            _emit(rx, child);
+            i++;
+        }
+        if (mx < 0) {
+            forge lp = _emit_op(rx, OP_SPLIT, 0, 0);
+            _emit(rx, child);
+            _emit_op(rx, OP_JMP, lp, 0);
+            _set_split(rx, lp, lp + 1, ofs_array_len(rx.ops), greedy);
+            return;
+        }
+        forge ends: Array<stone> = [];
+        i = mn;
+        while (i < mx && rx.err == 0) {
+            forge sp2 = _emit_op(rx, OP_SPLIT, 0, 0);
+            ofs_array_push(ends, sp2);
+            _emit(rx, child);
+            i++;
+        }
+        forge endp = ofs_array_len(rx.ops);
+        i = 0;
+        while (i < ofs_array_len(ends)) {
+            forge s2 = ofs_array_get(ends, i);
+            _set_split(rx, s2, s2 + 1, endp, greedy);
+            i++;
+        }
+    }
+
+    // ============ VM Pike ============
+
+    vein _newgen(re: Re) -> stone {
+        forge g = ofs_array_get(re.st, 0) + 1;
+        ofs_array_set(re.st, 0, g);
+        return g;
+    }
+
+    // Epsilon-fechamento a partir de pc na posicao pos. Threads que consomem
+    // (LIT, ANY, CLS) ou casam (MATCH) entram em L, com as capturas atuais.
+    vein _add(re: Re, L: Thr, pc: stone, pos: stone) -> void {
+        forge gen = L.gen;
+        if (ofs_array_get(re.marks, pc) == gen) { return; }
+        ofs_array_set(re.marks, pc, gen);
+        forge op = ofs_array_get(re.ops, pc);
+        if (op == OP_JMP) {
+            _add(re, L, ofs_array_get(re.ax, pc), pos);
+            return;
+        }
+        if (op == OP_SPLIT) {
+            _add(re, L, ofs_array_get(re.ax, pc), pos);
+            _add(re, L, ofs_array_get(re.ay, pc), pos);
+            return;
+        }
+        if (op == OP_SAVE) {
+            forge slot = ofs_array_get(re.ax, pc);
+            forge old = ofs_array_get(re.work, slot);
+            ofs_array_set(re.work, slot, pos);
+            _add(re, L, pc + 1, pos);
+            ofs_array_set(re.work, slot, old);
+            return;
+        }
+        if (op == OP_BOL) {
+            if (pos == 0) { _add(re, L, pc + 1, pos); }
+            return;
+        }
+        if (op == OP_EOL) {
+            if (pos == ofs_array_get(re.st, 1)) { _add(re, L, pc + 1, pos); }
+            return;
+        }
+        forge k = L.n;
+        ofs_array_set(L.pc, k, pc);
+        forge base = k * re.nc;
+        forge j = 0;
+        while (j < re.nc) {
+            ofs_array_set(L.caps, base + j, ofs_array_get(re.work, j));
+            j++;
+        }
+        L.n = k + 1;
+    }
+
+    vein _in_rng(rng: Array<stone>, a: stone, b: stone, cp: stone) -> bool {
+        forge i = a;
+        while (i < b) {
+            if (cp >= ofs_array_get(rng, i) && cp <= ofs_array_get(rng, i + 1)) { return true; }
+            i = i + 2;
+        }
+        return false;
+    }
+
+    // a classe c contem o code point cp? (tabela para 0..255, faixas acima)
+    vein _cls_has(re: Re, c: stone, cp: stone) -> bool {
+        if (cp >= 0 && cp < 256) { return ofs_array_get(re.cbit, c * 256 + cp) != 0; }
+        forge inside = _in_rng(re.rng, ofs_array_get(re.cs, c), ofs_array_get(re.ce, c), cp);
+        if (inside) { return ofs_array_get(re.cn, c) == 0; }
+        return ofs_array_get(re.cn, c) != 0;
+    }
+
+    // grava as capturas da thread k (casamento) em re.caps
+    vein _grava(re: Re, t: Thr, k: stone, p: stone) -> void {
+        forge j = 0;
+        while (j < re.nc) {
+            ofs_array_set(re.caps, j, ofs_array_get(t.caps, k * re.nc + j));
+            j++;
+        }
+        ofs_array_set(re.caps, 1, p);
+        ofs_array_set(re.st, 2, 1);
+    }
+
+    // Busca a partir de `from` (caractere). Resultado em re.caps / re.st[2].
+    vein _run(re: Re, s: obsidian, from: stone, slen: stone) -> void {
+        ofs_array_set(re.st, 1, slen);
+        ofs_array_set(re.subj, 0, s);
+        ofs_array_set(re.st, 2, 0);
+        forge nc = re.nc;
+        forge cur: Thr;
+        cur.pc = re.p1;
+        cur.caps = re.c1;
+        cur.n = 0;
+        cur.gen = _newgen(re);
+        forge nxt: Thr;
+        nxt.pc = re.p2;
+        nxt.caps = re.c2;
+        nxt.n = 0;
+        nxt.gen = 0;
+        forge p = from;
+        forge achou = 0;
+        while (true) {
+            if (achou == 0) {
+                forge j0 = 0;
+                while (j0 < nc) {
+                    ofs_array_set(re.work, j0, -1);
+                    j0++;
+                }
+                ofs_array_set(re.work, 0, p);
+                _add(re, cur, 0, p);
+            }
+            if (cur.n == 0 && (achou == 1 || p >= slen)) { break; }
+            if (p >= slen) {
+                // no fim do texto so o MATCH pode vencer
+                forge k0 = 0;
+                while (k0 < cur.n) {
+                    if (ofs_array_get(re.ops, ofs_array_get(cur.pc, k0)) == OP_MATCH) {
+                        _grava(re, cur, k0, p);
+                        achou = 1;
+                        break;
+                    }
+                    k0++;
+                }
+                break;
+            }
+            forge L = utf8.seq_len_n(s, p, slen);
+            forge cp = utf8.cp_at_n(s, p, slen);
+            nxt.n = 0;
+            nxt.gen = _newgen(re);
+            forge k = 0;
+            while (k < cur.n) {
+                forge pc = ofs_array_get(cur.pc, k);
+                forge op = ofs_array_get(re.ops, pc);
+                if (op == OP_MATCH) {
+                    _grava(re, cur, k, p);
+                    achou = 1;
+                    break;
+                }
+                forge ok = false;
+                if (op == OP_LIT) {
+                    ok = cp == ofs_array_get(re.ax, pc);
+                } else if (op == OP_ANY) {
+                    ok = cp != 10;
+                } else if (op == OP_CLS) {
+                    ok = _cls_has(re, ofs_array_get(re.ax, pc), cp);
+                }
+                if (ok) {
+                    forge j = 0;
+                    while (j < nc) {
+                        ofs_array_set(re.work, j, ofs_array_get(cur.caps, k * nc + j));
+                        j++;
+                    }
+                    _add(re, nxt, pc + 1, p + L);
+                }
+                k++;
+            }
+            forge tmp: Thr = cur;
+            cur = nxt;
+            nxt = tmp;
+            p = p + L;
+        }
+    }
+
+    vein _has(re: Re) -> bool {
+        return ofs_array_get(re.st, 2) == 1;
+    }
+
+    // proxima posicao de busca depois do casamento [st, en)
+    vein _next_from(s: obsidian, st: stone, en: stone, slen: stone) -> stone {
+        if (en > st) { return en; }
+        if (en >= slen) { return slen + 1; }
+        return en + utf8.seq_len_n(s, en, slen);
+    }
+
+    // ============ API ============
+
+    vein _ok(h: stone) -> bool {
+        return h >= 0 && h < ofs_array_len(regs);
+    }
+
+    // Compila o padrao. Devolve o handle, ou -1 com o erro em crack().
+    vein compile(pat: obsidian) -> stone {
+        forge rx: Rx;
+        rx.pat = pat;
+        rx.plen = ofs_str_len(pat);
+        rx.pos = 0;
+        rx.ng = 0;
+        rx.err = 0;
+        rx.msg = "";
+        rx.nk = [];
+        rx.na = [];
+        rx.nb = [];
+        rx.nc = [];
+        rx.nd = [];
+        rx.cs = [];
+        rx.ce = [];
+        rx.cn = [];
+        rx.rng = [];
+        rx.ops = [];
+        rx.ax = [];
+        rx.ay = [];
+        forge root = _alt(rx);
+        if (rx.err == 0 && rx.pos < rx.plen) {
+            _fail(rx, "')' sem '(' correspondente");
+        }
+        if (rx.err != 0) {
+            _crack = rx.msg;
+            return -1;
+        }
+        _emit(rx, root);
+        _emit_op(rx, OP_MATCH, 0, 0);
+        if (rx.err != 0) {
+            _crack = rx.msg;
+            return -1;
+        }
+        forge re: Re;
+        re.ops = rx.ops;
+        re.ax = rx.ax;
+        re.ay = rx.ay;
+        re.cs = rx.cs;
+        re.ce = rx.ce;
+        re.cn = rx.cn;
+        re.rng = rx.rng;
+        re.ng = rx.ng;
+        re.nc = 2 * (rx.ng + 1);
+        // tabela 0..255 de cada classe (ja com a negacao)
+        re.cbit = [];
+        forge ci = 0;
+        while (ci < ofs_array_len(rx.cs)) {
+            forge b = 0;
+            while (b < 256) {
+                // (sem `bool != (a != b)`: o build nativo recusa essa forma)
+                forge inside = _in_rng(rx.rng, ofs_array_get(rx.cs, ci), ofs_array_get(rx.ce, ci), b);
+                forge negc = ofs_array_get(rx.cn, ci);
+                forge bit = 0;
+                if (inside) {
+                    if (negc == 0) { bit = 1; }
+                } else {
+                    if (negc != 0) { bit = 1; }
+                }
+                ofs_array_push(re.cbit, bit);
+                b++;
+            }
+            ci++;
+        }
+        forge np = ofs_array_len(rx.ops);
+        re.p1 = [];
+        re.p2 = [];
+        re.marks = [];
+        forge q = 0;
+        while (q < np) {
+            ofs_array_push(re.p1, 0);
+            ofs_array_push(re.p2, 0);
+            ofs_array_push(re.marks, 0);
+            q++;
+        }
+        re.c1 = [];
+        re.c2 = [];
+        q = 0;
+        while (q < np * re.nc) {
+            ofs_array_push(re.c1, 0);
+            ofs_array_push(re.c2, 0);
+            q++;
+        }
+        re.work = [];
+        re.caps = [];
+        q = 0;
+        while (q < re.nc) {
+            ofs_array_push(re.work, -1);
+            ofs_array_push(re.caps, -1);
+            q++;
+        }
+        re.st = [0, 0, 0];
+        re.subj = [""];
+        ofs_array_push(regs, re);
+        _crack = "";
+        return ofs_array_len(regs) - 1;
+    }
+
+    // Texto do ultimo erro de compile ("" se o ultimo compile deu certo).
+    vein crack() -> obsidian {
+        return _crack;
+    }
+
+    // Casa em algum lugar do texto?
+    vein test(h: stone, s: obsidian) -> bool {
+        if (_ok(h) == false) { return false; }
+        forge re: Re = ofs_array_get(regs, h);
+        _run(re, s, 0, ofs_str_len(s));
+        return _has(re);
+    }
+
+    // Inicio do primeiro casamento (byte), ou -1.
+    vein find(h: stone, s: obsidian) -> stone {
+        return find_from(h, s, 0);
+    }
+
+    // Como find, a partir de pos (byte; sobe para o inicio do caractere).
+    vein find_from(h: stone, s: obsidian, pos: stone) -> stone {
+        if (_ok(h) == false) { return -1; }
+        forge re: Re = ofs_array_get(regs, h);
+        forge slen = ofs_str_len(s);
+        forge p = pos;
+        if (p < 0) { p = 0; }
+        while (p < slen && (ofs_str_char_at(s, p) & 192) == 128) { p++; }
+        if (p > slen) { return -1; }
+        _run(re, s, p, slen);
+        if (_has(re) == false) { return -1; }
+        return ofs_array_get(re.caps, 0);
+    }
+
+    // Fim (byte, exclusivo) do ultimo casamento feito com este handle, ou -1.
+    vein match_end(h: stone) -> stone {
+        if (_ok(h) == false) { return -1; }
+        forge re: Re = ofs_array_get(regs, h);
+        if (_has(re) == false) { return -1; }
+        return ofs_array_get(re.caps, 1);
+    }
+
+    // Texto do grupo n do ultimo casamento (0 = casamento inteiro). Grupo sem
+    // casamento ou inexistente: "".
+    vein group(h: stone, n: stone) -> obsidian {
+        if (_ok(h) == false) { return ""; }
+        forge re: Re = ofs_array_get(regs, h);
+        if (_has(re) == false || n < 0 || n > re.ng) { return ""; }
+        forge a = ofs_array_get(re.caps, 2 * n);
+        forge e = ofs_array_get(re.caps, 2 * n + 1);
+        if (a < 0 || e < a) { return ""; }
+        return ofs_str_substr(ofs_array_get(re.subj, 0), a, e - a);
+    }
+
+    // Todos os casamentos (inclusive vazios), em ordem.
+    vein find_all(h: stone, s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        if (_ok(h) == false) { return out; }
+        forge re: Re = ofs_array_get(regs, h);
+        forge slen = ofs_str_len(s);
+        forge from = 0;
+        while (from <= slen) {
+            _run(re, s, from, slen);
+            if (_has(re) == false) { break; }
+            forge st = ofs_array_get(re.caps, 0);
+            forge en = ofs_array_get(re.caps, 1);
+            ofs_array_push(out, ofs_str_substr(s, st, en - st));
+            from = _next_from(s, st, en, slen);
+        }
+        return out;
+    }
+
+    // Acrescenta o texto de rep ao buffer: $0..$9 viram grupos, $$ vira $.
+    vein _expand(b: StrBuf, re: Re, s: obsidian, rep: obsidian) -> void {
+        forge rl = ofs_str_len(rep);
+        forge i = 0;
+        while (i < rl) {
+            forge c = ofs_str_char_at(rep, i);
+            if (c == 36 && i + 1 < rl) {
+                forge d = ofs_str_char_at(rep, i + 1);
+                if (d == 36) {
+                    strbuf.append_char(b, 36);
+                    i = i + 2;
+                    continue;
+                }
+                if (d >= 48 && d <= 57) {
+                    forge g = d - 48;
+                    if (g <= re.ng) {
+                        forge a = ofs_array_get(re.caps, 2 * g);
+                        forge e = ofs_array_get(re.caps, 2 * g + 1);
+                        if (a >= 0 && e >= a) {
+                            strbuf.append(b, ofs_str_substr(s, a, e - a));
+                        }
+                    }
+                    i = i + 2;
+                    continue;
+                }
+            }
+            strbuf.append_char(b, c);
+            i++;
+        }
+    }
+
+    // Troca todos os casamentos por rep ($1 etc. = grupos).
+    vein replace(h: stone, s: obsidian, rep: obsidian) -> obsidian {
+        if (_ok(h) == false) { return s; }
+        forge re: Re = ofs_array_get(regs, h);
+        forge slen = ofs_str_len(s);
+        forge b: StrBuf = strbuf.create(slen + 16);
+        forge prev = 0;
+        forge from = 0;
+        while (from <= slen) {
+            _run(re, s, from, slen);
+            if (_has(re) == false) { break; }
+            forge st = ofs_array_get(re.caps, 0);
+            forge en = ofs_array_get(re.caps, 1);
+            strbuf.append(b, ofs_str_substr(s, prev, st - prev));
+            _expand(b, re, s, rep);
+            prev = en;
+            from = _next_from(s, st, en, slen);
+        }
+        strbuf.append(b, ofs_str_substr(s, prev, slen - prev));
+        forge out = strbuf.to_obsidian(b);
+        strbuf.release(b);
+        return out;
+    }
+
+    // Partes entre os casamentos. Casamento vazio nao divide.
+    vein split(h: stone, s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        if (_ok(h) == false) {
+            ofs_array_push(out, s);
+            return out;
+        }
+        forge re: Re = ofs_array_get(regs, h);
+        forge slen = ofs_str_len(s);
+        forge prev = 0;
+        forge from = 0;
+        while (from <= slen) {
+            _run(re, s, from, slen);
+            if (_has(re) == false) { break; }
+            forge st = ofs_array_get(re.caps, 0);
+            forge en = ofs_array_get(re.caps, 1);
+            if (en > st) {
+                ofs_array_push(out, ofs_str_substr(s, prev, st - prev));
+                prev = en;
+            }
+            from = _next_from(s, st, en, slen);
+        }
+        ofs_array_push(out, ofs_str_substr(s, prev, slen - prev));
+        return out;
+    }
+}

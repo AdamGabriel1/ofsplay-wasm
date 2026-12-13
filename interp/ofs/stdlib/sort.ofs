@@ -1,0 +1,399 @@
+// OFS Standard Library — sort: ordenacao e busca binaria
+//
+// Ordenacao estavel O(n log n) (insercao em blocos de 8 + fusao de baixo para
+// cima, com um array auxiliar) e busca binaria para Array<stone>,
+// Array<crystal> e Array<obsidian>, com comparador padrao ou proprio
+// `vein(T, T) -> stone` (negativo, zero, positivo). Sem genericos ainda: um
+// trio de funcoes por tipo (`stones`, `crystals`, `obsidians`).
+//
+//   attach {sort}
+//   forge v: Array<stone> = [5, 3, 9, 1]
+//   sort.stones(v)                         // [1, 3, 5, 9]
+//   sort.search_stones(v, 5)               // 2 (ou -1)
+//   sort.obsidians_by(nomes, meu_cmp)      // comparador proprio
+//
+// Obsidian compara por bytes (strcmp). Ordenar `stone` por chave: use
+// `stones_by` com um comparador que olha a chave.
+
+claim rift
+
+extern vein strcmp(a: obsidian, b: obsidian) -> i32
+
+namespace sort {
+
+    // ---- stone ----
+    vein cmp_stone(a: stone, b: stone) -> stone {
+        if (a < b) { return -1; }
+        if (a > b) { return 1; }
+        return 0;
+    }
+
+    vein _merge_stone(a: Array<stone>, t: Array<stone>, lo: stone, mid: stone, hi: stone, cmp: vein(stone, stone) -> stone) -> void {
+        forge i = lo;
+        forge j = mid;
+        forge k = lo;
+        while (i < mid && j < hi) {
+            // estavel: so pega da direita quando ela e estritamente menor
+            if (cmp(ofs_array_get(a, j), ofs_array_get(a, i)) < 0) {
+                ofs_array_set(t, k, ofs_array_get(a, j));
+                j++;
+            } else {
+                ofs_array_set(t, k, ofs_array_get(a, i));
+                i++;
+            }
+            k++;
+        }
+        while (i < mid) {
+            ofs_array_set(t, k, ofs_array_get(a, i));
+            i++;
+            k++;
+        }
+        while (j < hi) {
+            ofs_array_set(t, k, ofs_array_get(a, j));
+            j++;
+            k++;
+        }
+        forge x = lo;
+        while (x < hi) {
+            ofs_array_set(a, x, ofs_array_get(t, x));
+            x++;
+        }
+    }
+
+    // Ordena no lugar, estavel, O(n log n), com comparador (<0, 0, >0).
+    vein stones_by(a: Array<stone>, cmp: vein(stone, stone) -> stone) -> void {
+        forge n = ofs_array_len(a);
+        if (n < 2) { return; }
+        forge t: Array<stone> = [];
+        forge x = 0;
+        while (x < n) {
+            ofs_array_push(t, ofs_array_get(a, x));
+            x++;
+        }
+        // insercao em blocos de 8, depois fusao de baixo para cima
+        forge run = 8;
+        forge s = 0;
+        while (s < n) {
+            forge e = s + run;
+            if (e > n) { e = n; }
+            forge i = s + 1;
+            while (i < e) {
+                forge v: stone = ofs_array_get(a, i);
+                forge j = i - 1;
+                while (j >= s && cmp(ofs_array_get(a, j), v) > 0) {
+                    ofs_array_set(a, j + 1, ofs_array_get(a, j));
+                    j--;
+                }
+                ofs_array_set(a, j + 1, v);
+                i++;
+            }
+            s = e;
+        }
+        forge w = run;
+        while (w < n) {
+            forge lo = 0;
+            while (lo < n) {
+                forge mid = lo + w;
+                if (mid >= n) { break; }
+                forge hi = lo + 2 * w;
+                if (hi > n) { hi = n; }
+                _merge_stone(a, t, lo, mid, hi, cmp);
+                lo = lo + 2 * w;
+            }
+            w = w * 2;
+        }
+    }
+
+    vein stones(a: Array<stone>) -> void {
+        stones_by(a, cmp_stone);
+    }
+
+    vein is_sorted_stones(a: Array<stone>) -> bool {
+        forge i = 1;
+        while (i < ofs_array_len(a)) {
+            if (cmp_stone(ofs_array_get(a, i - 1), ofs_array_get(a, i)) > 0) { return false; }
+            i++;
+        }
+        return true;
+    }
+
+    // Primeiro indice cujo elemento nao e menor que `key` (0..len), em array ordenado.
+    vein lower_bound_stones_by(a: Array<stone>, key: stone, cmp: vein(stone, stone) -> stone) -> stone {
+        forge lo = 0;
+        forge hi = ofs_array_len(a);
+        while (lo < hi) {
+            forge mid = lo + (hi - lo) / 2;
+            if (cmp(ofs_array_get(a, mid), key) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    vein lower_bound_stones(a: Array<stone>, key: stone) -> stone {
+        return lower_bound_stones_by(a, key, cmp_stone);
+    }
+
+    // Indice do primeiro elemento igual a `key`, ou -1.
+    vein search_stones_by(a: Array<stone>, key: stone, cmp: vein(stone, stone) -> stone) -> stone {
+        forge i = lower_bound_stones_by(a, key, cmp);
+        if (i < ofs_array_len(a) && cmp(ofs_array_get(a, i), key) == 0) { return i; }
+        return -1;
+    }
+
+    vein search_stones(a: Array<stone>, key: stone) -> stone {
+        return search_stones_by(a, key, cmp_stone);
+    }
+
+    // ---- crystal ----
+    vein cmp_crystal(a: crystal, b: crystal) -> stone {
+        if (a < b) { return -1; }
+        if (a > b) { return 1; }
+        return 0;
+    }
+
+    vein _merge_crystal(a: Array<crystal>, t: Array<crystal>, lo: stone, mid: stone, hi: stone, cmp: vein(crystal, crystal) -> stone) -> void {
+        forge i = lo;
+        forge j = mid;
+        forge k = lo;
+        while (i < mid && j < hi) {
+            // estavel: so pega da direita quando ela e estritamente menor
+            if (cmp(ofs_array_get(a, j), ofs_array_get(a, i)) < 0) {
+                ofs_array_set(t, k, ofs_array_get(a, j));
+                j++;
+            } else {
+                ofs_array_set(t, k, ofs_array_get(a, i));
+                i++;
+            }
+            k++;
+        }
+        while (i < mid) {
+            ofs_array_set(t, k, ofs_array_get(a, i));
+            i++;
+            k++;
+        }
+        while (j < hi) {
+            ofs_array_set(t, k, ofs_array_get(a, j));
+            j++;
+            k++;
+        }
+        forge x = lo;
+        while (x < hi) {
+            ofs_array_set(a, x, ofs_array_get(t, x));
+            x++;
+        }
+    }
+
+    // Ordena no lugar, estavel, O(n log n), com comparador (<0, 0, >0).
+    vein crystals_by(a: Array<crystal>, cmp: vein(crystal, crystal) -> stone) -> void {
+        forge n = ofs_array_len(a);
+        if (n < 2) { return; }
+        forge t: Array<crystal> = [];
+        forge x = 0;
+        while (x < n) {
+            ofs_array_push(t, ofs_array_get(a, x));
+            x++;
+        }
+        // insercao em blocos de 8, depois fusao de baixo para cima
+        forge run = 8;
+        forge s = 0;
+        while (s < n) {
+            forge e = s + run;
+            if (e > n) { e = n; }
+            forge i = s + 1;
+            while (i < e) {
+                forge v: crystal = ofs_array_get(a, i);
+                forge j = i - 1;
+                while (j >= s && cmp(ofs_array_get(a, j), v) > 0) {
+                    ofs_array_set(a, j + 1, ofs_array_get(a, j));
+                    j--;
+                }
+                ofs_array_set(a, j + 1, v);
+                i++;
+            }
+            s = e;
+        }
+        forge w = run;
+        while (w < n) {
+            forge lo = 0;
+            while (lo < n) {
+                forge mid = lo + w;
+                if (mid >= n) { break; }
+                forge hi = lo + 2 * w;
+                if (hi > n) { hi = n; }
+                _merge_crystal(a, t, lo, mid, hi, cmp);
+                lo = lo + 2 * w;
+            }
+            w = w * 2;
+        }
+    }
+
+    vein crystals(a: Array<crystal>) -> void {
+        crystals_by(a, cmp_crystal);
+    }
+
+    vein is_sorted_crystals(a: Array<crystal>) -> bool {
+        forge i = 1;
+        while (i < ofs_array_len(a)) {
+            if (cmp_crystal(ofs_array_get(a, i - 1), ofs_array_get(a, i)) > 0) { return false; }
+            i++;
+        }
+        return true;
+    }
+
+    // Primeiro indice cujo elemento nao e menor que `key` (0..len), em array ordenado.
+    vein lower_bound_crystals_by(a: Array<crystal>, key: crystal, cmp: vein(crystal, crystal) -> stone) -> stone {
+        forge lo = 0;
+        forge hi = ofs_array_len(a);
+        while (lo < hi) {
+            forge mid = lo + (hi - lo) / 2;
+            if (cmp(ofs_array_get(a, mid), key) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    vein lower_bound_crystals(a: Array<crystal>, key: crystal) -> stone {
+        return lower_bound_crystals_by(a, key, cmp_crystal);
+    }
+
+    // Indice do primeiro elemento igual a `key`, ou -1.
+    vein search_crystals_by(a: Array<crystal>, key: crystal, cmp: vein(crystal, crystal) -> stone) -> stone {
+        forge i = lower_bound_crystals_by(a, key, cmp);
+        if (i < ofs_array_len(a) && cmp(ofs_array_get(a, i), key) == 0) { return i; }
+        return -1;
+    }
+
+    vein search_crystals(a: Array<crystal>, key: crystal) -> stone {
+        return search_crystals_by(a, key, cmp_crystal);
+    }
+
+    // ---- obsidian ----
+    vein cmp_obsidian(a: obsidian, b: obsidian) -> stone {
+        return strcmp(a, b) as stone;
+    }
+
+    vein _merge_obsidian(a: Array<obsidian>, t: Array<obsidian>, lo: stone, mid: stone, hi: stone, cmp: vein(obsidian, obsidian) -> stone) -> void {
+        forge i = lo;
+        forge j = mid;
+        forge k = lo;
+        while (i < mid && j < hi) {
+            // estavel: so pega da direita quando ela e estritamente menor
+            if (cmp(ofs_array_get(a, j), ofs_array_get(a, i)) < 0) {
+                ofs_array_set(t, k, ofs_array_get(a, j));
+                j++;
+            } else {
+                ofs_array_set(t, k, ofs_array_get(a, i));
+                i++;
+            }
+            k++;
+        }
+        while (i < mid) {
+            ofs_array_set(t, k, ofs_array_get(a, i));
+            i++;
+            k++;
+        }
+        while (j < hi) {
+            ofs_array_set(t, k, ofs_array_get(a, j));
+            j++;
+            k++;
+        }
+        forge x = lo;
+        while (x < hi) {
+            ofs_array_set(a, x, ofs_array_get(t, x));
+            x++;
+        }
+    }
+
+    // Ordena no lugar, estavel, O(n log n), com comparador (<0, 0, >0).
+    vein obsidians_by(a: Array<obsidian>, cmp: vein(obsidian, obsidian) -> stone) -> void {
+        forge n = ofs_array_len(a);
+        if (n < 2) { return; }
+        forge t: Array<obsidian> = [];
+        forge x = 0;
+        while (x < n) {
+            ofs_array_push(t, ofs_array_get(a, x));
+            x++;
+        }
+        // insercao em blocos de 8, depois fusao de baixo para cima
+        forge run = 8;
+        forge s = 0;
+        while (s < n) {
+            forge e = s + run;
+            if (e > n) { e = n; }
+            forge i = s + 1;
+            while (i < e) {
+                forge v: obsidian = ofs_array_get(a, i);
+                forge j = i - 1;
+                while (j >= s && cmp(ofs_array_get(a, j), v) > 0) {
+                    ofs_array_set(a, j + 1, ofs_array_get(a, j));
+                    j--;
+                }
+                ofs_array_set(a, j + 1, v);
+                i++;
+            }
+            s = e;
+        }
+        forge w = run;
+        while (w < n) {
+            forge lo = 0;
+            while (lo < n) {
+                forge mid = lo + w;
+                if (mid >= n) { break; }
+                forge hi = lo + 2 * w;
+                if (hi > n) { hi = n; }
+                _merge_obsidian(a, t, lo, mid, hi, cmp);
+                lo = lo + 2 * w;
+            }
+            w = w * 2;
+        }
+    }
+
+    vein obsidians(a: Array<obsidian>) -> void {
+        obsidians_by(a, cmp_obsidian);
+    }
+
+    vein is_sorted_obsidians(a: Array<obsidian>) -> bool {
+        forge i = 1;
+        while (i < ofs_array_len(a)) {
+            if (cmp_obsidian(ofs_array_get(a, i - 1), ofs_array_get(a, i)) > 0) { return false; }
+            i++;
+        }
+        return true;
+    }
+
+    // Primeiro indice cujo elemento nao e menor que `key` (0..len), em array ordenado.
+    vein lower_bound_obsidians_by(a: Array<obsidian>, key: obsidian, cmp: vein(obsidian, obsidian) -> stone) -> stone {
+        forge lo = 0;
+        forge hi = ofs_array_len(a);
+        while (lo < hi) {
+            forge mid = lo + (hi - lo) / 2;
+            if (cmp(ofs_array_get(a, mid), key) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    vein lower_bound_obsidians(a: Array<obsidian>, key: obsidian) -> stone {
+        return lower_bound_obsidians_by(a, key, cmp_obsidian);
+    }
+
+    // Indice do primeiro elemento igual a `key`, ou -1.
+    vein search_obsidians_by(a: Array<obsidian>, key: obsidian, cmp: vein(obsidian, obsidian) -> stone) -> stone {
+        forge i = lower_bound_obsidians_by(a, key, cmp);
+        if (i < ofs_array_len(a) && cmp(ofs_array_get(a, i), key) == 0) { return i; }
+        return -1;
+    }
+
+    vein search_obsidians(a: Array<obsidian>, key: obsidian) -> stone {
+        return search_obsidians_by(a, key, cmp_obsidian);
+    }
+}

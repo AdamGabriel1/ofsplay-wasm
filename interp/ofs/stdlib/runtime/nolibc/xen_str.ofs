@@ -1,0 +1,111 @@
+claim rift
+
+// calloc: alloc.ofs (nolibc)
+
+// xenolith nativo (X2): texto C (bytes terminados em 0) escrito em OFS.
+// Todas as comparacoes de byte sao sem sinal (bytes > 127 sao maiores que
+// 127, como no C). Nenhuma funcao le depois do 0 final.
+
+// Comprimento. Le por palavra de 8 bytes depois de alinhar: uma palavra
+// alinhada nunca cruza pagina, entao ler o resto dela e seguro. Detecta um
+// byte zero com o truque (v - 0x01..01) & ~v & 0x80..80 (existencia; a
+// posicao sai do ultimo passo, byte a byte).
+vein xen_strlen(s: obsidian) -> stone {
+    fracture {
+        if (s == null) { return 0; }
+        forge p: stone = s as stone;
+        forge i: stone = 0;
+        while (((p + i) & 7) != 0) {
+            forge c0: stone = (*((p + i) as *u8)) as stone;
+            if (c0 == 0) { return i; }
+            i = i + 1;
+        }
+        while (true) {
+            forge v: stone = *((p + i) as *stone);
+            forge m: stone = (v - 72340172838076673) & (v ^ -1) & (-9187201950435737472);
+            if (m != 0) { break; }
+            i = i + 8;
+        }
+        while ((*((p + i) as *u8)) as stone != 0) { i = i + 1; }
+        return i;
+    }
+    return 0;
+}
+
+// Compara s1 e s2 ate o 0 (ou ate n bytes em xen_strncmp). Devolve a
+// diferenca do primeiro byte que difere, ou 0 se iguais. Null vem antes
+// de qualquer texto (null contra null e 0).
+vein xen_strcmp(a: obsidian, b: obsidian) -> stone {
+    fracture {
+        if (a == null || b == null) {
+            if (a == null && b == null) { return 0; }
+            if (a == null) { return -1; }
+            return 1;
+        }
+        forge pa: stone = a as stone;
+        forge pb: stone = b as stone;
+        forge i: stone = 0;
+        while (true) {
+            forge x: stone = (*((pa + i) as *u8)) as stone;
+            forge y: stone = (*((pb + i) as *u8)) as stone;
+            if (x != y) { return x - y; }
+            if (x == 0) { return 0; }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+vein xen_strncmp(a: obsidian, b: obsidian, n: stone) -> stone {
+    fracture {
+        if (n <= 0) { return 0; }
+        if (a == null || b == null) {
+            if (a == null && b == null) { return 0; }
+            if (a == null) { return -1; }
+            return 1;
+        }
+        forge pa: stone = a as stone;
+        forge pb: stone = b as stone;
+        forge i: stone = 0;
+        while (i < n) {
+            forge x: stone = (*((pa + i) as *u8)) as stone;
+            forge y: stone = (*((pb + i) as *u8)) as stone;
+            if (x != y) { return x - y; }
+            if (x == 0) { return 0; }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+// Primeira ocorrencia de c (c & 255) em s, contando o 0 final (c = 0
+// devolve o fim). Null se nao achar.
+vein xen_strchr(s: obsidian, c: stone) -> obsidian {
+    fracture {
+        if (s == null) { return null; }
+        forge want: stone = c & 255;
+        forge p: stone = s as stone;
+        forge i: stone = 0;
+        while (true) {
+            forge x: stone = (*((p + i) as *u8)) as stone;
+            if (x == want) { return (p + i) as obsidian; }
+            if (x == 0) { return null; }
+            i = i + 1;
+        }
+    }
+    return null;
+}
+
+// Copia de texto com calloc da libc (o mesmo bloco que ofs_alloc): quem recebe
+// libera com ofs_free. Null se a memoria acabar.
+vein xen_strdup(s: obsidian) -> obsidian {
+    fracture {
+        if (s == null) { return null; }
+        forge n: stone = xen_strlen(s);
+        forge q: *stone = calloc(1, n + 1);
+        if (q == null) { return null; }
+        xen_memcpy(q, s as *stone, n);
+        return q as obsidian;
+    }
+    return null;
+}

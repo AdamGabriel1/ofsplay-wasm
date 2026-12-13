@@ -1,0 +1,208 @@
+claim abyss, quartz
+
+// OFS sem libc, arquitetura AArch64 (Linux) (roadmap secao 6): as partes em asm que dependem da
+// arquitetura: _start (sp -> _ofs_nolibc_entry), memcpy/memmove/memset/strlen (laços de
+// ldrb/strb; o clang nao converte asm em chamada), raiz quadrada (fsqrt) e o TLS (variante I:
+// tp = base do bloco, o TLS fica em roundup(16, align) e o registrador e tpidr_el0).
+// magma_nolibc_aarch64.ofs attach este arquivo; o x86-64 tem o seu (arch_x86_64.ofs).
+
+attach {F:../xen_sys_direta_linux_aarch64.ofs}
+
+// entrada: o kernel deixa sp alinhado a 16 com argc em [sp]; o x0 recebe sp
+abyss vein _start() -> void {
+    abyss {
+        quartz { "mov x29, xzr\n\tmov x30, xzr\n\tmov x0, sp\n\tbl _ofs_nolibc_entry\n\tbrk #1" }
+    }
+}
+
+abyss vein memcpy(dst: *stone, src: *stone, n: stone) -> *stone {
+    forge d: stone = dst as stone;
+    forge s: stone = src as stone;
+    forge c: stone = n;
+    if (c > 0) {
+        quartz { "1:\n\tldrb w3, [x1], #1\n\tstrb w3, [x0], #1\n\tsubs x2, x2, #1\n\tb.ne 1b" in "{x0}" d in "{x1}" s in "{x2}" c melt "x0" "x1" "x2" "x3" "memory" }
+    }
+    return dst;
+}
+
+abyss vein memmove(dst: *stone, src: *stone, n: stone) -> *stone {
+    forge d: stone = dst as stone;
+    forge s: stone = src as stone;
+    forge c: stone = n;
+    if (c <= 0 || d == s) { return dst; }
+    if (d < s) {
+        quartz { "1:\n\tldrb w3, [x1], #1\n\tstrb w3, [x0], #1\n\tsubs x2, x2, #1\n\tb.ne 1b" in "{x0}" d in "{x1}" s in "{x2}" c melt "x0" "x1" "x2" "x3" "memory" }
+    } else {
+        // de tras para frente: fim de dst e de src
+        forge dend: stone = d + c;
+        forge send: stone = s + c;
+        quartz { "1:\n\tldrb w3, [x1, #-1]!\n\tstrb w3, [x0, #-1]!\n\tsubs x2, x2, #1\n\tb.ne 1b" in "{x0}" dend in "{x1}" send in "{x2}" c melt "x0" "x1" "x2" "x3" "memory" }
+    }
+    return dst;
+}
+
+abyss vein memset(dst: *stone, c: i32, n: stone) -> *stone {
+    forge d: stone = dst as stone;
+    forge b: stone = (c as stone) & 255;
+    forge k: stone = n;
+    if (k > 0) {
+        quartz { "1:\n\tstrb w1, [x0], #1\n\tsubs x2, x2, #1\n\tb.ne 1b" in "{x0}" d in "{x1}" b in "{x2}" k melt "x0" "x2" "memory" }
+    }
+    return dst;
+}
+
+// sem despacho por CPU no aarch64 (o strlen e sempre o laco de bytes)
+vein _nl_cpu_init() -> void {
+}
+
+// strlen: laço de bytes (o clang nao reconhece laco de strlen; a versao vetorial fica para depois)
+abyss vein strlen(s: obsidian) -> stone {
+    forge p: stone = s as stone;
+    forge r: stone = 0;
+    abyss {
+        quartz { "mov x1, x0\n1:\n\tldrb w2, [x1], #1\n\tcbnz w2, 1b\n\tsub x1, x1, x0\n\tsub x1, x1, #1" in "{x0}" p melt "x2" } -> r "={x1}"
+    }
+    return r;
+}
+
+// raiz quadrada: fsqrt (IEEE, exata: igual a libc)
+abyss vein _nl_sqrt(x: crystal) -> crystal {
+    forge r: crystal = 0.0;
+    abyss {
+        quartz { "fsqrt d1, d0" in "{d0}" x } -> r "={d1}"
+    }
+    return r;
+}
+
+abyss vein _nl_set_tp(tp: stone) -> void {
+    abyss {
+        quartz { "msr tpidr_el0, x0" in "{x0}" tp }
+    }
+}
+
+// TLS do AArch64 (variante I): o bloco TLS comeca em roundup(16, align) depois de tp (o TCB
+// de 16 bytes). Sem PT_TLS, so o registrador e montado.
+vein _nl_tls_arch(vaddr: stone, filesz: stone, memsz: stone, align: stone) -> void {
+    forge off: stone = 16;
+    if (align > 16) { off = align; }
+    forge base: stone = _nl_map(off + memsz + 4096);
+    if (base == 0) {
+        write(2, "ofs: sem memoria para o TLS\n", 28);
+        exit(127);
+    }
+    forge blk: stone = base + off;
+    if (filesz > 0) { memcpy(blk as *stone, vaddr as *stone, filesz); }
+    if (memsz > filesz) { memset((blk + filesz) as *stone, 0, memsz - filesz); }
+    _nl_set_tp(base);
+}
+
+// ---------------------------------------------------------------- threads (L3)
+// clone(2) com CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|CHILD_CLEARTID
+// (0x3d0f00). stk: topo da pilha da thread com [stk] = rotina e [stk+8] = argumento (stk
+// 16 alinhado). Pai: devolve o tid (ou -errno). Filho: chama a rotina com o argumento e sai
+// com SYS_exit (so a thread; o kernel zera ctid e acorda o join).
+abyss vein _nl_clone(stk: stone, tls: stone, ctid: stone) -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "mov x8, #220\n\tmovz x0, #0x0f00\n\tmovk x0, #0x3d, lsl #16\n\tmov x2, x4\n\tsvc #0\n\tcbnz x0, 1f\n\tldp x9, x0, [sp]\n\tmov x29, xzr\n\tmov x30, xzr\n\tblr x9\n\tmov x8, #93\n\tsvc #0\n\tbrk #1\n1:" in "{x1}" stk in "{x3}" tls in "{x4}" ctid melt "x2" "x8" "x9" "memory" } -> r "={x0}"
+    }
+    return r;
+}
+
+// bloco TLS de uma thread em base (ja mapeado): variante I, o bloco fica em base + roundup(16,
+// align) e tp = base (tpidr_el0, pelo CLONE_SETTLS).
+vein _nl_tls_at(base: stone, vaddr: stone, filesz: stone, memsz: stone, align: stone) -> stone {
+    forge off: stone = 16;
+    if (align > 16) { off = align; }
+    forge blk: stone = base + off;
+    if (filesz > 0) { memcpy(blk as *stone, vaddr as *stone, filesz); }
+    if (memsz > filesz) { memset((blk + filesz) as *stone, 0, memsz - filesz); }
+    return base;
+}
+
+// ---------------------------------------------------------------- variadicos (printf.ofs)
+// registradores de argumento inteiros da AAPCS64: x0..x7 (vetoriais v0..v7)
+const NL_GP_N: stone = 8;
+
+// Trampolins das funcoes C variadicas: salvam x0..x7 (gp em [sp]) e v0..v7 (fp em [sp+64]) e
+// chamam _nl_vfmt(kind, gp, fp, pilha). Sem prologo: entrada com sp = E; a pilha de argumentos
+// comeca em E (x3 = sp + 224). x30 (lr) fica salvo em [sp+208] por causa do bl.
+abyss vein printf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub sp, sp, #224\n\tstp x0, x1, [sp, #0]\n\tstp x2, x3, [sp, #16]\n\tstp x4, x5, [sp, #32]\n\tstp x6, x7, [sp, #48]\n\tstp q0, q1, [sp, #64]\n\tstp q2, q3, [sp, #96]\n\tstp q4, q5, [sp, #128]\n\tstp q6, q7, [sp, #160]\n\tstr x30, [sp, #208]\n\tmov w0, #0\n\tmov x1, sp\n\tadd x2, sp, #64\n\tadd x3, sp, #224\n\tbl _nl_vfmt\n\tldr x30, [sp, #208]\n\tadd sp, sp, #224\n\tret" } -> r "={x0}"
+    }
+    return r;
+}
+
+abyss vein snprintf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub sp, sp, #224\n\tstp x0, x1, [sp, #0]\n\tstp x2, x3, [sp, #16]\n\tstp x4, x5, [sp, #32]\n\tstp x6, x7, [sp, #48]\n\tstp q0, q1, [sp, #64]\n\tstp q2, q3, [sp, #96]\n\tstp q4, q5, [sp, #128]\n\tstp q6, q7, [sp, #160]\n\tstr x30, [sp, #208]\n\tmov w0, #1\n\tmov x1, sp\n\tadd x2, sp, #64\n\tadd x3, sp, #224\n\tbl _nl_vfmt\n\tldr x30, [sp, #208]\n\tadd sp, sp, #224\n\tret" } -> r "={x0}"
+    }
+    return r;
+}
+
+abyss vein sprintf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub sp, sp, #224\n\tstp x0, x1, [sp, #0]\n\tstp x2, x3, [sp, #16]\n\tstp x4, x5, [sp, #32]\n\tstp x6, x7, [sp, #48]\n\tstp q0, q1, [sp, #64]\n\tstp q2, q3, [sp, #96]\n\tstp q4, q5, [sp, #128]\n\tstp q6, q7, [sp, #160]\n\tstr x30, [sp, #208]\n\tmov w0, #2\n\tmov x1, sp\n\tadd x2, sp, #64\n\tadd x3, sp, #224\n\tbl _nl_vfmt\n\tldr x30, [sp, #208]\n\tadd sp, sp, #224\n\tret" } -> r "={x0}"
+    }
+    return r;
+}
+
+abyss vein sscanf() -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "sub sp, sp, #224\n\tstp x0, x1, [sp, #0]\n\tstp x2, x3, [sp, #16]\n\tstp x4, x5, [sp, #32]\n\tstp x6, x7, [sp, #48]\n\tstp q0, q1, [sp, #64]\n\tstp q2, q3, [sp, #96]\n\tstp q4, q5, [sp, #128]\n\tstp q6, q7, [sp, #160]\n\tstr x30, [sp, #208]\n\tmov w0, #3\n\tmov x1, sp\n\tadd x2, sp, #64\n\tadd x3, sp, #224\n\tbl _nl_vfmt\n\tldr x30, [sp, #208]\n\tadd sp, sp, #224\n\tret" } -> r "={x0}"
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------- chamada de comparador (qsort/bsearch)
+// chama fn(a, b) (C, AAPCS64) e devolve x0. Como no x86-64: pode ser inlinado, entao sem ret e
+// com entradas explicitas; x30 (lr) e salvo no quadro e restaurado pelo proprio asm. x18 entra
+// na lista: no Linux e temporario caller-saved (o LLVM o usa; a chamada pode trocar).
+abyss vein _nl_call2(fn: stone, a: stone, b: stone) -> stone {
+    forge r: stone = 0;
+    abyss {
+        quartz { "stp x29, x30, [sp, #-16]!\n\tmov x29, sp\n\tblr x9\n\tldp x29, x30, [sp], #16" in "{x9}" fn in "{x0}" a in "{x1}" b melt "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17" "x18" "v0" "v1" "v2" "v3" "v4" "v5" "v6" "v7" "v8" "v9" "v10" "v11" "v12" "v13" "v14" "v15" "v16" "v17" "v18" "v19" "v20" "v21" "v22" "v23" "v24" "v25" "v26" "v27" "v28" "v29" "v30" "v31" "memory" "cc" } -> r "={x0}"
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------- carregador ELF (dl_elf.ofs)
+// e_machine desta arquitetura, tipos de relocacao RELA usados pelo carregador, numero da syscall
+// mprotect e nome para as mensagens de erro
+vein _nl_dl_machine() -> stone {
+    return 183;
+}
+
+vein _nl_dl_t_abs64() -> stone {
+    return 257;
+}
+
+vein _nl_dl_t_glob() -> stone {
+    return 1025;
+}
+
+vein _nl_dl_t_jump() -> stone {
+    return 1026;
+}
+
+vein _nl_dl_t_rel() -> stone {
+    return 1027;
+}
+
+vein _nl_nr_mprotect() -> stone {
+    return 226;
+}
+
+vein _nl_dl_nome() -> obsidian {
+    return "aarch64";
+}
+
+// O_DIRECTORY desta arquitetura (fs_libc.ofs): 0200000 no x86-64, 040000 no aarch64
+vein _nl_o_directory() -> stone {
+    return 16384;
+}

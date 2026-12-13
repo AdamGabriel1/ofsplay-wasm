@@ -1,0 +1,228 @@
+claim abyss, quartz, rift
+
+// Variante Windows de nolibc/core.ofs (roadmap secao 6, L6): `attach {F:core.ofs}` escolhe este
+// arquivo quando o alvo e Windows (regra de variante por plataforma). Nucleo do runtime Windows sem C
+// runtime: o mesmo papel de nolibc/core.ofs (que e o do Linux), com kernel32 no lugar das syscalls. Entrada (_w_start,
+// chamada por mainCRTStartup em win_arch.ofs), argv em UTF-8, os descritores de arquivo
+// (open/read/write/close/lseek sobre HANDLEs) que prism.ofs e tz usam, getenv, tempo, saida e
+// exit. Nada aqui chama msvcrt ou ucrt.
+
+extern vein main() -> i32
+
+// ---------------------------------------------------------------- acesso a inteiros
+vein _nl_u64(a: stone) -> stone {
+    fracture {
+        forge p: *stone = a as *stone;
+        return *p;
+    }
+    return 0;
+}
+
+vein _nl_u32(a: stone) -> stone {
+    fracture {
+        forge p: *u32 = a as *u32;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _nl_put_u64(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *stone = a as *stone;
+        *p = v;
+    }
+}
+
+// ---------------------------------------------------------------- entrada
+// Chamada por mainCRTStartup (win_arch.ofs): prepara a tabela de descritores e o argv, roda o
+// main do programa e sai com o codigo dele. Nao ha construtores (o __main do clang e vazio).
+vein _w_start() -> void {
+    _w_tab_init();
+    _w_argv_init();
+    _nl_hinit();
+    forge rc: i32 = main();
+    exit(rc as stone);
+}
+
+// ---------------------------------------------------------------- comparacao de memoria/texto
+vein memcmp(a: *stone, b: *stone, n: stone) -> i32 {
+    forge pa: stone = a as stone;
+    forge pb: stone = b as stone;
+    forge i: stone = 0;
+    while (i < n) {
+        forge x: stone = 0;
+        forge y: stone = 0;
+        fracture {
+            forge xa: *u8 = (pa + i) as *u8;
+            forge yb: *u8 = (pb + i) as *u8;
+            x = (*xa) as stone;
+            y = (*yb) as stone;
+        }
+        if (x != y) { return (x - y) as i32; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+vein bcmp(a: *stone, b: *stone, n: stone) -> i32 {
+    return memcmp(a, b, n);
+}
+
+vein strcmp(a: obsidian, b: obsidian) -> i32 {
+    forge pa: stone = a as stone;
+    forge pb: stone = b as stone;
+    forge i: stone = 0;
+    while (true) {
+        forge x: stone = 0;
+        forge y: stone = 0;
+        fracture {
+            forge xa: *u8 = (pa + i) as *u8;
+            forge yb: *u8 = (pb + i) as *u8;
+            x = (*xa) as stone;
+            y = (*yb) as stone;
+        }
+        if (x != y) { return (x - y) as i32; }
+        if (x == 0) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- descritores (POSIX por cima do kernel32)
+// flags do open (Linux/POSIX, como o programa passa): O_WRONLY 1, O_RDWR 2, O_CREAT 64,
+// O_TRUNC 512, O_APPEND 1024. O modo (permissoes) nao existe no Windows e e ignorado.
+vein open(path: obsidian, flags: i32, mode: i32) -> i32 {
+    forge f: stone = flags as stone;
+    forge acesso: i32 = -2147483648;
+    if ((f & 3) == 1) { acesso = 1073741824; }
+    if ((f & 3) == 2) { acesso = -1073741824; }
+    forge disp: i32 = 3;
+    if ((f & 64) != 0 && (f & 512) != 0) { disp = 2; }
+    else if ((f & 64) != 0) { disp = 4; }
+    else if ((f & 512) != 0) { disp = 5; }
+    forge h = _w_CreateFileA(path, acesso, 3, 0, disp, 128, 0);
+    if (h == -1) { return -1; }
+    if ((f & 1024) != 0) { _w_SetFilePointerEx(h, 0, _w_tmp_ptr(), 2); }
+    return _w_fd_novo(h) as i32;
+}
+
+vein close(fd: i32) -> i32 {
+    forge h = _w_fd_h(fd as stone);
+    if (h == 0) { return -1; }
+    if (fd < 3) { return 0; }
+    _w_wr64(__w_tabela + (fd as stone) * 8, 0);
+    _w_CloseHandle(h);
+    return 0;
+}
+
+vein read(fd: i32, buf: *stone, n: stone) -> stone {
+    forge h = _w_fd_h(fd as stone);
+    if (h == 0) { return -1; }
+    return _w_le(h, buf as stone, n);
+}
+
+vein write(fd: i32, buf: *stone, n: stone) -> stone {
+    forge h = _w_fd_h(fd as stone);
+    if (h == 0) { return -1; }
+    return _w_escreve(h, buf as stone, n);
+}
+
+vein lseek(fd: i32, off: stone, whence: i32) -> stone {
+    forge h = _w_fd_h(fd as stone);
+    if (h == 0) { return -1; }
+    if (_w_SetFilePointerEx(h, off, _w_tmp_ptr(), whence) == 0) { return -1; }
+    return _w_rd64(_w_tmp_ptr());
+}
+
+// ---------------------------------------------------------------- ambiente e tempo
+// getenv: o valor (ponteiro para um bloco novo, que nao e liberado) ou null.
+vein getenv(name: obsidian) -> obsidian {
+    if (name == null) { return null; }
+    forge n = _w_GetEnvironmentVariableA(name, 0, 0);
+    if (n <= 0) { return null; }
+    forge buf = _w_zalloc(n as stone + 1);
+    _w_GetEnvironmentVariableA(name, buf, n);
+    fracture { return buf as obsidian; }
+    return null;
+}
+
+vein time(tloc: *stone) -> stone {
+    forge s: stone = _w_unix_s();
+    if (tloc != null) { _nl_put_u64(tloc as stone, s); }
+    return s;
+}
+
+// clk 0 (REALTIME): segundos desde 1970 (sem fracao: o FILETIME tem so 100 ns de resolucao aqui).
+// Demais relogios: o contador de alto desempenho (monotonico).
+vein clock_gettime(clk: i32, tp: *stone) -> i32 {
+    forge ns: stone = 0;
+    if (clk == 0) {
+        ns = _w_unix_s() * 1000000000;
+    } else {
+        ns = _w_agora_ns();
+    }
+    _nl_put_u64(tp as stone, ns / 1000000000);
+    _nl_put_u64(tp as stone + 8, ns % 1000000000);
+    return 0;
+}
+
+vein usleep(us: u32) -> i32 {
+    _w_Sleep(((us as stone) / 1000) as i32);
+    return 0;
+}
+
+// ---------------------------------------------------------------- saida padrao
+// stdout e stderr sem buffer (cada escrita vai direto ao handle): o programa ve a mesma ordem.
+vein _ofs_out_flush() -> void {
+}
+
+vein _ofs_out_put(p: stone, n: stone) -> void {
+    _w_escreve(_w_fd_h(1), p, n);
+}
+
+vein _ofs_out_put_u(p: stone, n: stone) -> void {
+    _w_escreve(_w_fd_h(1), p, n);
+}
+
+vein _ofs_err_put(p: stone, n: stone) -> void {
+    _w_escreve(_w_fd_h(2), p, n);
+}
+
+vein exit(code: stone) -> void {
+    _w_ExitProcess(code as i32);
+}
+
+vein _exit(code: stone) -> void {
+    _w_ExitProcess(code as i32);
+}
+
+// getchar: um byte da entrada padrao, ou -1 no fim/erro.
+forge __w_c1: stone = 0;
+vein getchar() -> stone {
+    if (__w_c1 == 0) { __w_c1 = _w_zalloc(16); }
+    forge h = _w_fd_h(0);
+    if (h == 0) { return -1; }
+    if (_w_le(h, __w_c1, 1) <= 0) { return -1; }
+    return _w_rd8(__w_c1);
+}
+
+// ---------------------------------------------------------------- argumentos do programa
+vein ofs_nolibc_argc() -> stone {
+    return __w_argc;
+}
+
+vein ofs_nolibc_argv(i: stone) -> obsidian {
+    if (i < 0 || i >= __w_argc) { return ""; }
+    fracture { return _w_rd64(__w_argv + i * 8) as obsidian; }
+    return "";
+}
+
+// o bloco de ambiente nao e um vetor no Windows: use getenv
+vein ofs_nolibc_envp() -> *stone {
+    return null;
+}
+
+// bloco anonimo de memoria zerada (o que o Linux pede ao mmap): do heap do processo
+vein _nl_map(n: stone) -> stone {
+    return _w_zalloc(n);
+}

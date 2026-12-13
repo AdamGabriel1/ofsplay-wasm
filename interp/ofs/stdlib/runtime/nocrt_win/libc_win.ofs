@@ -1,0 +1,127 @@
+claim rift
+
+// Funcoes C de libc_extra.ofs que o Windows sem C runtime precisa (roadmap secao 6, L6): as mesmas
+// de nolibc/libc_extra.ofs, sem as de rede (inet_addr, htons), arquivos (remove, mkdir), processo e
+// entropia (getpid, getuid, getrandom), que o Windows tem em win_fs.ofs, win_libc.ofs e random_windows.ofs.
+
+// ---------------------------------------------------------------- texto
+vein puts(s: obsidian) -> stone {
+    if (s == null) {
+        _ofs_out_put("(null)" as stone, 6);
+    } else {
+        _ofs_out_put(s as stone, strlen(s));
+    }
+    _ofs_out_put("\n" as stone, 1);
+    return 1;
+}
+
+
+vein strchr(s: obsidian, c: i32) -> obsidian {
+    if (s == null) { return null; }
+    forge ch: stone = (c as stone) & 255;
+    forge i: stone = 0;
+    while (true) {
+        forge b: stone = _nl_byte(s as stone, i);
+        if (b == ch) { return (s as stone + i) as obsidian; }
+        if (b == 0) { return null; }
+        i = i + 1;
+    }
+    return null;
+}
+
+
+vein strndup(s: obsidian, n: stone) -> obsidian {
+    if (s == null) { return null; }
+    forge k: stone = 0;
+    while (k < n && _nl_byte(s as stone, k) != 0) { k = k + 1; }
+    forge r: *stone = malloc(k + 1);
+    if (r == null) { return null; }
+    memcpy(r, s as *stone, k);
+    fracture {
+        forge pz: *u8 = ((r as stone) + k) as *u8;
+        *pz = 0 as u8;
+    }
+    return r as obsidian;
+}
+
+
+vein strdup(s: obsidian) -> obsidian {
+    if (s == null) { return null; }
+    return strndup(s, strlen(s) + 1);
+}
+
+
+vein toupper(c: i32) -> i32 {
+    if (c >= 97 && c <= 122) { return c - 32; }
+    return c;
+}
+
+
+vein strtoll(s: obsidian, endptr: *stone, base: i32) -> stone {
+    return _ofs_nl_strtoll(s, endptr, base as stone);
+}
+
+
+vein strtol(s: obsidian, endptr: *stone, base: i32) -> stone {
+    return _ofs_nl_strtoll(s, endptr, base as stone);
+}
+
+
+vein strtod(s: obsidian, endptr: *stone) -> crystal {
+    return _ofs_nl_strtod(s, endptr);
+}
+
+
+vein abs(x: i32) -> i32 {
+    if (x < 0) { return -x; }
+    return x;
+}
+
+
+// ---------------------------------------------------------------- matematica (sem -lm)
+vein sqrt(x: crystal) -> crystal {
+    return _nl_sqrt(x);
+}
+
+
+// x * 2^e (exato enquanto nao ha subnormal/estouro)
+vein ldexp(x: crystal, e: i32) -> crystal {
+    forge n: stone = e as stone;
+    forge r: crystal = x;
+    forge f: crystal = 2.0;
+    if (n < 0) {
+        f = 0.5;
+        n = -n;
+    }
+    while (n > 0) {
+        r = r * f;
+        n = n - 1;
+    }
+    return r;
+}
+
+
+// parte fracionaria e inteira (em *iptr); a inteira e truncada, como a libc
+vein modf(x: crystal, iptr: *crystal) -> crystal {
+    forge ip: crystal = x;
+    if (x == x && x < 4503599627370496.0 && x > -4503599627370496.0) {
+        ip = (x as stone) as crystal;
+    }
+    if (iptr != null) {
+        fracture {
+            forge pi: *crystal = iptr as *crystal;
+            *pi = ip;
+        }
+    }
+    return x - ip;
+}
+
+
+// errno: uma celula (o Windows sem C runtime ainda tem uma thread por vez na libc de sistema)
+forge __nl_errno_cell: stone = 0;
+
+vein __errno_location() -> *i32 {
+    if (__nl_errno_cell == 0) { __nl_errno_cell = malloc(8) as stone; }
+    return __nl_errno_cell as *i32;
+}
+

@@ -1,0 +1,3057 @@
+// OFS Compiler — cread: leitor de cabecalhos C proprio (X4)
+// Substitui o clang na LEITURA dos cabecalhos do xenolith (`attach {xenolith:...}`),
+// sem precisar de clang instalado. Faz tres coisas, nessa ordem:
+//   1. pre-processador: lexer, #include (<> e "", #include_next, guardas e
+//      #pragma once), #define/#undef (objeto e funcao, # e ##), #if/#ifdef/
+//      #ifndef/#elif/#else/#endif com expressoes e defined(), __has_include,
+//      __has_attribute, __has_builtin;
+//   2. leitor de declaracoes: typedef, struct/union/enum (aninhados e anonimos),
+//      protótipos (variadicos inclusive), extern de variaveis, atributos e
+//      __asm__ ignorados, ponteiros para funcao;
+//   3. montagem do TEXTO DO CACHE no mesmo formato que xeno_build_text monta a
+//      partir do JSON do clang, com os mesmos mapeamentos (xm_map), as mesmas
+//      regras de descarte (xg_is_name, variadic_c_fixed...) e as mesmas
+//      constantes (xg_macros). Assim o xenolith nao muda depois do cache.
+// Limites: so o alvo do host (linux x86_64, LP64); os predefinidos sao os do
+// clang 22 para esse alvo (lista abaixo, valores de ABI). Ver LANGUAGE_REFERENCE.
+// Usa so recursos ja existentes da linguagem (sem `&`/`|`: aritmetica).
+
+// ── Estado do leitor (zerado por cread_reset) ────────────────────────────
+forge _cr_err: obsidian = "";
+forge _cr_bad: bool = false;
+forge _cr_out: Array<obsidian> = [];
+forge _cr_seg: Array<obsidian> = [];
+forge _cr_incdirs: Array<obsidian> = [];
+forge _cr_va_arr: bool = true;
+forge _cr_bionic: bool = false;
+forge _cr_fdir: stone = -1;
+forge _cr_fnl: Array<obsidian> = [];
+forge _cr_enl: Array<obsidian> = [];
+forge _cr_skip: stone = 0;
+forge _cr_last_guard: obsidian = "";
+
+// macros: indice = posicao em _cr_mname; corpo e parametros em pilhas
+forge _cr_mname: Array<obsidian> = [];
+forge _cr_mkind: Array<stone> = [];
+forge _cr_mdef: Array<stone> = [];
+forge _cr_mps: Array<stone> = [];
+forge _cr_mpn: Array<stone> = [];
+forge _cr_mvar: Array<stone> = [];
+forge _cr_mbs: Array<stone> = [];
+forge _cr_mbn: Array<stone> = [];
+forge _cr_ppool: Array<obsidian> = [];
+forge _cr_bpool: Array<obsidian> = [];
+forge _cr_hslot: Array<stone> = [];
+forge _cr_hsz: stone = 32768;
+
+// arquivos ja lidos: caminho, #pragma once e nome da guarda de inclusao
+forge _cr_fpath: Array<obsidian> = [];
+forge _cr_fonce: Array<stone> = [];
+forge _cr_fguard: Array<obsidian> = [];
+
+// pilha de #if: profundidade, grupo ativo, algum ramo tomado, pai ativo
+forge _cr_cd: stone = 0;
+forge _cr_cact: Array<stone> = [];
+forge _cr_ctk: Array<stone> = [];
+forge _cr_cpar: Array<stone> = [];
+
+// typedefs (nome -> tipo desugarizado) e enumeradores (nome -> valor)
+forge _cr_tdn: Array<obsidian> = [];
+forge _cr_tdd: Array<obsidian> = [];
+forge _cr_tdh: Array<stone> = [];
+forge _cr_tdsz: stone = 8192;
+forge _cr_evn: Array<obsidian> = [];
+forge _cr_evv: Array<stone> = [];
+
+// resultados do especificador de tipo, do declarador e dos parametros
+// (cada funcao copia estes globais logo apos chamar outra)
+forge _cr_sp_qt: obsidian = "";
+forge _cr_sp_dq: obsidian = "";
+forge _cr_sp_td: bool = false;
+forge _cr_sp_st: bool = false;
+forge _cr_sp_in: bool = false;
+forge _cr_sp_any: bool = false;
+forge _cr_tg_qt: obsidian = "";
+forge _cr_dl_name: obsidian = "";
+forge _cr_dl_stars: stone = 0;
+forge _cr_dl_arr: bool = false;
+forge _cr_dl_fn: bool = false;
+forge _cr_dl_cx: bool = false;
+forge _cr_dl_innerfn: bool = false;
+forge _cr_dl_pt: obsidian = "";
+forge _cr_dl_pn: stone = 0;
+forge _cr_dl_pbad: bool = false;
+forge _cr_dl_pvar: bool = false;
+forge _cr_dl_pnoproto: bool = false;
+forge _cr_pa_ty: obsidian = "";
+
+// avaliador de expressoes (#if e enumeradores)
+forge _cr_ea: Array<obsidian> = [];
+forge _cr_ei: stone = 0;
+forge _cr_eok: bool = true;
+forge _cr_eenum: bool = false;
+
+// ── Tokens ───────────────────────────────────────────────────────────────
+// Cada token e uma string: 1o caractere = tipo, resto = texto.
+//   'i' identificador  'n' numero  's' string "..."  'c' caractere '...'
+//   'p' pontuacao      'q' '(' colado a um identificador (macro funcao)
+//   'L' fim de linha logica (sem texto)
+vein cr_txt(t: obsidian) -> obsidian {
+    forge n = ofs_str_len(t);
+    if (n <= 1) { return ""; }
+    return ofs_str_substr(t, 1, n - 1);
+}
+
+vein cr_t(i: stone) -> obsidian {
+    if (i < 0 || i >= ofs_array_len(_cr_out)) { return ""; }
+    forge v: obsidian = ofs_array_get(_cr_out, i);
+    return v;
+}
+
+vein cr_is_ident(t: obsidian) -> bool {
+    return ofs_str_len(t) > 1 && ofs_str_char_at(t, 0) == 105;
+}
+
+vein cr_is_alpha(c: stone) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+}
+
+vein cr_is_digit(c: stone) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+vein cr_is_alnum(c: stone) -> bool {
+    return cr_is_alpha(c) || cr_is_digit(c);
+}
+
+// pontuacao de 2 e 3 caracteres (a lista que importa para o pre-processador)
+vein cr_punct_at(src: obsidian, i: stone, n: stone) -> obsidian {
+    if (i + 2 < n) {
+        forge s3 = ofs_str_substr(src, i, 3);
+        if (ofs_str_eq(s3, "...") || ofs_str_eq(s3, "<<=") || ofs_str_eq(s3, ">>=")) { return s3; }
+    }
+    if (i + 1 < n) {
+        forge s2 = ofs_str_substr(src, i, 2);
+        if (ofs_str_eq(s2, "##") || ofs_str_eq(s2, "->") || ofs_str_eq(s2, "++") || ofs_str_eq(s2, "--") ||
+            ofs_str_eq(s2, "<<") || ofs_str_eq(s2, ">>") || ofs_str_eq(s2, "<=") || ofs_str_eq(s2, ">=") ||
+            ofs_str_eq(s2, "==") || ofs_str_eq(s2, "!=") || ofs_str_eq(s2, "&&") || ofs_str_eq(s2, "||") ||
+            ofs_str_eq(s2, "*=") || ofs_str_eq(s2, "/=") || ofs_str_eq(s2, "%=") || ofs_str_eq(s2, "+=") ||
+            ofs_str_eq(s2, "-=") || ofs_str_eq(s2, "&=") || ofs_str_eq(s2, "^=") || ofs_str_eq(s2, "|=")) {
+            return s2;
+        }
+    }
+    return ofs_str_substr(src, i, 1);
+}
+
+// texto -> tokens (com 'L' no fim de cada linha logica; \<nl> e comentarios saem)
+vein cr_lex(src: obsidian) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge n = ofs_str_len(src);
+    forge i = 0;
+    forge ident_end: stone = -1;
+    while (i < n) {
+        forge c = ofs_str_char_at(src, i);
+        if (c == 10) {
+            ofs_array_push(out, "L");
+            i++;
+            continue;
+        }
+        if (c == 32 || c == 9 || c == 13 || c == 12 || c == 11) { i++; continue; }
+        if (c == 92 && i + 1 < n && ofs_str_char_at(src, i + 1) == 10) { i = i + 2; continue; }
+        if (c == 92 && i + 2 < n && ofs_str_char_at(src, i + 1) == 13 && ofs_str_char_at(src, i + 2) == 10) { i = i + 3; continue; }
+        if (c == 47 && i + 1 < n && ofs_str_char_at(src, i + 1) == 47) {
+            while (i < n && ofs_str_char_at(src, i) != 10) { i++; }
+            continue;
+        }
+        if (c == 47 && i + 1 < n && ofs_str_char_at(src, i + 1) == 42) {
+            i = i + 2;
+            while (i + 1 < n && !(ofs_str_char_at(src, i) == 42 && ofs_str_char_at(src, i + 1) == 47)) { i++; }
+            i = i + 2;
+            continue;
+        }
+        if (cr_is_alpha(c)) {
+            forge j = i + 1;
+            while (j < n && cr_is_alnum(ofs_str_char_at(src, j))) { j++; }
+            forge pre = ofs_str_substr(src, i, j - i);
+            // prefixo de literal (L, u, U, u8) colado a aspas: um token so
+            if (j < n && (ofs_str_char_at(src, j) == 34 || ofs_str_char_at(src, j) == 39) &&
+                (ofs_str_eq(pre, "L") || ofs_str_eq(pre, "u") || ofs_str_eq(pre, "U") || ofs_str_eq(pre, "u8"))) {
+                forge qc = ofs_str_char_at(src, j);
+                forge q2 = j + 1;
+                while (q2 < n && ofs_str_char_at(src, q2) != qc && ofs_str_char_at(src, q2) != 10) {
+                    if (ofs_str_char_at(src, q2) == 92) { q2++; }
+                    q2++;
+                }
+                if (q2 < n && ofs_str_char_at(src, q2) == qc) { q2++; }
+                if (qc == 34) { ofs_array_push(out, "s" + ofs_str_substr(src, i, q2 - i)); }
+                else { ofs_array_push(out, "c" + ofs_str_substr(src, i, q2 - i)); }
+                i = q2;
+                continue;
+            }
+            ofs_array_push(out, "i" + pre);
+            ident_end = j;
+            i = j;
+            continue;
+        }
+        if (cr_is_digit(c) || (c == 46 && i + 1 < n && cr_is_digit(ofs_str_char_at(src, i + 1)))) {
+            forge k = i + 1;
+            while (k < n) {
+                forge d = ofs_str_char_at(src, k);
+                forge pv = ofs_str_char_at(src, k - 1);
+                if (cr_is_alnum(d) || d == 46) { k++; }
+                else if ((d == 43 || d == 45) && (pv == 101 || pv == 69 || pv == 112 || pv == 80)) { k++; }
+                else { break; }
+            }
+            ofs_array_push(out, "n" + ofs_str_substr(src, i, k - i));
+            i = k;
+            continue;
+        }
+        if (c == 34 || c == 39) {
+            forge q = i + 1;
+            while (q < n && ofs_str_char_at(src, q) != c && ofs_str_char_at(src, q) != 10) {
+                if (ofs_str_char_at(src, q) == 92) { q++; }
+                q++;
+            }
+            if (q < n && ofs_str_char_at(src, q) == c) { q++; }
+            if (c == 34) { ofs_array_push(out, "s" + ofs_str_substr(src, i, q - i)); }
+            else { ofs_array_push(out, "c" + ofs_str_substr(src, i, q - i)); }
+            i = q;
+            continue;
+        }
+        forge p = cr_punct_at(src, i, n);
+        if (c == 40 && ident_end == i) {
+            ofs_array_push(out, "q(");
+        } else {
+            ofs_array_push(out, "p" + p);
+        }
+        i = i + ofs_str_len(p);
+    }
+    ofs_array_push(out, "L");
+    return out;
+}
+
+// ── Tabela de macros (dispersao por nome) ────────────────────────────────
+vein cr_hash(s: obsidian, size: stone) -> stone {
+    forge h: stone = 7;
+    forge n = ofs_str_len(s);
+    forge i = 0;
+    while (i < n) {
+        h = (h * 131 + ofs_str_char_at(s, i)) % 2147483629;
+        i++;
+    }
+    return h % size;
+}
+
+// indice da macro com esse nome (definida ou nao), ou -1
+vein cr_mfind(name: obsidian) -> stone {
+    forge h = cr_hash(name, _cr_hsz);
+    forge guard: stone = 0;
+    while (guard < _cr_hsz) {
+        forge v: stone = ofs_array_get(_cr_hslot, h);
+        if (v == 0) { return -1; }
+        forge idx: stone = v - 1;
+        forge nm: obsidian = ofs_array_get(_cr_mname, idx);
+        if (ofs_str_eq(nm, name)) { return idx; }
+        h = (h + 1) % _cr_hsz;
+        guard++;
+    }
+    return -1;
+}
+
+// indice so se a macro estiver definida, senao -1
+vein cr_mlook(name: obsidian) -> stone {
+    forge idx = cr_mfind(name);
+    if (idx < 0) { return -1; }
+    forge d: stone = ofs_array_get(_cr_mdef, idx);
+    if (d == 1) { return idx; }
+    return -1;
+}
+
+vein cr_mdefined(name: obsidian) -> bool {
+    return cr_mlook(name) >= 0;
+}
+
+vein cr_hput(name: obsidian, idx: stone) -> void {
+    forge h = cr_hash(name, _cr_hsz);
+    forge guard: stone = 0;
+    while (guard < _cr_hsz) {
+        forge v: stone = ofs_array_get(_cr_hslot, h);
+        if (v == 0) {
+            ofs_array_set(_cr_hslot, h, idx + 1);
+            return;
+        }
+        h = (h + 1) % _cr_hsz;
+        guard++;
+    }
+    _cr_bad = true;
+    _cr_err = "tabela de macros cheia (mais de 32768 nomes)";
+}
+
+// define (ou redefine) a macro; corpo e parametros vao para as pilhas
+vein cr_mset(name: obsidian, kind: stone, pnames: Array<obsidian>, body: Array<obsidian>, var: stone) -> void {
+    forge idx = cr_mfind(name);
+    forge ps = ofs_array_len(_cr_ppool);
+    forge pi = 0;
+    while (pi < ofs_array_len(pnames)) {
+        forge pv: obsidian = ofs_array_get(pnames, pi);
+        ofs_array_push(_cr_ppool, pv);
+        pi++;
+    }
+    forge bs = ofs_array_len(_cr_bpool);
+    forge bi = 0;
+    while (bi < ofs_array_len(body)) {
+        forge bv: obsidian = ofs_array_get(body, bi);
+        ofs_array_push(_cr_bpool, bv);
+        bi++;
+    }
+    if (idx < 0) {
+        idx = ofs_array_len(_cr_mname);
+        ofs_array_push(_cr_mname, name);
+        ofs_array_push(_cr_mkind, kind);
+        ofs_array_push(_cr_mdef, 1);
+        ofs_array_push(_cr_mps, ps);
+        ofs_array_push(_cr_mpn, ofs_array_len(pnames));
+        ofs_array_push(_cr_mvar, var);
+        ofs_array_push(_cr_mbs, bs);
+        ofs_array_push(_cr_mbn, ofs_array_len(body));
+        cr_hput(name, idx);
+        return;
+    }
+    ofs_array_set(_cr_mkind, idx, kind);
+    ofs_array_set(_cr_mdef, idx, 1);
+    ofs_array_set(_cr_mps, idx, ps);
+    ofs_array_set(_cr_mpn, idx, ofs_array_len(pnames));
+    ofs_array_set(_cr_mvar, idx, var);
+    ofs_array_set(_cr_mbs, idx, bs);
+    ofs_array_set(_cr_mbn, idx, ofs_array_len(body));
+}
+
+// fatia [a, b) de um array de tokens
+vein cr_slice(src: Array<obsidian>, a: stone, b: stone) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge i = a;
+    while (i < b) {
+        forge v: obsidian = ofs_array_get(src, i);
+        ofs_array_push(out, v);
+        i++;
+    }
+    return out;
+}
+
+vein cr_mbody(idx: stone) -> Array<obsidian> {
+    forge s: stone = ofs_array_get(_cr_mbs, idx);
+    forge n: stone = ofs_array_get(_cr_mbn, idx);
+    return cr_pool_slice(_cr_bpool, s, n);
+}
+
+vein cr_mparams(idx: stone) -> Array<obsidian> {
+    forge s: stone = ofs_array_get(_cr_mps, idx);
+    forge n: stone = ofs_array_get(_cr_mpn, idx);
+    return cr_pool_slice(_cr_ppool, s, n);
+}
+
+vein cr_pool_slice(pool: Array<obsidian>, s: stone, n: stone) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge i: stone = 0;
+    while (i < n) {
+        forge v: obsidian = ofs_array_get(pool, s + i);
+        ofs_array_push(out, v);
+        i++;
+    }
+    return out;
+}
+
+// ── Pre-processador: expansao de macros ──────────────────────────────────
+vein cr_in_list(lst: Array<stone>, m: stone) -> bool {
+    forge i = 0;
+    while (i < ofs_array_len(lst)) {
+        forge v: stone = ofs_array_get(lst, i);
+        if (v == m) { return true; }
+        i++;
+    }
+    return false;
+}
+
+// abre parenteses, colchetes ou chaves (1), fecha (-1), outro (0)
+vein cr_opener(t: obsidian) -> stone {
+    if (ofs_str_eq(t, "p(") || ofs_str_eq(t, "q(") || ofs_str_eq(t, "p[") || ofs_str_eq(t, "p{")) { return 1; }
+    if (ofs_str_eq(t, "p)") || ofs_str_eq(t, "p]") || ofs_str_eq(t, "p}")) { return -1; }
+    return 0;
+}
+
+vein cr_is_open(t: obsidian) -> bool {
+    return ofs_str_eq(t, "p(") || ofs_str_eq(t, "q(");
+}
+
+// indice do parametro `t` (identificador) na lista, ou -1
+vein cr_param_index(params: Array<obsidian>, t: obsidian) -> stone {
+    if (!cr_is_ident(t)) { return -1; }
+    forge nm = cr_txt(t);
+    forge i = 0;
+    while (i < ofs_array_len(params)) {
+        forge p: obsidian = ofs_array_get(params, i);
+        if (ofs_str_eq(p, nm)) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+// colhe os argumentos de uma chamada: start e o '(' ; devolve o indice depois
+// do ')' (ou -1) e deixa em _cr_as/_cr_ae os limites de cada argumento
+forge _cr_as: Array<stone> = [];
+forge _cr_ae: Array<stone> = [];
+vein cr_collect(toks: Array<obsidian>, start: stone) -> stone {
+    forge ars: Array<stone> = [];
+    forge are: Array<stone> = [];
+    forge n = ofs_array_len(toks);
+    forge depth: stone = 1;
+    forge cur: stone = start + 1;
+    forge k: stone = start + 1;
+    while (k < n) {
+        forge t: obsidian = ofs_array_get(toks, k);
+        if (cr_is_open(t) || ofs_str_eq(t, "p[") || ofs_str_eq(t, "p{")) { depth++; }
+        else if (ofs_str_eq(t, "p)") || ofs_str_eq(t, "p]") || ofs_str_eq(t, "p}")) {
+            depth--;
+            if (depth == 0) {
+                ofs_array_push(ars, cur);
+                ofs_array_push(are, k);
+                _cr_as = ars;
+                _cr_ae = are;
+                return k + 1;
+            }
+        } else if (ofs_str_eq(t, "p,") && depth == 1) {
+            ofs_array_push(ars, cur);
+            ofs_array_push(are, k);
+            cur = k + 1;
+        }
+        k++;
+    }
+    return -1;
+}
+
+// texto de uma string C para um argumento de '#'
+vein cr_stringify(arg: Array<obsidian>) -> obsidian {
+    forge out = "";
+    forge i = 0;
+    while (i < ofs_array_len(arg)) {
+        forge t: obsidian = ofs_array_get(arg, i);
+        if (i > 0) { out = out + " "; }
+        forge kd = ofs_str_char_at(t, 0);
+        forge tx = cr_txt(t);
+        if (kd == 115 || kd == 99) {
+            forge e = "";
+            forge j = 0;
+            while (j < ofs_str_len(tx)) {
+                forge ch = ofs_str_char_at(tx, j);
+                if (ch == 34 || ch == 92) { e = e + "\\"; }
+                e = e + ofs_str_substr(tx, j, 1);
+                j++;
+            }
+            out = out + e;
+        } else {
+            out = out + tx;
+        }
+        i++;
+    }
+    return "s\"" + out + "\"";
+}
+
+// colagem de dois tokens (##): kind do primeiro + os dois textos
+vein cr_paste(a: obsidian, b: obsidian) -> obsidian {
+    return ofs_str_substr(a, 0, 1) + cr_txt(a) + cr_txt(b);
+}
+
+// corpo da macro com parametros trocados (argumentos em toks[as..ae])
+vein cr_subst(m: stone, toks: Array<obsidian>, ars: Array<stone>, are: Array<stone>, dis: Array<stone>) -> Array<obsidian> {
+    forge body = cr_mbody(m);
+    forge params = cr_mparams(m);
+    forge isfn: stone = ofs_array_get(_cr_mkind, m);
+    forge variadic: stone = ofs_array_get(_cr_mvar, m);
+    forge nargs = ofs_array_len(ars);
+    forge np = ofs_array_len(params);
+    forge out: Array<obsidian> = [];
+    forge paste = false;
+    forge bi = 0;
+    forge bn = ofs_array_len(body);
+    while (bi < bn) {
+        forge t: obsidian = ofs_array_get(body, bi);
+        if (ofs_str_eq(t, "p##")) {
+            if (ofs_array_len(out) > 0) { paste = true; }
+            bi++;
+            continue;
+        }
+        forge seq: Array<obsidian> = [];
+        forge pk: stone = -1;
+        if (isfn == 1 && ofs_str_eq(t, "p#") && bi + 1 < bn) {
+            pk = cr_param_index(params, ofs_array_get(body, bi + 1));
+            if (pk >= 0) {
+                forge raw0 = cr_arg_raw(toks, ars, are, nargs, np, variadic, pk);
+                ofs_array_push(seq, cr_stringify(raw0));
+                bi = bi + 2;
+            }
+        }
+        if (pk < 0) {
+            pk = cr_param_index(params, t);
+            if (pk >= 0) {
+                forge raw1 = cr_arg_raw(toks, ars, are, nargs, np, variadic, pk);
+                forge pb = bi > 0 && ofs_str_eq(ofs_array_get(body, bi - 1), "p##");
+                forge na = bi + 1 < bn && ofs_str_eq(ofs_array_get(body, bi + 1), "p##");
+                if (pb || na) {
+                    seq = raw1;
+                } else {
+                    seq = cr_expand(raw1, dis);
+                }
+            } else {
+                ofs_array_push(seq, t);
+            }
+            bi++;
+        }
+        if (ofs_array_len(seq) == 0) {
+            paste = false;
+            continue;
+        }
+        if (paste && ofs_array_len(out) > 0) {
+            forge left: obsidian = ofs_array_get(out, ofs_array_len(out) - 1);
+            forge first: obsidian = ofs_array_get(seq, 0);
+            ofs_array_set(out, ofs_array_len(out) - 1, cr_paste(left, first));
+            forge si = 1;
+            while (si < ofs_array_len(seq)) {
+                forge sv: obsidian = ofs_array_get(seq, si);
+                ofs_array_push(out, sv);
+                si++;
+            }
+        } else {
+            forge sj = 0;
+            while (sj < ofs_array_len(seq)) {
+                forge sw: obsidian = ofs_array_get(seq, sj);
+                ofs_array_push(out, sw);
+                sj++;
+            }
+        }
+        paste = false;
+    }
+    return out;
+}
+
+// argumento k (com a variadica juntando o resto), ja sem expandir
+vein cr_arg_raw(toks: Array<obsidian>, ars: Array<stone>, are: Array<stone>, nargs: stone, np: stone, variadic: stone, k: stone) -> Array<obsidian> {
+    if (k >= nargs && !(variadic == 1 && k == np - 1)) { return []; }
+    if (k >= nargs) { return []; }
+    if (variadic == 1 && k == np - 1) {
+        forge last = nargs - 1;
+        forge sa: stone = ofs_array_get(ars, k);
+        forge se: stone = ofs_array_get(are, last);
+        return cr_slice(toks, sa, se);
+    }
+    forge a: stone = ofs_array_get(ars, k);
+    forge b: stone = ofs_array_get(are, k);
+    return cr_slice(toks, a, b);
+}
+
+// expande uma sequencia de tokens (macros de objeto e de funcao)
+vein cr_expand(toks: Array<obsidian>, dis: Array<stone>) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge n = ofs_array_len(toks);
+    forge i = 0;
+    while (i < n) {
+        forge t: obsidian = ofs_array_get(toks, i);
+        if (cr_is_ident(t)) {
+            forge m = cr_mlook(cr_txt(t));
+            if (m >= 0 && !cr_in_list(dis, m)) {
+                forge nd: Array<stone> = [];
+                forge di = 0;
+                while (di < ofs_array_len(dis)) {
+                    forge dv: stone = ofs_array_get(dis, di);
+                    ofs_array_push(nd, dv);
+                    di++;
+                }
+                ofs_array_push(nd, m);
+                forge mk: stone = ofs_array_get(_cr_mkind, m);
+                if (mk == 0) {
+                    forge none: Array<stone> = [];
+                    forge sub0 = cr_subst(m, toks, none, none, dis);
+                    forge ex0 = cr_expand(sub0, nd);
+                    forge e0 = 0;
+                    while (e0 < ofs_array_len(ex0)) {
+                        forge v0: obsidian = ofs_array_get(ex0, e0);
+                        ofs_array_push(out, v0);
+                        e0++;
+                    }
+                    i++;
+                    continue;
+                }
+                if (i + 1 < n && cr_is_open(ofs_array_get(toks, i + 1))) {
+                    forge j = cr_collect(toks, i + 1);
+                    if (j >= 0) {
+                        forge ars: Array<stone> = _cr_as;
+                        forge are: Array<stone> = _cr_ae;
+                        forge sub1 = cr_subst(m, toks, ars, are, dis);
+                        forge ex1 = cr_expand(sub1, nd);
+                        forge e1 = 0;
+                        while (e1 < ofs_array_len(ex1)) {
+                            forge v1: obsidian = ofs_array_get(ex1, e1);
+                            ofs_array_push(out, v1);
+                            e1++;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        ofs_array_push(out, t);
+        i++;
+    }
+    return out;
+}
+
+// ── Diretivas ────────────────────────────────────────────────────────────
+// #define NOME[(params)] corpo; `toks[a..b)` e a linha sem o `define`
+vein cr_define(toks: Array<obsidian>, a: stone, b: stone) -> void {
+    if (a >= b) { return; }
+    forge nt: obsidian = ofs_array_get(toks, a);
+    if (!cr_is_ident(nt)) { return; }
+    forge name = cr_txt(nt);
+    forge k = a + 1;
+    forge kind: stone = 0;
+    forge var: stone = 0;
+    forge pnames: Array<obsidian> = [];
+    if (k < b && ofs_str_eq(ofs_array_get(toks, k), "q(")) {
+        kind = 1;
+        k++;
+        while (k < b && !ofs_str_eq(ofs_array_get(toks, k), "p)")) {
+            forge pt: obsidian = ofs_array_get(toks, k);
+            if (cr_is_ident(pt)) {
+                if (k + 1 < b && ofs_str_eq(ofs_array_get(toks, k + 1), "p...")) {
+                    ofs_array_push(pnames, cr_txt(pt));
+                    var = 1;
+                    k = k + 2;
+                    continue;
+                }
+                ofs_array_push(pnames, cr_txt(pt));
+            } else if (ofs_str_eq(pt, "p...")) {
+                ofs_array_push(pnames, "__VA_ARGS__");
+                var = 1;
+            }
+            k++;
+        }
+        k++;
+    }
+    forge body = cr_slice(toks, k, b);
+    cr_mset(name, kind, pnames, body, var);
+}
+
+vein cr_undef(name: obsidian) -> void {
+    forge idx = cr_mfind(name);
+    if (idx >= 0) { ofs_array_set(_cr_mdef, idx, 0); }
+}
+
+// ── Expressoes (#if e enumeradores): precedencia de C, em inteiro de 64 bits ─
+vein cr_num(s: obsidian) -> stone {
+    forge m = ofs_str_len(s);
+    while (m > 0) {
+        forge sc = ofs_str_char_at(s, m - 1);
+        if (sc == 117 || sc == 85 || sc == 108 || sc == 76) { m--; } else { break; }
+    }
+    if (m == 0) { _cr_eok = false; return 0; }
+    forge v: stone = 0;
+    forge i = 0;
+    forge base: stone = 10;
+    if (m > 2 && ofs_str_char_at(s, 0) == 48 && (ofs_str_char_at(s, 1) == 120 || ofs_str_char_at(s, 1) == 88)) {
+        base = 16;
+        i = 2;
+    } else if (m > 1 && ofs_str_char_at(s, 0) == 48) {
+        base = 8;
+        i = 1;
+    }
+    while (i < m) {
+        forge c: stone = ofs_str_char_at(s, i);
+        forge d: stone = -1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        else if (c >= 97 && c <= 102) { d = c - 87; }
+        else if (c >= 65 && c <= 70) { d = c - 55; }
+        if (d < 0 || d >= base) { _cr_eok = false; return 0; }
+        v = v * base + d;
+        i++;
+    }
+    return v;
+}
+
+vein cr_chr(s: obsidian) -> stone {
+    forge n = ofs_str_len(s);
+    if (n == 3) { return ofs_str_char_at(s, 1); }
+    if (n == 4 && ofs_str_char_at(s, 1) == 92) {
+        forge e = ofs_str_char_at(s, 2);
+        if (e == 110) { return 10; }
+        if (e == 116) { return 9; }
+        if (e == 114) { return 13; }
+        if (e == 48) { return 0; }
+        return e;
+    }
+    return 0;
+}
+
+vein cr_ev_peek() -> obsidian {
+    if (_cr_ei < ofs_array_len(_cr_ea)) {
+        forge v: obsidian = ofs_array_get(_cr_ea, _cr_ei);
+        return v;
+    }
+    return "";
+}
+
+vein cr_ev_lookup(name: obsidian) -> stone {
+    forge i = 0;
+    while (i < ofs_array_len(_cr_evn)) {
+        forge nm: obsidian = ofs_array_get(_cr_evn, i);
+        if (ofs_str_eq(nm, name)) {
+            forge v: stone = ofs_array_get(_cr_evv, i);
+            return v;
+        }
+        i++;
+    }
+    _cr_eok = false;
+    return 0;
+}
+
+vein cr_ev_unary() -> stone {
+    forge t: obsidian = cr_ev_peek();
+    if (ofs_str_len(t) == 0) { _cr_eok = false; return 0; }
+    if (ofs_str_eq(t, "p!")) { _cr_ei++; forge a = cr_ev_unary(); if (a == 0) { return 1; } return 0; }
+    if (ofs_str_eq(t, "p~")) { _cr_ei++; forge b = cr_ev_unary(); return 0 - b - 1; }
+    if (ofs_str_eq(t, "p-")) { _cr_ei++; forge c = cr_ev_unary(); return 0 - c; }
+    if (ofs_str_eq(t, "p+")) { _cr_ei++; return cr_ev_unary(); }
+    if (cr_is_open(t)) {
+        _cr_ei++;
+        forge nx: obsidian = cr_ev_peek();
+        if (cr_is_ident(nx) && cr_is_typekw(cr_txt(nx))) {
+            // conversao (int)x: o tipo e ignorado na aritmetica de 64 bits
+            while (_cr_ei < ofs_array_len(_cr_ea) && !ofs_str_eq(cr_ev_peek(), "p)")) { _cr_ei++; }
+            _cr_ei++;
+            return cr_ev_unary();
+        }
+        forge v = cr_ev_cond();
+        if (ofs_str_eq(cr_ev_peek(), "p)")) { _cr_ei++; } else { _cr_eok = false; }
+        return v;
+    }
+    if (ofs_str_char_at(t, 0) == 110) { _cr_ei++; return cr_num(cr_txt(t)); }
+    if (ofs_str_char_at(t, 0) == 99) { _cr_ei++; return cr_chr(cr_txt(t)); }
+    if (cr_is_ident(t)) {
+        _cr_ei++;
+        if (_cr_eenum) { return cr_ev_lookup(cr_txt(t)); }
+        return 0;
+    }
+    _cr_eok = false;
+    return 0;
+}
+
+// operadores binarios por nivel (0 = ||, ate 9 = * / %)
+vein cr_ev_op(lvl: stone) -> obsidian {
+    forge t: obsidian = cr_ev_peek();
+    if (ofs_str_len(t) == 0 || ofs_str_char_at(t, 0) != 112) { return ""; }
+    if (lvl == 0 && ofs_str_eq(t, "p||")) { return t; }
+    if (lvl == 1 && ofs_str_eq(t, "p&&")) { return t; }
+    if (lvl == 2 && ofs_str_eq(t, "p|")) { return t; }
+    if (lvl == 3 && ofs_str_eq(t, "p^")) { return t; }
+    if (lvl == 4 && ofs_str_eq(t, "p&")) { return t; }
+    if (lvl == 5 && (ofs_str_eq(t, "p==") || ofs_str_eq(t, "p!="))) { return t; }
+    if (lvl == 6 && (ofs_str_eq(t, "p<") || ofs_str_eq(t, "p>") || ofs_str_eq(t, "p<=") || ofs_str_eq(t, "p>="))) { return t; }
+    if (lvl == 7 && (ofs_str_eq(t, "p<<") || ofs_str_eq(t, "p>>"))) { return t; }
+    if (lvl == 8 && (ofs_str_eq(t, "p+") || ofs_str_eq(t, "p-"))) { return t; }
+    if (lvl == 9 && (ofs_str_eq(t, "p*") || ofs_str_eq(t, "p/") || ofs_str_eq(t, "p%"))) { return t; }
+    return "";
+}
+
+// potencia de dois, para << e >> (limitada a 62 bits)
+vein cr_pow2(k: stone) -> stone {
+    forge r: stone = 1;
+    forge i: stone = 0;
+    while (i < k && i < 62) { r = r * 2; i++; }
+    return r;
+}
+
+// AND/OR/XOR bit a bit de inteiros nao negativos, por aritmetica (ate 62 bits)
+vein cr_bitop(a: stone, b: stone, mode: stone) -> stone {
+    forge x = a;
+    forge y = b;
+    forge r: stone = 0;
+    forge p: stone = 1;
+    forge i: stone = 0;
+    while (i < 62) {
+        forge bx = x % 2;
+        forge by = y % 2;
+        forge bit: stone = 0;
+        if (mode == 0) { if (bx == 1 && by == 1) { bit = 1; } }
+        else if (mode == 1) { if (bx == 1 || by == 1) { bit = 1; } }
+        else { if (bx != by) { bit = 1; } }
+        r = r + bit * p;
+        p = p * 2;
+        x = x / 2;
+        y = y / 2;
+        i++;
+    }
+    return r;
+}
+
+vein cr_ev_apply(op: obsidian, a: stone, b: stone) -> stone {
+    if (ofs_str_eq(op, "p||")) { if (a != 0 || b != 0) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p&&")) { if (a != 0 && b != 0) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p|")) { return cr_bitop(a, b, 1); }
+    if (ofs_str_eq(op, "p^")) { return cr_bitop(a, b, 2); }
+    if (ofs_str_eq(op, "p&")) { return cr_bitop(a, b, 0); }
+    if (ofs_str_eq(op, "p==")) { if (a == b) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p!=")) { if (a != b) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p<")) { if (a < b) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p>")) { if (a > b) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p<=")) { if (a <= b) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p>=")) { if (a >= b) { return 1; } return 0; }
+    if (ofs_str_eq(op, "p<<")) { return a * cr_pow2(b); }
+    if (ofs_str_eq(op, "p>>")) { return a / cr_pow2(b); }
+    if (ofs_str_eq(op, "p+")) { return a + b; }
+    if (ofs_str_eq(op, "p-")) { return a - b; }
+    if (ofs_str_eq(op, "p*")) { return a * b; }
+    if (b == 0) { _cr_eok = false; return 0; }
+    if (ofs_str_eq(op, "p/")) { return a / b; }
+    return a % b;
+}
+
+vein cr_ev_bin(lvl: stone) -> stone {
+    if (lvl > 9) { return cr_ev_unary(); }
+    forge left = cr_ev_bin(lvl + 1);
+    forge op: obsidian = cr_ev_op(lvl);
+    while (ofs_str_len(op) > 0) {
+        _cr_ei++;
+        forge right = cr_ev_bin(lvl + 1);
+        left = cr_ev_apply(op, left, right);
+        op = cr_ev_op(lvl);
+    }
+    return left;
+}
+
+vein cr_ev_cond() -> stone {
+    forge c = cr_ev_bin(0);
+    if (ofs_str_eq(cr_ev_peek(), "p?")) {
+        _cr_ei++;
+        forge a = cr_ev_cond();
+        if (ofs_str_eq(cr_ev_peek(), "p:")) { _cr_ei++; } else { _cr_eok = false; }
+        forge b = cr_ev_cond();
+        if (c != 0) { return a; }
+        return b;
+    }
+    return c;
+}
+
+// avalia a lista de tokens (ja macro-expandida); devolve o valor e _cr_eok
+vein cr_eval_list(lst: Array<obsidian>, enum_mode: bool) -> stone {
+    _cr_ea = lst;
+    _cr_ei = 0;
+    _cr_eok = true;
+    _cr_eenum = enum_mode;
+    forge v = cr_ev_cond();
+    if (ofs_str_len(cr_ev_peek()) > 0) { _cr_eok = false; }
+    return v;
+}
+
+// nomes que o pre-processador trata como verdadeiros/falsos em __has_attribute
+vein cr_has_attr(name0: obsidian) -> bool {
+    forge name = name0;
+    if (ofs_str_len(name) > 4 && xj_starts(name, "__") && ofs_str_eq(ofs_str_substr(name, ofs_str_len(name) - 2, 2), "__")) {
+        name = ofs_str_substr(name, 2, ofs_str_len(name) - 4);
+    }
+    return ofs_str_eq(name, "nonnull") || ofs_str_eq(name, "nothrow") || ofs_str_eq(name, "pure") ||
+        ofs_str_eq(name, "const") || ofs_str_eq(name, "malloc") || ofs_str_eq(name, "format") ||
+        ofs_str_eq(name, "noreturn") || ofs_str_eq(name, "warn_unused_result") || ofs_str_eq(name, "unused") ||
+        ofs_str_eq(name, "deprecated") || ofs_str_eq(name, "always_inline") || ofs_str_eq(name, "noinline") ||
+        ofs_str_eq(name, "cold") || ofs_str_eq(name, "hot") || ofs_str_eq(name, "alloc_size") ||
+        ofs_str_eq(name, "aligned") || ofs_str_eq(name, "packed") || ofs_str_eq(name, "visibility") ||
+        ofs_str_eq(name, "weak") || ofs_str_eq(name, "alias") || ofs_str_eq(name, "cleanup") ||
+        ofs_str_eq(name, "may_alias") || ofs_str_eq(name, "fallthrough") || ofs_str_eq(name, "returns_nonnull") ||
+        ofs_str_eq(name, "section") || ofs_str_eq(name, "leaf") || ofs_str_eq(name, "flatten");
+}
+
+// `#if`: troca defined(X), __has_include(...) e afins por 0/1 antes de expandir
+vein cr_pre_cond(lst: Array<obsidian>) -> Array<obsidian> {
+    forge out: Array<obsidian> = [];
+    forge n = ofs_array_len(lst);
+    forge i = 0;
+    while (i < n) {
+        forge t: obsidian = ofs_array_get(lst, i);
+        forge w = cr_txt(t);
+        if (cr_is_ident(t) && ofs_str_eq(w, "defined")) {
+            forge j = i + 1;
+            forge paren = false;
+            if (j < n && cr_is_open(ofs_array_get(lst, j))) { paren = true; j++; }
+            forge nm = "";
+            if (j < n) { nm = cr_txt(ofs_array_get(lst, j)); }
+            j++;
+            if (paren && j < n && ofs_str_eq(ofs_array_get(lst, j), "p)")) { j++; }
+            if (cr_mdefined(nm)) { ofs_array_push(out, "n1"); } else { ofs_array_push(out, "n0"); }
+            i = j;
+            continue;
+        }
+        if (cr_is_ident(t) && (ofs_str_eq(w, "__has_include") || ofs_str_eq(w, "__has_include_next"))) {
+            forge j2 = i + 1;
+            if (j2 < n && cr_is_open(ofs_array_get(lst, j2))) { j2++; }
+            forge quoted = false;
+            forge hname = "";
+            if (j2 < n && ofs_str_char_at(ofs_array_get(lst, j2), 0) == 115) {
+                forge sq: obsidian = ofs_array_get(lst, j2);
+                hname = ofs_str_substr(sq, 2, ofs_str_len(sq) - 3);
+                quoted = true;
+                j2++;
+            } else if (j2 < n && ofs_str_eq(ofs_array_get(lst, j2), "p<")) {
+                j2++;
+                while (j2 < n && !ofs_str_eq(ofs_array_get(lst, j2), "p>")) {
+                    hname = hname + cr_txt(ofs_array_get(lst, j2));
+                    j2++;
+                }
+                j2++;
+            }
+            while (j2 < n && !ofs_str_eq(ofs_array_get(lst, j2), "p)")) { j2++; }
+            j2++;
+            forge found = "";
+            if (ofs_str_len(hname) > 0) { found = cr_find_inc(hname, quoted, "", 0); }
+            if (ofs_str_len(found) > 0) { ofs_array_push(out, "n1"); } else { ofs_array_push(out, "n0"); }
+            i = j2;
+            continue;
+        }
+        if (cr_is_ident(t) && (ofs_str_eq(w, "__has_attribute") || ofs_str_eq(w, "__has_cpp_attribute") || ofs_str_eq(w, "__has_c_attribute"))) {
+            forge j3 = i + 1;
+            if (j3 < n && cr_is_open(ofs_array_get(lst, j3))) { j3++; }
+            forge an = "";
+            if (j3 < n) { an = cr_txt(ofs_array_get(lst, j3)); }
+            while (j3 < n && !ofs_str_eq(ofs_array_get(lst, j3), "p)")) { j3++; }
+            j3++;
+            if (cr_has_attr(an)) { ofs_array_push(out, "n1"); } else { ofs_array_push(out, "n0"); }
+            i = j3;
+            continue;
+        }
+        if (cr_is_ident(t) && ofs_str_eq(w, "__has_builtin")) {
+            forge j4 = i + 1;
+            if (j4 < n && cr_is_open(ofs_array_get(lst, j4))) { j4++; }
+            forge bn = "";
+            if (j4 < n) { bn = cr_txt(ofs_array_get(lst, j4)); }
+            while (j4 < n && !ofs_str_eq(ofs_array_get(lst, j4), "p)")) { j4++; }
+            j4++;
+            if (xj_starts(bn, "__builtin_")) { ofs_array_push(out, "n1"); } else { ofs_array_push(out, "n0"); }
+            i = j4;
+            continue;
+        }
+        if (cr_is_ident(t) && (ofs_str_eq(w, "__building_module") || ofs_str_eq(w, "__has_warning") || ofs_str_eq(w, "__has_constexpr_builtin") || ofs_str_eq(w, "__is_identifier"))) {
+            // builtins de clang sem modulos: __is_identifier vale 1 (nome comum), os outros 0
+            forge j6 = i + 1;
+            if (j6 < n && cr_is_open(ofs_array_get(lst, j6))) { j6++; }
+            while (j6 < n && !ofs_str_eq(ofs_array_get(lst, j6), "p)")) { j6++; }
+            j6++;
+            if (ofs_str_eq(w, "__is_identifier")) { ofs_array_push(out, "n1"); } else { ofs_array_push(out, "n0"); }
+            i = j6;
+            continue;
+        }
+        if (cr_is_ident(t) && (ofs_str_eq(w, "__has_feature") || ofs_str_eq(w, "__has_extension"))) {
+            forge j5 = i + 1;
+            if (j5 < n && cr_is_open(ofs_array_get(lst, j5))) { j5++; }
+            while (j5 < n && !ofs_str_eq(ofs_array_get(lst, j5), "p)")) { j5++; }
+            j5++;
+            ofs_array_push(out, "n0");
+            i = j5;
+            continue;
+        }
+        ofs_array_push(out, t);
+        i++;
+    }
+    return out;
+}
+
+// valor de uma condicao de #if/#elif (tokens a..b do diretivo)
+vein cr_if_value(toks: Array<obsidian>, a: stone, b: stone) -> bool {
+    forge path_hint = "#if";
+    forge raw = cr_slice(toks, a, b);
+    forge pre = cr_pre_cond(raw);
+    forge ex = cr_expand(pre, []);
+    forge v = cr_eval_list(ex, false);
+    if (!_cr_eok) {
+        _cr_bad = true;
+        forge txt = "";
+        forge di = 0;
+        while (di < ofs_array_len(ex) && di < 12) {
+            forge dv: obsidian = ofs_array_get(ex, di);
+            txt = txt + cr_txt(dv) + " ";
+            di++;
+        }
+        _cr_err = "expressao de #if nao avaliada em " + path_hint + ": " + txt;
+        return false;
+    }
+    return v != 0;
+}
+
+vein cr_emitting() -> bool {
+    if (_cr_cd == 0) { return true; }
+    forge a: stone = ofs_array_get(_cr_cact, _cr_cd - 1);
+    return a == 1;
+}
+
+vein cr_cpush(act: stone, tk: stone, par: stone) -> void {
+    if (_cr_cd < ofs_array_len(_cr_cact)) {
+        ofs_array_set(_cr_cact, _cr_cd, act);
+        ofs_array_set(_cr_ctk, _cr_cd, tk);
+        ofs_array_set(_cr_cpar, _cr_cd, par);
+    } else {
+        ofs_array_push(_cr_cact, act);
+        ofs_array_push(_cr_ctk, tk);
+        ofs_array_push(_cr_cpar, par);
+    }
+    _cr_cd++;
+}
+
+// ── Caminhos de inclusao ─────────────────────────────────────────────────
+// procura o cabecalho: pasta do arquivo (aspas), depois as incdirs a partir de start
+vein cr_find_inc(name: obsidian, quoted: bool, cur_dir: obsidian, start: stone) -> obsidian {
+    if (ofs_str_len(name) > 0 && ofs_str_char_at(name, 0) == 47) {
+        if (file_exists(name)) { _cr_fdir = -1; return name; }
+        return "";
+    }
+    if (quoted && ofs_str_len(cur_dir) > 0) {
+        forge pc = cur_dir + "/" + name;
+        if (file_exists(pc)) { _cr_fdir = -1; return pc; }
+    }
+    forge k = start;
+    if (k < 0) { k = 0; }
+    while (k < ofs_array_len(_cr_incdirs)) {
+        forge dv: obsidian = ofs_array_get(_cr_incdirs, k);
+        forge p = dv + "/" + name;
+        if (file_exists(p)) { _cr_fdir = k; return p; }
+        k++;
+    }
+    // ultimo recurso: os cabecalhos de suporte do compilador (no clang, a pasta do resource)
+    if (cr_res_has(name)) { _cr_fdir = -1; return "@res/" + name; }
+    return "";
+}
+
+// cabecalhos de suporte embutidos: stddef.h, stdarg.h e stdbool.h nao estao no sysroot do
+// NDK nem em todo Termux (no clang, vem da pasta do resource). Sem arquivo: o texto e este.
+vein cr_res_has(name: obsidian) -> bool {
+    return ofs_str_eq(name, "stddef.h") || ofs_str_eq(name, "stdarg.h") || ofs_str_eq(name, "stdbool.h") ||
+        ofs_str_eq(name, "limits.h") || ofs_str_eq(name, "float.h");
+}
+
+vein cr_res_text(name: obsidian) -> obsidian {
+    forge out: Array<obsidian> = [];
+    if (ofs_str_eq(name, "stddef.h")) {
+        ofs_array_push(out, "typedef __PTRDIFF_TYPE__ ptrdiff_t;");
+        ofs_array_push(out, "typedef __SIZE_TYPE__ size_t;");
+        ofs_array_push(out, "typedef __WCHAR_TYPE__ wchar_t;");
+        ofs_array_push(out, "#define NULL ((void *)0)");
+    } else if (ofs_str_eq(name, "stdarg.h")) {
+        ofs_array_push(out, "typedef __builtin_va_list va_list;");
+    } else if (ofs_str_eq(name, "limits.h")) {
+        ofs_array_push(out, "#define CHAR_BIT __CHAR_BIT__");
+        ofs_array_push(out, "#define SCHAR_MAX __SCHAR_MAX__");
+        ofs_array_push(out, "#define SCHAR_MIN (-__SCHAR_MAX__ - 1)");
+        ofs_array_push(out, "#define UCHAR_MAX (__SCHAR_MAX__ * 2 + 1)");
+        ofs_array_push(out, "#ifdef __CHAR_UNSIGNED__");
+        ofs_array_push(out, "#define CHAR_MIN 0");
+        ofs_array_push(out, "#define CHAR_MAX UCHAR_MAX");
+        ofs_array_push(out, "#else");
+        ofs_array_push(out, "#define CHAR_MIN SCHAR_MIN");
+        ofs_array_push(out, "#define CHAR_MAX SCHAR_MAX");
+        ofs_array_push(out, "#endif");
+        ofs_array_push(out, "#define MB_LEN_MAX 16");
+        ofs_array_push(out, "#define SHRT_MAX __SHRT_MAX__");
+        ofs_array_push(out, "#define SHRT_MIN (-__SHRT_MAX__ - 1)");
+        ofs_array_push(out, "#define USHRT_MAX (__SHRT_MAX__ * 2 + 1)");
+        ofs_array_push(out, "#define INT_MAX __INT_MAX__");
+        ofs_array_push(out, "#define INT_MIN (-__INT_MAX__ - 1)");
+        ofs_array_push(out, "#define UINT_MAX (__INT_MAX__ * 2U + 1U)");
+        ofs_array_push(out, "#define LONG_MAX __LONG_MAX__");
+        ofs_array_push(out, "#define LONG_MIN (-__LONG_MAX__ - 1L)");
+        ofs_array_push(out, "#define ULONG_MAX (__LONG_MAX__ * 2UL + 1UL)");
+        ofs_array_push(out, "#define LLONG_MAX __LONG_LONG_MAX__");
+        ofs_array_push(out, "#define LLONG_MIN (-__LONG_LONG_MAX__ - 1LL)");
+        ofs_array_push(out, "#define ULLONG_MAX (__LONG_LONG_MAX__ * 2ULL + 1ULL)");
+    } else if (ofs_str_eq(name, "float.h")) {
+        ofs_array_push(out, "#define FLT_RADIX __FLT_RADIX__");
+        ofs_array_push(out, "#define DECIMAL_DIG __DECIMAL_DIG__");
+        ofs_array_push(out, "#define FLT_MANT_DIG __FLT_MANT_DIG__");
+        ofs_array_push(out, "#define FLT_DIG __FLT_DIG__");
+        ofs_array_push(out, "#define FLT_DECIMAL_DIG __FLT_DECIMAL_DIG__");
+        ofs_array_push(out, "#define FLT_MIN_EXP __FLT_MIN_EXP__");
+        ofs_array_push(out, "#define FLT_MAX_EXP __FLT_MAX_EXP__");
+        ofs_array_push(out, "#define FLT_MIN_10_EXP (-37)");
+        ofs_array_push(out, "#define FLT_MAX_10_EXP 38");
+        ofs_array_push(out, "#define FLT_MAX __FLT_MAX__");
+        ofs_array_push(out, "#define FLT_MIN __FLT_MIN__");
+        ofs_array_push(out, "#define FLT_NORM_MAX __FLT_NORM_MAX__");
+        ofs_array_push(out, "#define FLT_EPSILON __FLT_EPSILON__");
+        ofs_array_push(out, "#define FLT_TRUE_MIN __FLT_DENORM_MIN__");
+        ofs_array_push(out, "#define FLT_HAS_SUBNORM __FLT_HAS_DENORM__");
+        ofs_array_push(out, "#define DBL_MANT_DIG __DBL_MANT_DIG__");
+        ofs_array_push(out, "#define DBL_DIG __DBL_DIG__");
+        ofs_array_push(out, "#define DBL_DECIMAL_DIG __DBL_DECIMAL_DIG__");
+        ofs_array_push(out, "#define DBL_MIN_EXP __DBL_MIN_EXP__");
+        ofs_array_push(out, "#define DBL_MAX_EXP __DBL_MAX_EXP__");
+        ofs_array_push(out, "#define DBL_MIN_10_EXP (-307)");
+        ofs_array_push(out, "#define DBL_MAX_10_EXP 308");
+        ofs_array_push(out, "#define DBL_MAX __DBL_MAX__");
+        ofs_array_push(out, "#define DBL_MIN __DBL_MIN__");
+        ofs_array_push(out, "#define DBL_NORM_MAX __DBL_NORM_MAX__");
+        ofs_array_push(out, "#define DBL_EPSILON __DBL_EPSILON__");
+        ofs_array_push(out, "#define DBL_TRUE_MIN __DBL_DENORM_MIN__");
+        ofs_array_push(out, "#define DBL_HAS_SUBNORM __DBL_HAS_DENORM__");
+        ofs_array_push(out, "#define LDBL_MANT_DIG __LDBL_MANT_DIG__");
+        ofs_array_push(out, "#define LDBL_DIG __LDBL_DIG__");
+        ofs_array_push(out, "#define LDBL_DECIMAL_DIG __LDBL_DECIMAL_DIG__");
+        ofs_array_push(out, "#define LDBL_MIN_EXP __LDBL_MIN_EXP__");
+        ofs_array_push(out, "#define LDBL_MAX_EXP __LDBL_MAX_EXP__");
+        ofs_array_push(out, "#define LDBL_MIN_10_EXP (-4931)");
+        ofs_array_push(out, "#define LDBL_MAX_10_EXP 4932");
+        ofs_array_push(out, "#define LDBL_MAX __LDBL_MAX__");
+        ofs_array_push(out, "#define LDBL_MIN __LDBL_MIN__");
+        ofs_array_push(out, "#define LDBL_NORM_MAX __LDBL_NORM_MAX__");
+        ofs_array_push(out, "#define LDBL_EPSILON __LDBL_EPSILON__");
+        ofs_array_push(out, "#define LDBL_TRUE_MIN __LDBL_DENORM_MIN__");
+        ofs_array_push(out, "#define LDBL_HAS_SUBNORM __LDBL_HAS_DENORM__");
+    } else {
+        ofs_array_push(out, "#define bool _Bool");
+        ofs_array_push(out, "#define true 1");
+        ofs_array_push(out, "#define false 0");
+    }
+    return cr_join_lines(out);
+}
+
+// indice do arquivo na tabela (cria a entrada se faltar)
+vein cr_fget(p: obsidian) -> stone {
+    forge i = 0;
+    while (i < ofs_array_len(_cr_fpath)) {
+        forge v: obsidian = ofs_array_get(_cr_fpath, i);
+        if (ofs_str_eq(v, p)) { return i; }
+        i++;
+    }
+    ofs_array_push(_cr_fpath, p);
+    ofs_array_push(_cr_fonce, 0);
+    ofs_array_push(_cr_fguard, "");
+    return ofs_array_len(_cr_fpath) - 1;
+}
+
+// le e processa um arquivo (pula se tiver #pragma once ou guarda ja definida)
+vein cr_include_file(path: obsidian, dir_idx: stone) -> bool {
+    if (ofs_str_len(path) > 5 && ofs_str_eq(ofs_str_substr(path, 0, 5), "@res/")) {
+        // cabecalho embutido: processado uma vez, sem arquivo no disco
+        forge rk = cr_fget(path);
+        if (ofs_array_get(_cr_fonce, rk) == 1) { return true; }
+        ofs_array_set(_cr_fonce, rk, 1);
+        return cr_run(cr_lex(cr_res_text(ofs_str_substr(path, 5, ofs_str_len(path) - 5))), path, dir_idx);
+    }
+    forge p = normalize_path(path);
+    forge k = cr_fget(p);
+    if (ofs_array_get(_cr_fonce, k) == 1) { return true; }
+    forge g: obsidian = ofs_array_get(_cr_fguard, k);
+    if (ofs_str_len(g) > 0 && cr_mdefined(g)) { return true; }
+    if (!file_exists(p)) {
+        _cr_bad = true;
+        _cr_err = "arquivo nao encontrado: " + p;
+        return false;
+    }
+    forge text = read_file(p);
+    forge toks = cr_lex(text);
+    if (!cr_run(toks, p, dir_idx)) { return false; }
+    ofs_array_set(_cr_fguard, k, _cr_last_guard);
+    return true;
+}
+
+// ── Diretivas e linhas ───────────────────────────────────────────────────
+vein cr_include_dir(toks: Array<obsidian>, a: stone, b: stone, path: obsidian, dir_idx: stone, is_next: bool) -> void {
+    if (a >= b) {
+        _cr_bad = true;
+        _cr_err = "#include sem nome em " + path;
+        return;
+    }
+    forge t: obsidian = ofs_array_get(toks, a);
+    forge quoted = false;
+    forge hname = "";
+    if (ofs_str_char_at(t, 0) == 115) {
+        hname = ofs_str_substr(t, 2, ofs_str_len(t) - 3);
+        quoted = true;
+    } else if (ofs_str_eq(t, "p<")) {
+        forge j = a + 1;
+        while (j < b && !ofs_str_eq(ofs_array_get(toks, j), "p>")) {
+            hname = hname + cr_txt(ofs_array_get(toks, j));
+            j++;
+        }
+    } else {
+        forge ex = cr_expand(cr_slice(toks, a, b), []);
+        if (ofs_array_len(ex) > 0) {
+            forge e0: obsidian = ofs_array_get(ex, 0);
+            if (ofs_str_char_at(e0, 0) == 115) {
+                hname = ofs_str_substr(e0, 2, ofs_str_len(e0) - 3);
+                quoted = true;
+            } else if (ofs_str_eq(e0, "p<")) {
+                forge j2 = 1;
+                while (j2 < ofs_array_len(ex) && !ofs_str_eq(ofs_array_get(ex, j2), "p>")) {
+                    hname = hname + cr_txt(ofs_array_get(ex, j2));
+                    j2++;
+                }
+            }
+        }
+    }
+    if (ofs_str_len(hname) == 0) {
+        _cr_bad = true;
+        _cr_err = "#include com nome invalido em " + path;
+        return;
+    }
+    forge cur = "";
+    if (quoted && !is_next) { cur = dirname(path); }
+    forge start: stone = 0;
+    if (is_next) { start = dir_idx + 1; }
+    forge found = cr_find_inc(hname, quoted, cur, start);
+    if (ofs_str_len(found) == 0) {
+        _cr_bad = true;
+        _cr_err = "cabecalho '" + hname + "' nao encontrado (incluido de " + path + ")";
+        return;
+    }
+    forge fd: stone = _cr_fdir;
+    cr_include_file(found, fd);
+}
+
+// uma diretiva (toks[a..b) sem o '#'); devolve 1 se fechou o grupo da base
+vein cr_directive(toks: Array<obsidian>, a: stone, b: stone, path: obsidian, dir_idx: stone, base: stone) -> stone {
+    if (a >= b) { return 0; }
+    forge t0: obsidian = ofs_array_get(toks, a);
+    if (!cr_is_ident(t0)) { return 0; }
+    forge dn = cr_txt(t0);
+    if (ofs_str_eq(dn, "if") || ofs_str_eq(dn, "ifdef") || ofs_str_eq(dn, "ifndef")) {
+        forge par = cr_emitting();
+        forge v = false;
+        if (par) {
+            if (ofs_str_eq(dn, "if")) {
+                v = cr_if_value(toks, a + 1, b);
+            } else if (a + 1 < b) {
+                v = cr_mdefined(cr_txt(ofs_array_get(toks, a + 1)));
+                if (ofs_str_eq(dn, "ifndef")) { v = !v; }
+            }
+        }
+        // grupo novo: ativo se o pai e a condicao forem verdadeiros; "tomado" se
+        // o pai esta inativo (assim nenhum #elif/#else do grupo ativa)
+        forge act: stone = 0;
+        forge tk: stone = 0;
+        forge pst: stone = 0;
+        if (par) { pst = 1; }
+        if (par && v) { act = 1; tk = 1; }
+        if (!par) { tk = 1; }
+        cr_cpush(act, tk, pst);
+        return 0;
+    }
+    if (ofs_str_eq(dn, "elif")) {
+        if (_cr_cd == 0) { _cr_bad = true; _cr_err = "#elif sem #if em " + path; return 0; }
+        forge top = _cr_cd - 1;
+        forge tpar: stone = ofs_array_get(_cr_cpar, top);
+        forge ttk: stone = ofs_array_get(_cr_ctk, top);
+        if (tpar == 0 || ttk == 1) {
+            ofs_array_set(_cr_cact, top, 0);
+        } else {
+            forge ev = cr_if_value(toks, a + 1, b);
+            if (ev) {
+                ofs_array_set(_cr_cact, top, 1);
+                ofs_array_set(_cr_ctk, top, 1);
+            } else {
+                ofs_array_set(_cr_cact, top, 0);
+            }
+        }
+        return 0;
+    }
+    if (ofs_str_eq(dn, "else")) {
+        if (_cr_cd == 0) { _cr_bad = true; _cr_err = "#else sem #if em " + path; return 0; }
+        forge etop = _cr_cd - 1;
+        forge epar: stone = ofs_array_get(_cr_cpar, etop);
+        forge etk: stone = ofs_array_get(_cr_ctk, etop);
+        if (epar == 1 && etk == 0) { ofs_array_set(_cr_cact, etop, 1); } else { ofs_array_set(_cr_cact, etop, 0); }
+        ofs_array_set(_cr_ctk, etop, 1);
+        return 0;
+    }
+    if (ofs_str_eq(dn, "endif")) {
+        if (_cr_cd == 0) { _cr_bad = true; _cr_err = "#endif sem #if em " + path; return 0; }
+        _cr_cd--;
+        if (_cr_cd == base) { return 1; }
+        return 0;
+    }
+    if (!cr_emitting()) { return 0; }
+    if (ofs_str_eq(dn, "define")) {
+        cr_define(toks, a + 1, b);
+        return 0;
+    }
+    if (ofs_str_eq(dn, "undef")) {
+        if (a + 1 < b) { cr_undef(cr_txt(ofs_array_get(toks, a + 1))); }
+        return 0;
+    }
+    if (ofs_str_eq(dn, "include")) {
+        cr_include_dir(toks, a + 1, b, path, dir_idx, false);
+        return 0;
+    }
+    if (ofs_str_eq(dn, "include_next")) {
+        cr_include_dir(toks, a + 1, b, path, dir_idx, true);
+        return 0;
+    }
+    if (ofs_str_eq(dn, "pragma")) {
+        if (a + 1 < b && ofs_str_eq(cr_txt(ofs_array_get(toks, a + 1)), "once")) {
+            ofs_array_set(_cr_fonce, cr_fget(normalize_path(path)), 1);
+        }
+        return 0;
+    }
+    if (ofs_str_eq(dn, "error")) {
+        _cr_bad = true;
+        _cr_err = "#error em " + path;
+        return 0;
+    }
+    return 0;
+}
+
+// envia os tokens de codigo acumulados, ja expandidos, para a saida
+vein cr_flush() -> void {
+    if (ofs_array_len(_cr_seg) == 0) { return; }
+    forge ex = cr_expand(_cr_seg, []);
+    forge i = 0;
+    while (i < ofs_array_len(ex)) {
+        forge v: obsidian = ofs_array_get(ex, i);
+        ofs_array_push(_cr_out, v);
+        i++;
+    }
+    _cr_seg = [];
+}
+
+// processa uma lista de tokens de arquivo; devolve falso em erro duro
+vein cr_run(toks: Array<obsidian>, path: obsidian, dir_idx: stone) -> bool {
+    forge n = ofs_array_len(toks);
+    forge base = _cr_cd;
+    forge i = 0;
+    forge closes = 0;
+    forge close_line = -1;
+    forge last_line = -1;
+    forge first_guard: obsidian = "";
+    forge lines_seen = 0;
+    while (i < n) {
+        forge e = i;
+        while (e < n && !ofs_str_eq(ofs_array_get(toks, e), "L")) { e++; }
+        if (e > i) {
+            forge t0: obsidian = ofs_array_get(toks, i);
+            lines_seen++;
+            last_line = i;
+            if (ofs_str_eq(t0, "p#")) {
+                if (lines_seen == 1 && i + 2 < e && ofs_str_eq(cr_txt(ofs_array_get(toks, i + 1)), "ifndef")) {
+                    first_guard = cr_txt(ofs_array_get(toks, i + 2));
+                }
+                cr_flush();
+                forge r = cr_directive(toks, i + 1, e, path, dir_idx, base);
+                if (_cr_bad) { return false; }
+                if (r == 1) {
+                    closes++;
+                    close_line = i;
+                }
+            } else if (cr_emitting()) {
+                forge k = i;
+                while (k < e) {
+                    forge kv: obsidian = ofs_array_get(toks, k);
+                    ofs_array_push(_cr_seg, kv);
+                    k++;
+                }
+            }
+        }
+        i = e + 1;
+    }
+    cr_flush();
+    if (_cr_bad) { return false; }
+    if (_cr_cd != base) {
+        _cr_bad = true;
+        _cr_err = "#if sem #endif em " + path;
+        return false;
+    }
+    _cr_last_guard = "";
+    if (closes == 1 && close_line == last_line && ofs_str_len(first_guard) > 0) { _cr_last_guard = first_guard; }
+    return true;
+}
+
+// ── Leitor de declaracoes ────────────────────────────────────────────────
+vein cr_is_qual(w: obsidian) -> bool {
+    return ofs_str_eq(w, "const") || ofs_str_eq(w, "volatile") || ofs_str_eq(w, "restrict") ||
+        ofs_str_eq(w, "__restrict") || ofs_str_eq(w, "__restrict__") || ofs_str_eq(w, "__const") ||
+        ofs_str_eq(w, "__volatile__") || ofs_str_eq(w, "_Nonnull") || ofs_str_eq(w, "_Nullable") ||
+        ofs_str_eq(w, "_Null_unspecified") || ofs_str_eq(w, "_Noreturn") || ofs_str_eq(w, "_Atomic");
+}
+
+vein cr_is_storage(w: obsidian) -> bool {
+    return ofs_str_eq(w, "extern") || ofs_str_eq(w, "register") || ofs_str_eq(w, "auto") ||
+        ofs_str_eq(w, "_Thread_local") || ofs_str_eq(w, "__thread");
+}
+
+vein cr_is_inline(w: obsidian) -> bool {
+    return ofs_str_eq(w, "inline") || ofs_str_eq(w, "__inline") || ofs_str_eq(w, "__inline__");
+}
+
+vein cr_is_typekw(w: obsidian) -> bool {
+    return ofs_str_eq(w, "void") || ofs_str_eq(w, "char") || ofs_str_eq(w, "short") || ofs_str_eq(w, "int") ||
+        ofs_str_eq(w, "long") || ofs_str_eq(w, "float") || ofs_str_eq(w, "double") || ofs_str_eq(w, "signed") ||
+        ofs_str_eq(w, "unsigned") || ofs_str_eq(w, "_Bool") || ofs_str_eq(w, "__signed__") || ofs_str_eq(w, "_Complex") ||
+        ofs_str_eq(w, "struct") || ofs_str_eq(w, "union") || ofs_str_eq(w, "enum");
+}
+
+// tipos que o leitor nao mapeia (viram tipo vazio: a funcao e descartada)
+vein cr_is_builtin_named(w: obsidian) -> bool {
+    return ofs_str_eq(w, "__builtin_va_list") || ofs_str_eq(w, "_Float128") || ofs_str_eq(w, "__float128") ||
+        ofs_str_eq(w, "__int128") || ofs_str_eq(w, "__uint128_t") || ofs_str_eq(w, "_Float16") ||
+        ofs_str_eq(w, "__bf16") || ofs_str_eq(w, "_Float64x") || ofs_str_eq(w, "_Float32x");
+}
+
+vein cr_is_attr_kw(w: obsidian) -> bool {
+    return ofs_str_eq(w, "__attribute__") || ofs_str_eq(w, "__attribute") || ofs_str_eq(w, "__asm__") ||
+        ofs_str_eq(w, "__asm") || ofs_str_eq(w, "asm") || ofs_str_eq(w, "__declspec") ||
+        ofs_str_eq(w, "_Alignas") || ofs_str_eq(w, "__extension__") || ofs_str_eq(w, "_Alignof");
+}
+
+// pula um grupo (,( [ {) ate o fechamento correspondente; devolve o indice depois
+vein cr_skip_bal(i0: stone) -> stone {
+    forge t0: obsidian = cr_t(i0);
+    if (cr_opener(t0) != 1) { return i0 + 1; }
+    forge depth: stone = 0;
+    forge j = i0;
+    while (j < ofs_array_len(_cr_out)) {
+        forge t: obsidian = cr_t(j);
+        forge o = cr_opener(t);
+        if (o == 1) { depth++; }
+        else if (o == -1) {
+            depth--;
+            if (depth == 0) { return j + 1; }
+        }
+        j++;
+    }
+    return j;
+}
+
+// pula atributos, __asm__(...) e __extension__ que aparecerem agora
+vein cr_skip_attrs(i0: stone) -> stone {
+    forge i = i0;
+    forge go = true;
+    while (go) {
+        forge t: obsidian = cr_t(i);
+        if (cr_is_ident(t) && cr_is_attr_kw(cr_txt(t))) {
+            i++;
+            if (cr_is_open(cr_t(i))) { i = cr_skip_bal(i); }
+        } else {
+            go = false;
+        }
+    }
+    return i;
+}
+
+// descarta ate o ';' do mesmo nivel (recuperacao de erro e declaracoes ignoradas)
+vein cr_resync(i0: stone) -> stone {
+    forge depth: stone = 0;
+    forge j = i0;
+    while (j < ofs_array_len(_cr_out)) {
+        forge t: obsidian = cr_t(j);
+        forge o = cr_opener(t);
+        if (o == 1) { depth++; }
+        else if (o == -1) {
+            depth--;
+            if (depth < 0) { depth = 0; }
+        } else if (ofs_str_eq(t, "p;") && depth == 0) {
+            return j + 1;
+        }
+        j++;
+    }
+    return j;
+}
+
+// pula um inicializador (= ... ate ',' ou ';' do mesmo nivel)
+vein cr_skip_init(i0: stone) -> stone {
+    forge depth: stone = 0;
+    forge j = i0 + 1;
+    while (j < ofs_array_len(_cr_out)) {
+        forge t: obsidian = cr_t(j);
+        forge o = cr_opener(t);
+        if (o == 1) { depth++; }
+        else if (o == -1) {
+            if (depth == 0) { return j; }
+            depth--;
+        } else if ((ofs_str_eq(t, "p,") || ofs_str_eq(t, "p;")) && depth == 0) {
+            return j;
+        }
+        j++;
+    }
+    return j;
+}
+
+// indice do ')' correspondente ao nivel atual, depois dele
+vein cr_skip_to_close(i0: stone) -> stone {
+    forge depth: stone = 0;
+    forge j = i0;
+    while (j < ofs_array_len(_cr_out)) {
+        forge t: obsidian = cr_t(j);
+        forge o = cr_opener(t);
+        if (o == 1) { depth++; }
+        else if (o == -1) {
+            if (depth == 0) { return j + 1; }
+            depth--;
+        }
+        j++;
+    }
+    return j;
+}
+
+// nome de um tipo de enumerador: o valor e a expressao de 'a' ate ',' ou '}'
+vein cr_expr_end(a: stone) -> stone {
+    forge depth: stone = 0;
+    forge j = a;
+    while (j < ofs_array_len(_cr_out)) {
+        forge t: obsidian = cr_t(j);
+        forge o = cr_opener(t);
+        if (o == 1) { depth++; }
+        else if (o == -1) {
+            if (depth == 0) { return j; }
+            depth--;
+        } else if (ofs_str_eq(t, "p,") && depth == 0) {
+            return j;
+        }
+        j++;
+    }
+    return j;
+}
+
+vein cr_ev_put(name: obsidian, v: stone) -> void {
+    forge i = 0;
+    while (i < ofs_array_len(_cr_evn)) {
+        forge nm: obsidian = ofs_array_get(_cr_evn, i);
+        if (ofs_str_eq(nm, name)) {
+            ofs_array_set(_cr_evv, i, v);
+            return;
+        }
+        i++;
+    }
+    ofs_array_push(_cr_evn, name);
+    ofs_array_push(_cr_evv, v);
+}
+
+// { enumeradores } -> `const NOME: stone = V` (so no nivel do arquivo), como xg_enum
+vein cr_enum_body(i0: stone, top: bool) -> stone {
+    forge i = i0 + 1;
+    forge prev: stone = -1;
+    forge go = true;
+    while (go) {
+        i = cr_skip_attrs(i);
+        forge t: obsidian = cr_t(i);
+        if (ofs_str_len(t) == 0) { go = false; }
+        else if (ofs_str_eq(t, "p}")) { i++; go = false; }
+        else if (ofs_str_eq(t, "p,")) { i++; }
+        else if (cr_is_ident(t)) {
+            forge nm = cr_txt(t);
+            i++;
+            i = cr_skip_attrs(i);
+            forge has = false;
+            forge valid = true;
+            forge v: stone = prev + 1;
+            if (ofs_str_eq(cr_t(i), "p=")) {
+                has = true;
+                forge a = i + 1;
+                forge j = cr_expr_end(a);
+                forge lst = cr_slice(_cr_out, a, j);
+                v = cr_eval_list(lst, true);
+                valid = _cr_eok;
+                i = j;
+            }
+            if (valid && top && xg_is_name(nm) && !xg_seen(nm)) {
+                ofs_array_push(_cr_enl, "const " + nm + ": stone = " + ofs_stone_to_obsidian(v));
+                ofs_array_push(_xg_seen, nm);
+                _xg_enum++;
+            }
+            if (valid) {
+                prev = v;
+                cr_ev_put(nm, v);
+            }
+        } else {
+            i++;
+        }
+    }
+    return i;
+}
+
+// struct/union/enum: tag opcional e corpo opcional; em _cr_tg_qt o tipo
+vein cr_tag(i0: stone, top: bool) -> stone {
+    forge kw = cr_txt(cr_t(i0));
+    forge i = cr_skip_attrs(i0 + 1);
+    forge tag = "";
+    if (cr_is_ident(cr_t(i))) {
+        tag = cr_txt(cr_t(i));
+        i++;
+    }
+    i = cr_skip_attrs(i);
+    if (ofs_str_eq(cr_t(i), "p{")) {
+        if (ofs_str_eq(kw, "enum")) { i = cr_enum_body(i, top); }
+        else { i = cr_skip_bal(i); }
+    }
+    if (ofs_str_len(tag) == 0) { _cr_tg_qt = kw + " (anon)"; }
+    else { _cr_tg_qt = kw + " " + tag; }
+    return i;
+}
+
+// indice do typedef, ou -1
+vein cr_td_find(name: obsidian) -> stone {
+    forge h = cr_hash(name, _cr_tdsz);
+    forge guard: stone = 0;
+    while (guard < _cr_tdsz) {
+        forge v: stone = ofs_array_get(_cr_tdh, h);
+        if (v == 0) { return -1; }
+        forge idx: stone = v - 1;
+        forge nm: obsidian = ofs_array_get(_cr_tdn, idx);
+        if (ofs_str_eq(nm, name)) { return idx; }
+        h = (h + 1) % _cr_tdsz;
+        guard++;
+    }
+    return -1;
+}
+
+vein cr_td_put(name: obsidian, dq: obsidian) -> void {
+    forge idx = cr_td_find(name);
+    if (idx >= 0) {
+        ofs_array_set(_cr_tdd, idx, dq);
+        return;
+    }
+    idx = ofs_array_len(_cr_tdn);
+    ofs_array_push(_cr_tdn, name);
+    ofs_array_push(_cr_tdd, dq);
+    forge h = cr_hash(name, _cr_tdsz);
+    forge guard: stone = 0;
+    while (guard < _cr_tdsz) {
+        forge v: stone = ofs_array_get(_cr_tdh, h);
+        if (v == 0) {
+            ofs_array_set(_cr_tdh, h, idx + 1);
+            return;
+        }
+        h = (h + 1) % _cr_tdsz;
+        guard++;
+    }
+    _cr_bad = true;
+    _cr_err = "tabela de typedefs cheia";
+}
+
+// especificadores: tipo base (qt escrito, dq desugarizado) e classe de armazenamento
+vein cr_specs(i0: stone, top: bool) -> stone {
+    forge i = i0;
+    forge uns: stone = 0;
+    forge sig: stone = 0;
+    forge shrt: stone = 0;
+    forge lng: stone = 0;
+    forge intk: stone = 0;
+    forge chk: stone = 0;
+    forge dbl: stone = 0;
+    forge flt: stone = 0;
+    forge vdk: stone = 0;
+    forge bl: stone = 0;
+    forge td = false;
+    forge st = false;
+    forge inl = false;
+    forge named = false;
+    forge nqt: obsidian = "";
+    forge ndq: obsidian = "";
+    forge bad = false;
+    forge go = true;
+    while (go) {
+        i = cr_skip_attrs(i);
+        forge t: obsidian = cr_t(i);
+        if (!cr_is_ident(t)) {
+            go = false;
+        } else {
+            forge w: obsidian = cr_txt(t);
+            if (ofs_str_eq(w, "typedef")) { td = true; i++; }
+            else if (ofs_str_eq(w, "static")) { st = true; i++; }
+            else if (cr_is_storage(w)) { i++; }
+            else if (cr_is_inline(w)) { inl = true; i++; }
+            else if (cr_is_qual(w) || ofs_str_eq(w, "__extension__")) { i++; }
+            else if (ofs_str_eq(w, "unsigned")) { uns = 1; i++; }
+            else if (ofs_str_eq(w, "signed") || ofs_str_eq(w, "__signed__")) { sig = 1; i++; }
+            else if (ofs_str_eq(w, "short")) { shrt = 1; i++; }
+            else if (ofs_str_eq(w, "long")) { lng++; i++; }
+            else if (ofs_str_eq(w, "int")) { intk = 1; i++; }
+            else if (ofs_str_eq(w, "char")) { chk = 1; i++; }
+            else if (ofs_str_eq(w, "double")) { dbl = 1; i++; }
+            else if (ofs_str_eq(w, "float")) { flt = 1; i++; }
+            else if (ofs_str_eq(w, "void")) { vdk = 1; i++; }
+            else if (ofs_str_eq(w, "_Bool")) { bl = 1; i++; }
+            else if (ofs_str_eq(w, "struct") || ofs_str_eq(w, "union") || ofs_str_eq(w, "enum")) {
+                if (!named) {
+                    i = cr_tag(i, top);
+                    nqt = _cr_tg_qt;
+                    ndq = _cr_tg_qt;
+                    named = true;
+                } else {
+                    i++;
+                }
+            }
+            else if ((ofs_str_eq(w, "__typeof__") || ofs_str_eq(w, "typeof") || ofs_str_eq(w, "__typeof")) && !named) {
+                i = cr_skip_bal(i + 1);
+                bad = true;
+                named = true;
+            }
+            else if (!named && uns + sig + shrt + lng + intk + chk + dbl + flt + vdk + bl == 0 && cr_td_find(w) >= 0) {
+                forge tix = cr_td_find(w);
+                nqt = w;
+                ndq = ofs_array_get(_cr_tdd, tix);
+                named = true;
+                i++;
+            }
+            else if (!named && uns + sig + shrt + lng + intk + chk + dbl + flt + vdk + bl == 0 && cr_is_builtin_named(w)) {
+                nqt = w;
+                ndq = w;
+                // va_list do x86_64: array de uma struct (decai para ponteiro, como no clang)
+                // (no aarch64 o va_list e uma struct passada por valor: sem mapeamento, como no clang)
+                if (ofs_str_eq(w, "__builtin_va_list") && _cr_va_arr) { ndq = "struct __va_list_tag [1]"; }
+                named = true;
+                i++;
+            }
+            else if (!named && uns + sig + shrt + lng + intk + chk + dbl + flt + vdk + bl == 0 &&
+                     (cr_is_ident(cr_t(i + 1)) || ofs_str_eq(cr_t(i + 1), "p*"))) {
+                // identificador desconhecido no lugar do tipo (ex.: __builtin_va_list): tipo sem mapeamento
+                nqt = w;
+                ndq = w;
+                named = true;
+                i++;
+            }
+            else {
+                go = false;
+            }
+        }
+    }
+    forge kwc = uns + sig + shrt + lng + intk + chk + dbl + flt + vdk + bl;
+    forge qt: obsidian = "";
+    forge dq: obsidian = "";
+    if (bad) {
+        qt = "";
+        dq = "";
+    } else if (named) {
+        qt = nqt;
+        dq = ndq;
+    } else if (kwc > 0) {
+        if (vdk > 0) { qt = "void"; }
+        else if (bl > 0) { qt = "_Bool"; }
+        else if (flt > 0) { qt = "float"; }
+        else if (dbl > 0) { if (lng > 0) { qt = "long double"; } else { qt = "double"; } }
+        else if (chk > 0) {
+            if (uns > 0) { qt = "unsigned char"; }
+            else if (sig > 0) { qt = "signed char"; }
+            else { qt = "char"; }
+        }
+        else if (shrt > 0) { if (uns > 0) { qt = "unsigned short"; } else { qt = "short"; } }
+        else if (lng >= 2) { if (uns > 0) { qt = "unsigned long long"; } else { qt = "long long"; } }
+        else if (lng == 1) { if (uns > 0) { qt = "unsigned long"; } else { qt = "long"; } }
+        else { if (uns > 0) { qt = "unsigned int"; } else { qt = "int"; } }
+        dq = qt;
+    }
+    _cr_sp_qt = qt;
+    _cr_sp_dq = dq;
+    _cr_sp_td = td;
+    _cr_sp_st = st;
+    _cr_sp_in = inl;
+    _cr_sp_any = named || kwc > 0;
+    return i;
+}
+
+// declarador (nome, ponteiros, arrays, funcao e ponteiro para funcao); os
+// resultados vao para os _cr_dl_* (parametros pelo cr_params)
+vein cr_declarator(i0: stone, is_param: bool) -> stone {
+    forge i = cr_skip_attrs(i0);
+    forge stars: stone = 0;
+    forge go = true;
+    while (go) {
+        forge t: obsidian = cr_t(i);
+        if (ofs_str_eq(t, "p*")) {
+            stars++;
+            i = cr_skip_attrs(i + 1);
+        } else if (cr_is_ident(t) && cr_is_qual(cr_txt(t))) {
+            i = cr_skip_attrs(i + 1);
+        } else {
+            go = false;
+        }
+    }
+    forge name: obsidian = "";
+    forge cx = false;
+    forge innerfn = false;
+    forge t2: obsidian = cr_t(i);
+    if (cr_is_ident(t2) && !cr_is_typekw(cr_txt(t2))) {
+        name = cr_txt(t2);
+        i++;
+    } else if (cr_is_open(t2)) {
+        forge nx: obsidian = cr_t(i + 1);
+        forge inner = false;
+        if (ofs_str_eq(nx, "p*") || cr_is_open(nx) || ofs_str_eq(nx, "p^")) { inner = true; }
+        if (cr_is_ident(nx) && !is_param && !cr_is_typekw(cr_txt(nx)) && cr_td_find(cr_txt(nx)) < 0) { inner = true; }
+        if (cr_is_ident(nx) && is_param && cr_td_find(cr_txt(nx)) < 0 && !cr_is_typekw(cr_txt(nx)) && !cr_is_qual(cr_txt(nx))) { inner = false; }
+        if (inner) {
+            cx = true;
+            forge j = i + 1;
+            forge depth: stone = 1;
+            while (j < ofs_array_len(_cr_out) && depth > 0) {
+                forge u: obsidian = cr_t(j);
+                if (cr_is_open(u)) {
+                    if (depth == 1 && ofs_str_eq(u, "q(")) { innerfn = true; }
+                    if (depth == 1 && ofs_str_eq(u, "p(")) { innerfn = true; }
+                    depth++;
+                } else if (ofs_str_eq(u, "p)")) {
+                    depth--;
+                } else if (cr_is_ident(u) && depth == 1 && ofs_str_len(name) == 0 && !cr_is_qual(cr_txt(u))) {
+                    name = cr_txt(u);
+                }
+                j++;
+            }
+            i = j;
+        }
+    }
+    forge arr = false;
+    forge fn = false;
+    forge pt: obsidian = "";
+    forge pn: stone = 0;
+    forge pbad = false;
+    forge pvar = false;
+    forge pnp = false;
+    forge more = true;
+    while (more) {
+        i = cr_skip_attrs(i);
+        forge u2: obsidian = cr_t(i);
+        if (ofs_str_eq(u2, "p[")) {
+            arr = true;
+            i = cr_skip_bal(i);
+        } else if (cr_is_open(u2)) {
+            fn = true;
+            i = cr_params(i);
+            pt = _cr_dl_pt;
+            pn = _cr_dl_pn;
+            pbad = _cr_dl_pbad;
+            pvar = _cr_dl_pvar;
+            pnp = _cr_dl_pnoproto;
+            more = false;
+        } else {
+            more = false;
+        }
+    }
+    i = cr_skip_attrs(i);
+    _cr_dl_name = name;
+    _cr_dl_stars = stars;
+    _cr_dl_arr = arr;
+    _cr_dl_fn = fn;
+    _cr_dl_cx = cx;
+    _cr_dl_innerfn = innerfn;
+    _cr_dl_pt = pt;
+    _cr_dl_pn = pn;
+    _cr_dl_pbad = pbad;
+    _cr_dl_pvar = pvar;
+    _cr_dl_pnoproto = pnp;
+    return i;
+}
+
+// lista de parametros; i0 aponta para o '('. Resultado em _cr_dl_p*
+vein cr_params(i0: stone) -> stone {
+    forge i = i0 + 1;
+    forge text: obsidian = "";
+    forge count: stone = 0;
+    forge bad = false;
+    forge var = false;
+    forge noproto = false;
+    forge t0: obsidian = cr_t(i);
+    if (ofs_str_eq(t0, "p)")) {
+        noproto = true;
+        i++;
+    } else if (ofs_str_eq(t0, "ivoid") && ofs_str_eq(cr_t(i + 1), "p)")) {
+        i = i + 2;
+    } else {
+        forge go = true;
+        while (go) {
+            i = cr_skip_attrs(i);
+            forge tu: obsidian = cr_t(i);
+            if (ofs_str_eq(tu, "p...")) {
+                var = true;
+                i++;
+                if (ofs_str_eq(cr_t(i), "p)")) { i++; }
+                else { bad = true; i = cr_skip_to_close(i); }
+                go = false;
+            } else {
+                i = cr_specs(i, false);
+                forge bq: obsidian = _cr_sp_qt;
+                forge bd: obsidian = _cr_sp_dq;
+                i = cr_param_one(i, bq, bd);
+                forge pty: obsidian = _cr_pa_ty;
+                if (ofs_str_len(pty) == 0) { bad = true; }
+                if (count > 0) { text = text + ", "; }
+                text = text + "a" + ofs_stone_to_obsidian(count) + ": " + pty;
+                count++;
+                forge tc: obsidian = cr_t(i);
+                if (ofs_str_eq(tc, "p,")) {
+                    i++;
+                } else if (ofs_str_eq(tc, "p)")) {
+                    i++;
+                    go = false;
+                } else {
+                    bad = true;
+                    i = cr_skip_to_close(i);
+                    go = false;
+                }
+            }
+        }
+    }
+    _cr_dl_pt = text;
+    _cr_dl_pn = count;
+    _cr_dl_pbad = bad;
+    _cr_dl_pvar = var;
+    _cr_dl_pnoproto = noproto;
+    return i;
+}
+
+// um parametro: tipo OFS em _cr_pa_ty ("" se nao mapeia)
+vein cr_param_one(i0: stone, bq: obsidian, bd: obsidian) -> stone {
+    forge i = cr_declarator(i0, true);
+    forge stars = _cr_dl_stars;
+    forge arr = _cr_dl_arr;
+    forge fn = _cr_dl_fn;
+    forge cx = _cr_dl_cx;
+    forge qt: obsidian = bq;
+    forge k: stone = 0;
+    while (k < stars) {
+        qt = qt + " *";
+        k++;
+    }
+    // ponteiro para funcao (declarador entre parenteses, ou funcao que decai): `stone`, o
+    // endereco (como xm_param no clang)
+    if (cx || fn) {
+        _cr_pa_ty = "stone";
+        return i;
+    }
+    if (arr) { qt = qt + " *"; }
+    // como o clang: so um typedef puro (sem * nem []) vem desugarizado
+    forge dq: obsidian = qt;
+    if (stars == 0 && !arr) { dq = bd; }
+    // typedef de ponteiro para funcao (callback): o "(" esta no tipo desugarizado
+    if (ofs_str_contains(qt, "(") || ofs_str_contains(dq, "(")) {
+        _cr_pa_ty = "stone";
+        return i;
+    }
+    _cr_pa_ty = xm_map(qt, dq, false);
+    return i;
+}
+
+// uma declaracao (sem a lista de declaradores): registra typedef ou emite funcao
+vein cr_decl_one(i0: stone, bq: obsidian, bd: obsidian, td: bool, st: bool, inl: bool) -> stone {
+    forge i = cr_declarator(i0, false);
+    forge name = _cr_dl_name;
+    forge stars = _cr_dl_stars;
+    forge arr = _cr_dl_arr;
+    forge fn = _cr_dl_fn;
+    forge cx = _cr_dl_cx;
+    forge innerfn = _cr_dl_innerfn;
+    forge pt = _cr_dl_pt;
+    forge pn = _cr_dl_pn;
+    forge pbad = _cr_dl_pbad;
+    forge pvar = _cr_dl_pvar;
+    forge pnp = _cr_dl_pnoproto;
+    forge qt: obsidian = bq;
+    forge tdq: obsidian = bd;
+    forge k: stone = 0;
+    while (k < stars) {
+        qt = qt + " *";
+        tdq = tdq + " *";
+        k++;
+    }
+    // o tipo desugarizado de um typedef e o canonico (tdq); ao usar, so o typedef puro usa ele
+    forge dq: obsidian = qt;
+    if (stars == 0) { dq = bd; }
+    if (td) {
+        if (ofs_str_len(name) > 0) {
+            if (cx || fn) { tdq = tdq + " (*)"; }
+            else if (arr) { tdq = tdq + " *"; }
+            cr_td_put(name, tdq);
+        }
+        return i;
+    }
+    if (cx) {
+        if (innerfn && !st && ofs_str_len(name) > 0) { _cr_skip++; }
+        return i;
+    }
+    if (fn) {
+        if (st) { return i; }
+        // `()` sem prototipo: zero parametros, como o clang (ParmVarDecl ausente)
+        if (!xg_fn_name(name) || inl || pbad) {
+            _cr_skip++;
+            return i;
+        }
+        forge rt: obsidian = "void";
+        // o clang nao desugariza o tipo de retorno (so o parametro typedef puro): usa o escrito
+        if (ofs_str_contains(qt, "(")) { rt = ""; }
+        // bionic (android): o clang imprime o `size_t` de retorno como `unsigned long` (u64) em
+        // varias funcoes; no glibc o clang imprime `__size_t` (stone). So o bionic segue isso.
+        else if (_cr_bionic && stars == 0 && ofs_str_eq(bq, "size_t")) { rt = "u64"; }
+        else if (!(ofs_str_eq(bq, "void") && stars == 0)) { rt = xm_map(qt, qt, false); }
+        // typedef de typedef no retorno (Window = XID = unsigned long): o nome escrito nao mapeia,
+        // a forma desugarizada (bd, a mesma do parametro) mapeia
+        if (ofs_str_len(rt) == 0 && stars == 0) { rt = xm_map(bd, bd, false); }
+        if (ofs_str_len(rt) == 0) {
+            _cr_skip++;
+            return i;
+        }
+        if (pvar && variadic_c_fixed(name) != pn) {
+            _cr_skip++;
+            return i;
+        }
+        if (xg_seen(name)) { return i; }
+        ofs_array_push(_cr_fnl, "extern vein " + name + "(" + pt + ") -> " + rt);
+        ofs_array_push(_xg_seen, name);
+        _xg_fn_ok++;
+    }
+    return i;
+}
+
+// uma declaracao de nivel do arquivo; devolve o indice seguinte (sempre > i0)
+vein cr_top_decl(i0: stone) -> stone {
+    forge i = cr_specs(i0, true);
+    forge bq: obsidian = _cr_sp_qt;
+    forge bd: obsidian = _cr_sp_dq;
+    forge td = _cr_sp_td;
+    forge st = _cr_sp_st;
+    forge inl = _cr_sp_in;
+    forge any = _cr_sp_any;
+    if (!any) { return cr_resync(i0); }
+    if (ofs_str_eq(cr_t(i), "p;")) { return i + 1; }
+    forge go = true;
+    while (go) {
+        i = cr_decl_one(i, bq, bd, td, st, inl);
+        i = cr_skip_attrs(i);
+        forge t: obsidian = cr_t(i);
+        if (ofs_str_eq(t, "p{")) { return cr_skip_bal(i); }
+        if (ofs_str_eq(t, "p=")) {
+            i = cr_skip_init(i);
+            t = cr_t(i);
+        }
+        if (ofs_str_eq(t, "p,")) {
+            i++;
+        } else if (ofs_str_eq(t, "p;")) {
+            return i + 1;
+        } else {
+            return cr_resync(i);
+        }
+    }
+    return i;
+}
+
+vein cr_decls() -> void {
+    forge n = ofs_array_len(_cr_out);
+    forge i = 0;
+    while (i < n) {
+        forge t: obsidian = cr_t(i);
+        if (ofs_str_eq(t, "p;")) {
+            i++;
+            continue;
+        }
+        forge nx = cr_top_decl(i);
+        if (nx <= i) { nx = i + 1; }
+        i = nx;
+    }
+}
+
+// ── Montagem do texto do cache ───────────────────────────────────────────
+vein cr_reset(incdirs: Array<obsidian>) -> void {
+    _cr_err = "";
+    _cr_bad = false;
+    _cr_out = [];
+    _cr_seg = [];
+    _cr_incdirs = incdirs;
+    _cr_fdir = -1;
+    _cr_fnl = [];
+    _cr_enl = [];
+    _cr_skip = 0;
+    _cr_last_guard = "";
+    _cr_mname = [];
+    _cr_mkind = [];
+    _cr_mdef = [];
+    _cr_mps = [];
+    _cr_mpn = [];
+    _cr_mvar = [];
+    _cr_mbs = [];
+    _cr_mbn = [];
+    _cr_ppool = [];
+    _cr_bpool = [];
+    _cr_hslot = [];
+    forge hz = 0;
+    while (hz < _cr_hsz) { ofs_array_push(_cr_hslot, 0); hz++; }
+    _cr_fpath = [];
+    _cr_fonce = [];
+    _cr_fguard = [];
+    _cr_cd = 0;
+    _cr_cact = [];
+    _cr_ctk = [];
+    _cr_cpar = [];
+    _cr_tdn = [];
+    _cr_tdd = [];
+    _cr_tdh = [];
+    forge tz = 0;
+    while (tz < _cr_tdsz) { ofs_array_push(_cr_tdh, 0); tz++; }
+    _cr_evn = [];
+    _cr_evv = [];
+    _xg_seen = [];
+    _xg_enum = 0;
+    _xg_const = 0;
+    _xg_fn_ok = 0;
+}
+
+// predefinidos do alvo (linha por #define), na ordem do clang
+vein cr_predef_text() -> obsidian {
+    forge out: Array<obsidian> = [];
+    ofs_array_push(out, "#define _LP64 1");
+    ofs_array_push(out, "#define __ATOMIC_ACQUIRE 2");
+    ofs_array_push(out, "#define __ATOMIC_ACQ_REL 4");
+    ofs_array_push(out, "#define __ATOMIC_CONSUME 1");
+    ofs_array_push(out, "#define __ATOMIC_RELAXED 0");
+    ofs_array_push(out, "#define __ATOMIC_RELEASE 3");
+    ofs_array_push(out, "#define __ATOMIC_SEQ_CST 5");
+    ofs_array_push(out, "#define __BIGGEST_ALIGNMENT__ 16");
+    ofs_array_push(out, "#define __BITINT_MAXWIDTH__ 8388608");
+    ofs_array_push(out, "#define __BOOL_WIDTH__ 1");
+    ofs_array_push(out, "#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__");
+    ofs_array_push(out, "#define __CHAR16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __CHAR32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __CHAR_BIT__ 8");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_BOOL_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_CHAR16_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_CHAR32_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_CHAR_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_INT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_LLONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_LONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_POINTER_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_SHORT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_WCHAR_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CONSTANT_CFSTRINGS__ 1");
+    ofs_array_push(out, "#define __DBL_DECIMAL_DIG__ 17");
+    ofs_array_push(out, "#define __DBL_DENORM_MIN__ 4.9406564584124654e-324");
+    ofs_array_push(out, "#define __DBL_DIG__ 15");
+    ofs_array_push(out, "#define __DBL_EPSILON__ 2.2204460492503131e-16");
+    ofs_array_push(out, "#define __DBL_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __DBL_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __DBL_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __DBL_MANT_DIG__ 53");
+    ofs_array_push(out, "#define __DBL_MAX_10_EXP__ 308");
+    ofs_array_push(out, "#define __DBL_MAX_EXP__ 1024");
+    ofs_array_push(out, "#define __DBL_MAX__ 1.7976931348623157e+308");
+    ofs_array_push(out, "#define __DBL_MIN_10_EXP__ (-307)");
+    ofs_array_push(out, "#define __DBL_MIN_EXP__ (-1021)");
+    ofs_array_push(out, "#define __DBL_MIN__ 2.2250738585072014e-308");
+    ofs_array_push(out, "#define __DBL_NORM_MAX__ 1.7976931348623157e+308");
+    ofs_array_push(out, "#define __DECIMAL_DIG__ __LDBL_DECIMAL_DIG__");
+    ofs_array_push(out, "#define __ELF__ 1");
+    ofs_array_push(out, "#define __FINITE_MATH_ONLY__ 0");
+    ofs_array_push(out, "#define __FLOAT128__ 1");
+    ofs_array_push(out, "#define __FLT16_DECIMAL_DIG__ 5");
+    ofs_array_push(out, "#define __FLT16_DENORM_MIN__ 5.9604644775390625e-8F16");
+    ofs_array_push(out, "#define __FLT16_DIG__ 3");
+    ofs_array_push(out, "#define __FLT16_EPSILON__ 9.765625e-4F16");
+    ofs_array_push(out, "#define __FLT16_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __FLT16_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __FLT16_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __FLT16_MANT_DIG__ 11");
+    ofs_array_push(out, "#define __FLT16_MAX_10_EXP__ 4");
+    ofs_array_push(out, "#define __FLT16_MAX_EXP__ 16");
+    ofs_array_push(out, "#define __FLT16_MAX__ 6.5504e+4F16");
+    ofs_array_push(out, "#define __FLT16_MIN_10_EXP__ (-4)");
+    ofs_array_push(out, "#define __FLT16_MIN_EXP__ (-13)");
+    ofs_array_push(out, "#define __FLT16_MIN__ 6.103515625e-5F16");
+    ofs_array_push(out, "#define __FLT16_NORM_MAX__ 6.5504e+4F16");
+    ofs_array_push(out, "#define __FLT_DECIMAL_DIG__ 9");
+    ofs_array_push(out, "#define __FLT_DENORM_MIN__ 1.40129846e-45F");
+    ofs_array_push(out, "#define __FLT_DIG__ 6");
+    ofs_array_push(out, "#define __FLT_EPSILON__ 1.19209290e-7F");
+    ofs_array_push(out, "#define __FLT_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __FLT_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __FLT_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __FLT_MANT_DIG__ 24");
+    ofs_array_push(out, "#define __FLT_MAX_10_EXP__ 38");
+    ofs_array_push(out, "#define __FLT_MAX_EXP__ 128");
+    ofs_array_push(out, "#define __FLT_MAX__ 3.40282347e+38F");
+    ofs_array_push(out, "#define __FLT_MIN_10_EXP__ (-37)");
+    ofs_array_push(out, "#define __FLT_MIN_EXP__ (-125)");
+    ofs_array_push(out, "#define __FLT_MIN__ 1.17549435e-38F");
+    ofs_array_push(out, "#define __FLT_NORM_MAX__ 3.40282347e+38F");
+    ofs_array_push(out, "#define __FLT_RADIX__ 2");
+    ofs_array_push(out, "#define __FPCLASS_NEGINF 0x0004");
+    ofs_array_push(out, "#define __FPCLASS_NEGNORMAL 0x0008");
+    ofs_array_push(out, "#define __FPCLASS_NEGSUBNORMAL 0x0010");
+    ofs_array_push(out, "#define __FPCLASS_NEGZERO 0x0020");
+    ofs_array_push(out, "#define __FPCLASS_POSINF 0x0200");
+    ofs_array_push(out, "#define __FPCLASS_POSNORMAL 0x0100");
+    ofs_array_push(out, "#define __FPCLASS_POSSUBNORMAL 0x0080");
+    ofs_array_push(out, "#define __FPCLASS_POSZERO 0x0040");
+    ofs_array_push(out, "#define __FPCLASS_QNAN 0x0002");
+    ofs_array_push(out, "#define __FPCLASS_SNAN 0x0001");
+    ofs_array_push(out, "#define __FXSR__ 1");
+    ofs_array_push(out, "#define __GCC_ASM_FLAG_OUTPUTS__ 1");
+    ofs_array_push(out, "#define __GCC_ATOMIC_BOOL_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_CHAR_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_INT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_LLONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_LONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_POINTER_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_SHORT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1");
+    ofs_array_push(out, "#define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_CONSTRUCTIVE_SIZE 64");
+    ofs_array_push(out, "#define __GCC_DESTRUCTIVE_SIZE 64");
+    ofs_array_push(out, "#define __GCC_HAVE_DWARF2_CFI_ASM 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 1");
+    ofs_array_push(out, "#define __GNUC_MINOR__ 2");
+    ofs_array_push(out, "#define __GNUC_PATCHLEVEL__ 1");
+    ofs_array_push(out, "#define __GNUC_STDC_INLINE__ 1");
+    ofs_array_push(out, "#define __GNUC__ 4");
+    ofs_array_push(out, "#define __GXX_ABI_VERSION 1002");
+    ofs_array_push(out, "#define __INT16_C(c) c");
+    ofs_array_push(out, "#define __INT16_C_SUFFIX__ ");
+    ofs_array_push(out, "#define __INT16_FMTd__ \"hd\"");
+    ofs_array_push(out, "#define __INT16_FMTi__ \"hi\"");
+    ofs_array_push(out, "#define __INT16_MAX__ 32767");
+    ofs_array_push(out, "#define __INT16_TYPE__ short");
+    ofs_array_push(out, "#define __INT32_C(c) c");
+    ofs_array_push(out, "#define __INT32_C_SUFFIX__ ");
+    ofs_array_push(out, "#define __INT32_FMTd__ \"d\"");
+    ofs_array_push(out, "#define __INT32_FMTi__ \"i\"");
+    ofs_array_push(out, "#define __INT32_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT32_TYPE__ int");
+    ofs_array_push(out, "#define __INT64_C(c) c##L");
+    ofs_array_push(out, "#define __INT64_C_SUFFIX__ L");
+    ofs_array_push(out, "#define __INT64_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INT64_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INT64_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INT64_TYPE__ long int");
+    ofs_array_push(out, "#define __INT8_C(c) c");
+    ofs_array_push(out, "#define __INT8_C_SUFFIX__ ");
+    ofs_array_push(out, "#define __INT8_FMTd__ \"hhd\"");
+    ofs_array_push(out, "#define __INT8_FMTi__ \"hhi\"");
+    ofs_array_push(out, "#define __INT8_MAX__ 127");
+    ofs_array_push(out, "#define __INT8_TYPE__ signed char");
+    ofs_array_push(out, "#define __INTMAX_C(c) c##L");
+    ofs_array_push(out, "#define __INTMAX_C_SUFFIX__ L");
+    ofs_array_push(out, "#define __INTMAX_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INTMAX_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INTMAX_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INTMAX_TYPE__ long int");
+    ofs_array_push(out, "#define __INTMAX_WIDTH__ 64");
+    ofs_array_push(out, "#define __INTPTR_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INTPTR_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INTPTR_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INTPTR_TYPE__ long int");
+    ofs_array_push(out, "#define __INTPTR_WIDTH__ 64");
+    ofs_array_push(out, "#define __INT_FAST16_FMTd__ \"hd\"");
+    ofs_array_push(out, "#define __INT_FAST16_FMTi__ \"hi\"");
+    ofs_array_push(out, "#define __INT_FAST16_MAX__ 32767");
+    ofs_array_push(out, "#define __INT_FAST16_TYPE__ short");
+    ofs_array_push(out, "#define __INT_FAST16_WIDTH__ 16");
+    ofs_array_push(out, "#define __INT_FAST32_FMTd__ \"d\"");
+    ofs_array_push(out, "#define __INT_FAST32_FMTi__ \"i\"");
+    ofs_array_push(out, "#define __INT_FAST32_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT_FAST32_TYPE__ int");
+    ofs_array_push(out, "#define __INT_FAST32_WIDTH__ 32");
+    ofs_array_push(out, "#define __INT_FAST64_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INT_FAST64_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INT_FAST64_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INT_FAST64_TYPE__ long int");
+    ofs_array_push(out, "#define __INT_FAST64_WIDTH__ 64");
+    ofs_array_push(out, "#define __INT_FAST8_FMTd__ \"hhd\"");
+    ofs_array_push(out, "#define __INT_FAST8_FMTi__ \"hhi\"");
+    ofs_array_push(out, "#define __INT_FAST8_MAX__ 127");
+    ofs_array_push(out, "#define __INT_FAST8_TYPE__ signed char");
+    ofs_array_push(out, "#define __INT_FAST8_WIDTH__ 8");
+    ofs_array_push(out, "#define __INT_LEAST16_FMTd__ \"hd\"");
+    ofs_array_push(out, "#define __INT_LEAST16_FMTi__ \"hi\"");
+    ofs_array_push(out, "#define __INT_LEAST16_MAX__ 32767");
+    ofs_array_push(out, "#define __INT_LEAST16_TYPE__ short");
+    ofs_array_push(out, "#define __INT_LEAST16_WIDTH__ 16");
+    ofs_array_push(out, "#define __INT_LEAST32_FMTd__ \"d\"");
+    ofs_array_push(out, "#define __INT_LEAST32_FMTi__ \"i\"");
+    ofs_array_push(out, "#define __INT_LEAST32_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT_LEAST32_TYPE__ int");
+    ofs_array_push(out, "#define __INT_LEAST32_WIDTH__ 32");
+    ofs_array_push(out, "#define __INT_LEAST64_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INT_LEAST64_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INT_LEAST64_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INT_LEAST64_TYPE__ long int");
+    ofs_array_push(out, "#define __INT_LEAST64_WIDTH__ 64");
+    ofs_array_push(out, "#define __INT_LEAST8_FMTd__ \"hhd\"");
+    ofs_array_push(out, "#define __INT_LEAST8_FMTi__ \"hhi\"");
+    ofs_array_push(out, "#define __INT_LEAST8_MAX__ 127");
+    ofs_array_push(out, "#define __INT_LEAST8_TYPE__ signed char");
+    ofs_array_push(out, "#define __INT_LEAST8_WIDTH__ 8");
+    ofs_array_push(out, "#define __INT_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT_WIDTH__ 32");
+    ofs_array_push(out, "#define __LDBL_DECIMAL_DIG__ 21");
+    ofs_array_push(out, "#define __LDBL_DENORM_MIN__ 3.64519953188247460253e-4951L");
+    ofs_array_push(out, "#define __LDBL_DIG__ 18");
+    ofs_array_push(out, "#define __LDBL_EPSILON__ 1.08420217248550443401e-19L");
+    ofs_array_push(out, "#define __LDBL_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __LDBL_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __LDBL_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __LDBL_MANT_DIG__ 64");
+    ofs_array_push(out, "#define __LDBL_MAX_10_EXP__ 4932");
+    ofs_array_push(out, "#define __LDBL_MAX_EXP__ 16384");
+    ofs_array_push(out, "#define __LDBL_MAX__ 1.18973149535723176502e+4932L");
+    ofs_array_push(out, "#define __LDBL_MIN_10_EXP__ (-4931)");
+    ofs_array_push(out, "#define __LDBL_MIN_EXP__ (-16381)");
+    ofs_array_push(out, "#define __LDBL_MIN__ 3.36210314311209350626e-4932L");
+    ofs_array_push(out, "#define __LDBL_NORM_MAX__ 1.18973149535723176502e+4932L");
+    ofs_array_push(out, "#define __LITTLE_ENDIAN__ 1");
+    ofs_array_push(out, "#define __LLONG_WIDTH__ 64");
+    ofs_array_push(out, "#define __LONG_LONG_MAX__ 9223372036854775807LL");
+    ofs_array_push(out, "#define __LONG_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __LONG_WIDTH__ 64");
+    ofs_array_push(out, "#define __LP64__ 1");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_CLUSTR 5");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_DEVICE 1");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_SINGLE 4");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_SYSTEM 0");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_WRKGRP 2");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_WVFRNT 3");
+    ofs_array_push(out, "#define __MMX__ 1");
+    ofs_array_push(out, "#define __NO_INLINE__ 1");
+    ofs_array_push(out, "#define __NO_MATH_INLINES 1");
+    ofs_array_push(out, "#define __OBJC_BOOL_IS_BOOL 0");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_ALL_SVM_DEVICES 3");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_DEVICE 2");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_SUB_GROUP 4");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_WORK_GROUP 1");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_WORK_ITEM 0");
+    ofs_array_push(out, "#define __ORDER_BIG_ENDIAN__ 4321");
+    ofs_array_push(out, "#define __ORDER_LITTLE_ENDIAN__ 1234");
+    ofs_array_push(out, "#define __ORDER_PDP_ENDIAN__ 3412");
+    ofs_array_push(out, "#define __POINTER_WIDTH__ 64");
+    ofs_array_push(out, "#define __PRAGMA_REDEFINE_EXTNAME 1");
+    ofs_array_push(out, "#define __PTRDIFF_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __PTRDIFF_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __PTRDIFF_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __PTRDIFF_TYPE__ long int");
+    ofs_array_push(out, "#define __PTRDIFF_WIDTH__ 64");
+    ofs_array_push(out, "#define __REGISTER_PREFIX__ ");
+    ofs_array_push(out, "#define __SCHAR_MAX__ 127");
+    ofs_array_push(out, "#define __SEG_FS 1");
+    ofs_array_push(out, "#define __SEG_GS 1");
+    ofs_array_push(out, "#define __SHRT_MAX__ 32767");
+    ofs_array_push(out, "#define __SHRT_WIDTH__ 16");
+    ofs_array_push(out, "#define __SIG_ATOMIC_MAX__ 2147483647");
+    ofs_array_push(out, "#define __SIG_ATOMIC_WIDTH__ 32");
+    ofs_array_push(out, "#define __SIZEOF_DOUBLE__ 8");
+    ofs_array_push(out, "#define __SIZEOF_FLOAT128__ 16");
+    ofs_array_push(out, "#define __SIZEOF_FLOAT__ 4");
+    ofs_array_push(out, "#define __SIZEOF_INT128__ 16");
+    ofs_array_push(out, "#define __SIZEOF_INT__ 4");
+    ofs_array_push(out, "#define __SIZEOF_LONG_DOUBLE__ 16");
+    ofs_array_push(out, "#define __SIZEOF_LONG_LONG__ 8");
+    ofs_array_push(out, "#define __SIZEOF_LONG__ 8");
+    ofs_array_push(out, "#define __SIZEOF_POINTER__ 8");
+    ofs_array_push(out, "#define __SIZEOF_PTRDIFF_T__ 8");
+    ofs_array_push(out, "#define __SIZEOF_SHORT__ 2");
+    ofs_array_push(out, "#define __SIZEOF_SIZE_T__ 8");
+    ofs_array_push(out, "#define __SIZEOF_WCHAR_T__ 4");
+    ofs_array_push(out, "#define __SIZEOF_WINT_T__ 4");
+    ofs_array_push(out, "#define __SIZE_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __SIZE_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __SIZE_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __SIZE_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __SIZE_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __SIZE_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __SIZE_WIDTH__ 64");
+    ofs_array_push(out, "#define __SSE2_MATH__ 1");
+    ofs_array_push(out, "#define __SSE2__ 1");
+    ofs_array_push(out, "#define __SSE_MATH__ 1");
+    ofs_array_push(out, "#define __SSE__ 1");
+    ofs_array_push(out, "#define __STDC_EMBED_EMPTY__ 2");
+    ofs_array_push(out, "#define __STDC_EMBED_FOUND__ 1");
+    ofs_array_push(out, "#define __STDC_EMBED_NOT_FOUND__ 0");
+    ofs_array_push(out, "#define __STDC_HOSTED__ 1");
+    ofs_array_push(out, "#define __STDC_UTF_16__ 1");
+    ofs_array_push(out, "#define __STDC_UTF_32__ 1");
+    ofs_array_push(out, "#define __STDC_VERSION__ 201710L");
+    ofs_array_push(out, "#define __STDC__ 1");
+    ofs_array_push(out, "#define __UINT16_C(c) c");
+    ofs_array_push(out, "#define __UINT16_C_SUFFIX__ ");
+    ofs_array_push(out, "#define __UINT16_FMTX__ \"hX\"");
+    ofs_array_push(out, "#define __UINT16_FMTo__ \"ho\"");
+    ofs_array_push(out, "#define __UINT16_FMTu__ \"hu\"");
+    ofs_array_push(out, "#define __UINT16_FMTx__ \"hx\"");
+    ofs_array_push(out, "#define __UINT16_MAX__ 65535");
+    ofs_array_push(out, "#define __UINT16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __UINT32_C(c) c##U");
+    ofs_array_push(out, "#define __UINT32_C_SUFFIX__ U");
+    ofs_array_push(out, "#define __UINT32_FMTX__ \"X\"");
+    ofs_array_push(out, "#define __UINT32_FMTo__ \"o\"");
+    ofs_array_push(out, "#define __UINT32_FMTu__ \"u\"");
+    ofs_array_push(out, "#define __UINT32_FMTx__ \"x\"");
+    ofs_array_push(out, "#define __UINT32_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __UINT32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __UINT64_C(c) c##UL");
+    ofs_array_push(out, "#define __UINT64_C_SUFFIX__ UL");
+    ofs_array_push(out, "#define __UINT64_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINT64_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINT64_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINT64_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINT64_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINT64_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINT8_C(c) c");
+    ofs_array_push(out, "#define __UINT8_C_SUFFIX__ ");
+    ofs_array_push(out, "#define __UINT8_FMTX__ \"hhX\"");
+    ofs_array_push(out, "#define __UINT8_FMTo__ \"hho\"");
+    ofs_array_push(out, "#define __UINT8_FMTu__ \"hhu\"");
+    ofs_array_push(out, "#define __UINT8_FMTx__ \"hhx\"");
+    ofs_array_push(out, "#define __UINT8_MAX__ 255");
+    ofs_array_push(out, "#define __UINT8_TYPE__ unsigned char");
+    ofs_array_push(out, "#define __UINTMAX_C(c) c##UL");
+    ofs_array_push(out, "#define __UINTMAX_C_SUFFIX__ UL");
+    ofs_array_push(out, "#define __UINTMAX_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINTMAX_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINTMAX_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINTMAX_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINTMAX_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINTMAX_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINTMAX_WIDTH__ 64");
+    ofs_array_push(out, "#define __UINTPTR_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINTPTR_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINTPTR_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINTPTR_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINTPTR_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINTPTR_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINTPTR_WIDTH__ 64");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTX__ \"hX\"");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTo__ \"ho\"");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTu__ \"hu\"");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTx__ \"hx\"");
+    ofs_array_push(out, "#define __UINT_FAST16_MAX__ 65535");
+    ofs_array_push(out, "#define __UINT_FAST16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTX__ \"X\"");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTo__ \"o\"");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTu__ \"u\"");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTx__ \"x\"");
+    ofs_array_push(out, "#define __UINT_FAST32_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __UINT_FAST32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINT_FAST64_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINT_FAST64_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTX__ \"hhX\"");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTo__ \"hho\"");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTu__ \"hhu\"");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTx__ \"hhx\"");
+    ofs_array_push(out, "#define __UINT_FAST8_MAX__ 255");
+    ofs_array_push(out, "#define __UINT_FAST8_TYPE__ unsigned char");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTX__ \"hX\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTo__ \"ho\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTu__ \"hu\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTx__ \"hx\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_MAX__ 65535");
+    ofs_array_push(out, "#define __UINT_LEAST16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTX__ \"X\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTo__ \"o\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTu__ \"u\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTx__ \"x\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __UINT_LEAST32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINT_LEAST64_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTX__ \"hhX\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTo__ \"hho\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTu__ \"hhu\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTx__ \"hhx\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_MAX__ 255");
+    ofs_array_push(out, "#define __UINT_LEAST8_TYPE__ unsigned char");
+    ofs_array_push(out, "#define __USER_LABEL_PREFIX__ ");
+    ofs_array_push(out, "#define __VERSION__ \"Clang 22.1.8 (Fedora 22.1.8-4.fc44)\"");
+    ofs_array_push(out, "#define __WCHAR_MAX__ 2147483647");
+    ofs_array_push(out, "#define __WCHAR_TYPE__ int");
+    ofs_array_push(out, "#define __WCHAR_WIDTH__ 32");
+    ofs_array_push(out, "#define __WINT_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __WINT_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __WINT_UNSIGNED__ 1");
+    ofs_array_push(out, "#define __WINT_WIDTH__ 32");
+    ofs_array_push(out, "#define __amd64 1");
+    ofs_array_push(out, "#define __amd64__ 1");
+    ofs_array_push(out, "#define __clang__ 1");
+    ofs_array_push(out, "#define __clang_literal_encoding__ \"UTF-8\"");
+    ofs_array_push(out, "#define __clang_major__ 22");
+    ofs_array_push(out, "#define __clang_minor__ 1");
+    ofs_array_push(out, "#define __clang_patchlevel__ 8");
+    ofs_array_push(out, "#define __clang_version__ \"22.1.8 (Fedora 22.1.8-4.fc44)\"");
+    ofs_array_push(out, "#define __clang_wide_literal_encoding__ \"UTF-32\"");
+    ofs_array_push(out, "#define __code_model_small__ 1");
+    ofs_array_push(out, "#define __gnu_linux__ 1");
+    ofs_array_push(out, "#define __k8 1");
+    ofs_array_push(out, "#define __k8__ 1");
+    ofs_array_push(out, "#define __linux 1");
+    ofs_array_push(out, "#define __linux__ 1");
+    ofs_array_push(out, "#define __llvm__ 1");
+    ofs_array_push(out, "#define __seg_fs __attribute__((address_space(257)))");
+    ofs_array_push(out, "#define __seg_gs __attribute__((address_space(256)))");
+    ofs_array_push(out, "#define __tune_k8__ 1");
+    ofs_array_push(out, "#define __unix 1");
+    ofs_array_push(out, "#define __unix__ 1");
+    ofs_array_push(out, "#define __x86_64 1");
+    ofs_array_push(out, "#define __x86_64__ 1");
+    ofs_array_push(out, "#define linux 1");
+    ofs_array_push(out, "#define unix 1");
+    return cr_join_lines(out);
+}
+
+// predefinidos do aarch64 (dump do clang 22, glibc; o linux-aarch64 usa so este)
+// char sem sinal (AAPCS64, nos dois); no android (bionic): __BIONIC__, __ANDROID_API__ 26, o NDK 29 (clang 21).
+vein cr_predef_aarch64(android: bool) -> obsidian {
+    forge out: Array<obsidian> = [];
+    ofs_array_push(out, "#define _LP64 1");
+    ofs_array_push(out, "#define __AARCH64EL__ 1");
+    ofs_array_push(out, "#define __AARCH64_CMODEL_SMALL__ 1");
+    ofs_array_push(out, "#define __ARM_64BIT_STATE 1");
+    ofs_array_push(out, "#define __ARM_ACLE 202420");
+    ofs_array_push(out, "#define __ARM_ACLE_VERSION(year,quarter,patch) (100 * (year) + 10 * (quarter) + (patch))");
+    ofs_array_push(out, "#define __ARM_ALIGN_MAX_STACK_PWR 4");
+    ofs_array_push(out, "#define __ARM_ARCH 8");
+    ofs_array_push(out, "#define __ARM_ARCH_ISA_A64 1");
+    ofs_array_push(out, "#define __ARM_ARCH_PROFILE 'A'");
+    ofs_array_push(out, "#define __ARM_FEATURE_CLZ 1");
+    ofs_array_push(out, "#define __ARM_FEATURE_DIRECTED_ROUNDING 1");
+    ofs_array_push(out, "#define __ARM_FEATURE_DIV 1");
+    ofs_array_push(out, "#define __ARM_FEATURE_FMA 1");
+    ofs_array_push(out, "#define __ARM_FEATURE_IDIV 1");
+    ofs_array_push(out, "#define __ARM_FEATURE_LDREX 0xF");
+    ofs_array_push(out, "#define __ARM_FEATURE_NUMERIC_MAXMIN 1");
+    ofs_array_push(out, "#define __ARM_FEATURE_UNALIGNED 1");
+    ofs_array_push(out, "#define __ARM_FP 0xE");
+    ofs_array_push(out, "#define __ARM_FP16_ARGS 1");
+    ofs_array_push(out, "#define __ARM_FP16_FORMAT_IEEE 1");
+    ofs_array_push(out, "#define __ARM_NEON 1");
+    ofs_array_push(out, "#define __ARM_NEON_FP 0xE");
+    ofs_array_push(out, "#define __ARM_NEON_SVE_BRIDGE 1");
+    ofs_array_push(out, "#define __ARM_PCS_AAPCS64 1");
+    ofs_array_push(out, "#define __ARM_PREFETCH_RANGE 1");
+    ofs_array_push(out, "#define __ARM_SIZEOF_MINIMAL_ENUM 4");
+    ofs_array_push(out, "#define __ARM_SIZEOF_WCHAR_T 4");
+    ofs_array_push(out, "#define __ARM_STATE_ZA 1");
+    ofs_array_push(out, "#define __ARM_STATE_ZT0 1");
+    ofs_array_push(out, "#define __ATOMIC_ACQUIRE 2");
+    ofs_array_push(out, "#define __ATOMIC_ACQ_REL 4");
+    ofs_array_push(out, "#define __ATOMIC_CONSUME 1");
+    ofs_array_push(out, "#define __ATOMIC_RELAXED 0");
+    ofs_array_push(out, "#define __ATOMIC_RELEASE 3");
+    ofs_array_push(out, "#define __ATOMIC_SEQ_CST 5");
+    ofs_array_push(out, "#define __BIGGEST_ALIGNMENT__ 16");
+    ofs_array_push(out, "#define __BITINT_MAXWIDTH__ 128");
+    ofs_array_push(out, "#define __BOOL_WIDTH__ 1");
+    ofs_array_push(out, "#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__");
+    ofs_array_push(out, "#define __CHAR16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __CHAR32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __CHAR_BIT__ 8");
+    ofs_array_push(out, "#define __CHAR_UNSIGNED__ 1");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_BOOL_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_CHAR16_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_CHAR32_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_CHAR_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_INT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_LLONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_LONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_POINTER_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_SHORT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CLANG_ATOMIC_WCHAR_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __CONSTANT_CFSTRINGS__ 1");
+    ofs_array_push(out, "#define __DBL_DECIMAL_DIG__ 17");
+    ofs_array_push(out, "#define __DBL_DENORM_MIN__ 4.9406564584124654e-324");
+    ofs_array_push(out, "#define __DBL_DIG__ 15");
+    ofs_array_push(out, "#define __DBL_EPSILON__ 2.2204460492503131e-16");
+    ofs_array_push(out, "#define __DBL_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __DBL_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __DBL_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __DBL_MANT_DIG__ 53");
+    ofs_array_push(out, "#define __DBL_MAX_10_EXP__ 308");
+    ofs_array_push(out, "#define __DBL_MAX_EXP__ 1024");
+    ofs_array_push(out, "#define __DBL_MAX__ 1.7976931348623157e+308");
+    ofs_array_push(out, "#define __DBL_MIN_10_EXP__ (-307)");
+    ofs_array_push(out, "#define __DBL_MIN_EXP__ (-1021)");
+    ofs_array_push(out, "#define __DBL_MIN__ 2.2250738585072014e-308");
+    ofs_array_push(out, "#define __DBL_NORM_MAX__ 1.7976931348623157e+308");
+    ofs_array_push(out, "#define __DECIMAL_DIG__ __LDBL_DECIMAL_DIG__");
+    ofs_array_push(out, "#define __ELF__ 1");
+    ofs_array_push(out, "#define __FINITE_MATH_ONLY__ 0");
+    ofs_array_push(out, "#define __FLT16_DECIMAL_DIG__ 5");
+    ofs_array_push(out, "#define __FLT16_DENORM_MIN__ 5.9604644775390625e-8F16");
+    ofs_array_push(out, "#define __FLT16_DIG__ 3");
+    ofs_array_push(out, "#define __FLT16_EPSILON__ 9.765625e-4F16");
+    ofs_array_push(out, "#define __FLT16_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __FLT16_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __FLT16_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __FLT16_MANT_DIG__ 11");
+    ofs_array_push(out, "#define __FLT16_MAX_10_EXP__ 4");
+    ofs_array_push(out, "#define __FLT16_MAX_EXP__ 16");
+    ofs_array_push(out, "#define __FLT16_MAX__ 6.5504e+4F16");
+    ofs_array_push(out, "#define __FLT16_MIN_10_EXP__ (-4)");
+    ofs_array_push(out, "#define __FLT16_MIN_EXP__ (-13)");
+    ofs_array_push(out, "#define __FLT16_MIN__ 6.103515625e-5F16");
+    ofs_array_push(out, "#define __FLT16_NORM_MAX__ 6.5504e+4F16");
+    ofs_array_push(out, "#define __FLT_DECIMAL_DIG__ 9");
+    ofs_array_push(out, "#define __FLT_DENORM_MIN__ 1.40129846e-45F");
+    ofs_array_push(out, "#define __FLT_DIG__ 6");
+    ofs_array_push(out, "#define __FLT_EPSILON__ 1.19209290e-7F");
+    ofs_array_push(out, "#define __FLT_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __FLT_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __FLT_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __FLT_MANT_DIG__ 24");
+    ofs_array_push(out, "#define __FLT_MAX_10_EXP__ 38");
+    ofs_array_push(out, "#define __FLT_MAX_EXP__ 128");
+    ofs_array_push(out, "#define __FLT_MAX__ 3.40282347e+38F");
+    ofs_array_push(out, "#define __FLT_MIN_10_EXP__ (-37)");
+    ofs_array_push(out, "#define __FLT_MIN_EXP__ (-125)");
+    ofs_array_push(out, "#define __FLT_MIN__ 1.17549435e-38F");
+    ofs_array_push(out, "#define __FLT_NORM_MAX__ 3.40282347e+38F");
+    ofs_array_push(out, "#define __FLT_RADIX__ 2");
+    ofs_array_push(out, "#define __FPCLASS_NEGINF 0x0004");
+    ofs_array_push(out, "#define __FPCLASS_NEGNORMAL 0x0008");
+    ofs_array_push(out, "#define __FPCLASS_NEGSUBNORMAL 0x0010");
+    ofs_array_push(out, "#define __FPCLASS_NEGZERO 0x0020");
+    ofs_array_push(out, "#define __FPCLASS_POSINF 0x0200");
+    ofs_array_push(out, "#define __FPCLASS_POSNORMAL 0x0100");
+    ofs_array_push(out, "#define __FPCLASS_POSSUBNORMAL 0x0080");
+    ofs_array_push(out, "#define __FPCLASS_POSZERO 0x0040");
+    ofs_array_push(out, "#define __FPCLASS_QNAN 0x0002");
+    ofs_array_push(out, "#define __FPCLASS_SNAN 0x0001");
+    ofs_array_push(out, "#define __FP_FAST_FMA 1");
+    ofs_array_push(out, "#define __FP_FAST_FMAF 1");
+    ofs_array_push(out, "#define __FUNCTION_MULTI_VERSIONING_SUPPORT_LEVEL 202430");
+    ofs_array_push(out, "#define __GCC_ASM_FLAG_OUTPUTS__ 1");
+    ofs_array_push(out, "#define __GCC_ATOMIC_BOOL_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_CHAR_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_INT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_LLONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_LONG_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_POINTER_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_SHORT_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1");
+    ofs_array_push(out, "#define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2");
+    ofs_array_push(out, "#define __GCC_CONSTRUCTIVE_SIZE 64");
+    ofs_array_push(out, "#define __GCC_DESTRUCTIVE_SIZE 256");
+    ofs_array_push(out, "#define __GCC_HAVE_DWARF2_CFI_ASM 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_16 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1");
+    ofs_array_push(out, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 1");
+    ofs_array_push(out, "#define __GNUC_MINOR__ 2");
+    ofs_array_push(out, "#define __GNUC_PATCHLEVEL__ 1");
+    ofs_array_push(out, "#define __GNUC_STDC_INLINE__ 1");
+    ofs_array_push(out, "#define __GNUC__ 4");
+    ofs_array_push(out, "#define __GXX_ABI_VERSION 1002");
+    ofs_array_push(out, "#define __INT16_C(c) c");
+    ofs_array_push(out, "#define __INT16_C_SUFFIX__");
+    ofs_array_push(out, "#define __INT16_FMTd__ \"hd\"");
+    ofs_array_push(out, "#define __INT16_FMTi__ \"hi\"");
+    ofs_array_push(out, "#define __INT16_MAX__ 32767");
+    ofs_array_push(out, "#define __INT16_TYPE__ short");
+    ofs_array_push(out, "#define __INT32_C(c) c");
+    ofs_array_push(out, "#define __INT32_C_SUFFIX__");
+    ofs_array_push(out, "#define __INT32_FMTd__ \"d\"");
+    ofs_array_push(out, "#define __INT32_FMTi__ \"i\"");
+    ofs_array_push(out, "#define __INT32_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT32_TYPE__ int");
+    ofs_array_push(out, "#define __INT64_C(c) c##L");
+    ofs_array_push(out, "#define __INT64_C_SUFFIX__ L");
+    ofs_array_push(out, "#define __INT64_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INT64_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INT64_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INT64_TYPE__ long int");
+    ofs_array_push(out, "#define __INT8_C(c) c");
+    ofs_array_push(out, "#define __INT8_C_SUFFIX__");
+    ofs_array_push(out, "#define __INT8_FMTd__ \"hhd\"");
+    ofs_array_push(out, "#define __INT8_FMTi__ \"hhi\"");
+    ofs_array_push(out, "#define __INT8_MAX__ 127");
+    ofs_array_push(out, "#define __INT8_TYPE__ signed char");
+    ofs_array_push(out, "#define __INTMAX_C(c) c##L");
+    ofs_array_push(out, "#define __INTMAX_C_SUFFIX__ L");
+    ofs_array_push(out, "#define __INTMAX_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INTMAX_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INTMAX_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INTMAX_TYPE__ long int");
+    ofs_array_push(out, "#define __INTMAX_WIDTH__ 64");
+    ofs_array_push(out, "#define __INTPTR_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INTPTR_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INTPTR_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INTPTR_TYPE__ long int");
+    ofs_array_push(out, "#define __INTPTR_WIDTH__ 64");
+    ofs_array_push(out, "#define __INT_FAST16_FMTd__ \"hd\"");
+    ofs_array_push(out, "#define __INT_FAST16_FMTi__ \"hi\"");
+    ofs_array_push(out, "#define __INT_FAST16_MAX__ 32767");
+    ofs_array_push(out, "#define __INT_FAST16_TYPE__ short");
+    ofs_array_push(out, "#define __INT_FAST16_WIDTH__ 16");
+    ofs_array_push(out, "#define __INT_FAST32_FMTd__ \"d\"");
+    ofs_array_push(out, "#define __INT_FAST32_FMTi__ \"i\"");
+    ofs_array_push(out, "#define __INT_FAST32_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT_FAST32_TYPE__ int");
+    ofs_array_push(out, "#define __INT_FAST32_WIDTH__ 32");
+    ofs_array_push(out, "#define __INT_FAST64_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INT_FAST64_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INT_FAST64_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INT_FAST64_TYPE__ long int");
+    ofs_array_push(out, "#define __INT_FAST64_WIDTH__ 64");
+    ofs_array_push(out, "#define __INT_FAST8_FMTd__ \"hhd\"");
+    ofs_array_push(out, "#define __INT_FAST8_FMTi__ \"hhi\"");
+    ofs_array_push(out, "#define __INT_FAST8_MAX__ 127");
+    ofs_array_push(out, "#define __INT_FAST8_TYPE__ signed char");
+    ofs_array_push(out, "#define __INT_FAST8_WIDTH__ 8");
+    ofs_array_push(out, "#define __INT_LEAST16_FMTd__ \"hd\"");
+    ofs_array_push(out, "#define __INT_LEAST16_FMTi__ \"hi\"");
+    ofs_array_push(out, "#define __INT_LEAST16_MAX__ 32767");
+    ofs_array_push(out, "#define __INT_LEAST16_TYPE__ short");
+    ofs_array_push(out, "#define __INT_LEAST16_WIDTH__ 16");
+    ofs_array_push(out, "#define __INT_LEAST32_FMTd__ \"d\"");
+    ofs_array_push(out, "#define __INT_LEAST32_FMTi__ \"i\"");
+    ofs_array_push(out, "#define __INT_LEAST32_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT_LEAST32_TYPE__ int");
+    ofs_array_push(out, "#define __INT_LEAST32_WIDTH__ 32");
+    ofs_array_push(out, "#define __INT_LEAST64_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __INT_LEAST64_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __INT_LEAST64_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __INT_LEAST64_TYPE__ long int");
+    ofs_array_push(out, "#define __INT_LEAST64_WIDTH__ 64");
+    ofs_array_push(out, "#define __INT_LEAST8_FMTd__ \"hhd\"");
+    ofs_array_push(out, "#define __INT_LEAST8_FMTi__ \"hhi\"");
+    ofs_array_push(out, "#define __INT_LEAST8_MAX__ 127");
+    ofs_array_push(out, "#define __INT_LEAST8_TYPE__ signed char");
+    ofs_array_push(out, "#define __INT_LEAST8_WIDTH__ 8");
+    ofs_array_push(out, "#define __INT_MAX__ 2147483647");
+    ofs_array_push(out, "#define __INT_WIDTH__ 32");
+    ofs_array_push(out, "#define __LDBL_DECIMAL_DIG__ 36");
+    ofs_array_push(out, "#define __LDBL_DENORM_MIN__ 6.47517511943802511092443895822764655e-4966L");
+    ofs_array_push(out, "#define __LDBL_DIG__ 33");
+    ofs_array_push(out, "#define __LDBL_EPSILON__ 1.92592994438723585305597794258492732e-34L");
+    ofs_array_push(out, "#define __LDBL_HAS_DENORM__ 1");
+    ofs_array_push(out, "#define __LDBL_HAS_INFINITY__ 1");
+    ofs_array_push(out, "#define __LDBL_HAS_QUIET_NAN__ 1");
+    ofs_array_push(out, "#define __LDBL_MANT_DIG__ 113");
+    ofs_array_push(out, "#define __LDBL_MAX_10_EXP__ 4932");
+    ofs_array_push(out, "#define __LDBL_MAX_EXP__ 16384");
+    ofs_array_push(out, "#define __LDBL_MAX__ 1.18973149535723176508575932662800702e+4932L");
+    ofs_array_push(out, "#define __LDBL_MIN_10_EXP__ (-4931)");
+    ofs_array_push(out, "#define __LDBL_MIN_EXP__ (-16381)");
+    ofs_array_push(out, "#define __LDBL_MIN__ 3.36210314311209350626267781732175260e-4932L");
+    ofs_array_push(out, "#define __LDBL_NORM_MAX__ 1.18973149535723176508575932662800702e+4932L");
+    ofs_array_push(out, "#define __LITTLE_ENDIAN__ 1");
+    ofs_array_push(out, "#define __LLONG_WIDTH__ 64");
+    ofs_array_push(out, "#define __LONG_LONG_MAX__ 9223372036854775807LL");
+    ofs_array_push(out, "#define __LONG_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __LONG_WIDTH__ 64");
+    ofs_array_push(out, "#define __LP64__ 1");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_CLUSTR 5");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_DEVICE 1");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_SINGLE 4");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_SYSTEM 0");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_WRKGRP 2");
+    ofs_array_push(out, "#define __MEMORY_SCOPE_WVFRNT 3");
+    ofs_array_push(out, "#define __NO_INLINE__ 1");
+    ofs_array_push(out, "#define __OBJC_BOOL_IS_BOOL 0");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_ALL_SVM_DEVICES 3");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_DEVICE 2");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_SUB_GROUP 4");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_WORK_GROUP 1");
+    ofs_array_push(out, "#define __OPENCL_MEMORY_SCOPE_WORK_ITEM 0");
+    ofs_array_push(out, "#define __ORDER_BIG_ENDIAN__ 4321");
+    ofs_array_push(out, "#define __ORDER_LITTLE_ENDIAN__ 1234");
+    ofs_array_push(out, "#define __ORDER_PDP_ENDIAN__ 3412");
+    ofs_array_push(out, "#define __POINTER_WIDTH__ 64");
+    ofs_array_push(out, "#define __PRAGMA_REDEFINE_EXTNAME 1");
+    ofs_array_push(out, "#define __PTRDIFF_FMTd__ \"ld\"");
+    ofs_array_push(out, "#define __PTRDIFF_FMTi__ \"li\"");
+    ofs_array_push(out, "#define __PTRDIFF_MAX__ 9223372036854775807L");
+    ofs_array_push(out, "#define __PTRDIFF_TYPE__ long int");
+    ofs_array_push(out, "#define __PTRDIFF_WIDTH__ 64");
+    ofs_array_push(out, "#define __SCHAR_MAX__ 127");
+    ofs_array_push(out, "#define __SHRT_MAX__ 32767");
+    ofs_array_push(out, "#define __SHRT_WIDTH__ 16");
+    ofs_array_push(out, "#define __SIG_ATOMIC_MAX__ 2147483647");
+    ofs_array_push(out, "#define __SIG_ATOMIC_WIDTH__ 32");
+    ofs_array_push(out, "#define __SIZEOF_DOUBLE__ 8");
+    ofs_array_push(out, "#define __SIZEOF_FLOAT__ 4");
+    ofs_array_push(out, "#define __SIZEOF_INT128__ 16");
+    ofs_array_push(out, "#define __SIZEOF_INT__ 4");
+    ofs_array_push(out, "#define __SIZEOF_LONG_DOUBLE__ 16");
+    ofs_array_push(out, "#define __SIZEOF_LONG_LONG__ 8");
+    ofs_array_push(out, "#define __SIZEOF_LONG__ 8");
+    ofs_array_push(out, "#define __SIZEOF_POINTER__ 8");
+    ofs_array_push(out, "#define __SIZEOF_PTRDIFF_T__ 8");
+    ofs_array_push(out, "#define __SIZEOF_SHORT__ 2");
+    ofs_array_push(out, "#define __SIZEOF_SIZE_T__ 8");
+    ofs_array_push(out, "#define __SIZEOF_WCHAR_T__ 4");
+    ofs_array_push(out, "#define __SIZEOF_WINT_T__ 4");
+    ofs_array_push(out, "#define __SIZE_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __SIZE_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __SIZE_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __SIZE_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __SIZE_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __SIZE_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __SIZE_WIDTH__ 64");
+    ofs_array_push(out, "#define __STDC_EMBED_EMPTY__ 2");
+    ofs_array_push(out, "#define __STDC_EMBED_FOUND__ 1");
+    ofs_array_push(out, "#define __STDC_EMBED_NOT_FOUND__ 0");
+    ofs_array_push(out, "#define __STDC_HOSTED__ 1");
+    ofs_array_push(out, "#define __STDC_UTF_16__ 1");
+    ofs_array_push(out, "#define __STDC_UTF_32__ 1");
+    ofs_array_push(out, "#define __STDC_VERSION__ 201710L");
+    ofs_array_push(out, "#define __STDC__ 1");
+    ofs_array_push(out, "#define __UINT16_C(c) c");
+    ofs_array_push(out, "#define __UINT16_C_SUFFIX__");
+    ofs_array_push(out, "#define __UINT16_FMTX__ \"hX\"");
+    ofs_array_push(out, "#define __UINT16_FMTo__ \"ho\"");
+    ofs_array_push(out, "#define __UINT16_FMTu__ \"hu\"");
+    ofs_array_push(out, "#define __UINT16_FMTx__ \"hx\"");
+    ofs_array_push(out, "#define __UINT16_MAX__ 65535");
+    ofs_array_push(out, "#define __UINT16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __UINT32_C(c) c##U");
+    ofs_array_push(out, "#define __UINT32_C_SUFFIX__ U");
+    ofs_array_push(out, "#define __UINT32_FMTX__ \"X\"");
+    ofs_array_push(out, "#define __UINT32_FMTo__ \"o\"");
+    ofs_array_push(out, "#define __UINT32_FMTu__ \"u\"");
+    ofs_array_push(out, "#define __UINT32_FMTx__ \"x\"");
+    ofs_array_push(out, "#define __UINT32_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __UINT32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __UINT64_C(c) c##UL");
+    ofs_array_push(out, "#define __UINT64_C_SUFFIX__ UL");
+    ofs_array_push(out, "#define __UINT64_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINT64_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINT64_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINT64_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINT64_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINT64_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINT8_C(c) c");
+    ofs_array_push(out, "#define __UINT8_C_SUFFIX__");
+    ofs_array_push(out, "#define __UINT8_FMTX__ \"hhX\"");
+    ofs_array_push(out, "#define __UINT8_FMTo__ \"hho\"");
+    ofs_array_push(out, "#define __UINT8_FMTu__ \"hhu\"");
+    ofs_array_push(out, "#define __UINT8_FMTx__ \"hhx\"");
+    ofs_array_push(out, "#define __UINT8_MAX__ 255");
+    ofs_array_push(out, "#define __UINT8_TYPE__ unsigned char");
+    ofs_array_push(out, "#define __UINTMAX_C(c) c##UL");
+    ofs_array_push(out, "#define __UINTMAX_C_SUFFIX__ UL");
+    ofs_array_push(out, "#define __UINTMAX_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINTMAX_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINTMAX_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINTMAX_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINTMAX_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINTMAX_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINTMAX_WIDTH__ 64");
+    ofs_array_push(out, "#define __UINTPTR_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINTPTR_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINTPTR_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINTPTR_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINTPTR_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINTPTR_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINTPTR_WIDTH__ 64");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTX__ \"hX\"");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTo__ \"ho\"");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTu__ \"hu\"");
+    ofs_array_push(out, "#define __UINT_FAST16_FMTx__ \"hx\"");
+    ofs_array_push(out, "#define __UINT_FAST16_MAX__ 65535");
+    ofs_array_push(out, "#define __UINT_FAST16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTX__ \"X\"");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTo__ \"o\"");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTu__ \"u\"");
+    ofs_array_push(out, "#define __UINT_FAST32_FMTx__ \"x\"");
+    ofs_array_push(out, "#define __UINT_FAST32_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __UINT_FAST32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINT_FAST64_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINT_FAST64_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINT_FAST64_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTX__ \"hhX\"");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTo__ \"hho\"");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTu__ \"hhu\"");
+    ofs_array_push(out, "#define __UINT_FAST8_FMTx__ \"hhx\"");
+    ofs_array_push(out, "#define __UINT_FAST8_MAX__ 255");
+    ofs_array_push(out, "#define __UINT_FAST8_TYPE__ unsigned char");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTX__ \"hX\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTo__ \"ho\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTu__ \"hu\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_FMTx__ \"hx\"");
+    ofs_array_push(out, "#define __UINT_LEAST16_MAX__ 65535");
+    ofs_array_push(out, "#define __UINT_LEAST16_TYPE__ unsigned short");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTX__ \"X\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTo__ \"o\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTu__ \"u\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_FMTx__ \"x\"");
+    ofs_array_push(out, "#define __UINT_LEAST32_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __UINT_LEAST32_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTX__ \"lX\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTo__ \"lo\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTu__ \"lu\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_FMTx__ \"lx\"");
+    ofs_array_push(out, "#define __UINT_LEAST64_MAX__ 18446744073709551615UL");
+    ofs_array_push(out, "#define __UINT_LEAST64_TYPE__ long unsigned int");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTX__ \"hhX\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTo__ \"hho\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTu__ \"hhu\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_FMTx__ \"hhx\"");
+    ofs_array_push(out, "#define __UINT_LEAST8_MAX__ 255");
+    ofs_array_push(out, "#define __UINT_LEAST8_TYPE__ unsigned char");
+    ofs_array_push(out, "#define __USER_LABEL_PREFIX__");
+    ofs_array_push(out, "#define __WCHAR_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __WCHAR_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __WCHAR_UNSIGNED__ 1");
+    ofs_array_push(out, "#define __WCHAR_WIDTH__ 32");
+    ofs_array_push(out, "#define __WINT_MAX__ 4294967295U");
+    ofs_array_push(out, "#define __WINT_TYPE__ unsigned int");
+    ofs_array_push(out, "#define __WINT_UNSIGNED__ 1");
+    ofs_array_push(out, "#define __WINT_WIDTH__ 32");
+    ofs_array_push(out, "#define __aarch64__ 1");
+    ofs_array_push(out, "#define __clang__ 1");
+    ofs_array_push(out, "#define __clang_literal_encoding__ \"UTF-8\"");
+    ofs_array_push(out, "#define __clang_major__ 22");
+    ofs_array_push(out, "#define __clang_minor__ 1");
+    ofs_array_push(out, "#define __clang_patchlevel__ 8");
+    ofs_array_push(out, "#define __clang_version__ \"22.1.8 (Fedora 22.1.8-4.fc44)\"");
+    ofs_array_push(out, "#define __clang_wide_literal_encoding__ \"UTF-32\"");
+    ofs_array_push(out, "#define __gnu_linux__ 1");
+    ofs_array_push(out, "#define __linux 1");
+    ofs_array_push(out, "#define __linux__ 1");
+    ofs_array_push(out, "#define __llvm__ 1");
+    ofs_array_push(out, "#define __unix 1");
+    ofs_array_push(out, "#define __unix__ 1");
+    ofs_array_push(out, "#define linux 1");
+    ofs_array_push(out, "#define unix 1");
+    if (android) {
+        ofs_array_push(out, "#undef __gnu_linux__");
+        ofs_array_push(out, "#define __ANDROID_API__ 26");
+        ofs_array_push(out, "#define __ANDROID_MIN_SDK_VERSION__ 26");
+        ofs_array_push(out, "#define __ANDROID__ 1");
+        ofs_array_push(out, "#define __BIONIC__ 1");
+        ofs_array_push(out, "#define __HAVE_FUNCTION_MULTI_VERSIONING 1");
+        ofs_array_push(out, "#define __NO_MATH_ERRNO__ 1");
+        ofs_array_push(out, "#define __PIC__ 2");
+        ofs_array_push(out, "#define __PIE__ 2");
+        ofs_array_push(out, "#define __pic__ 2");
+        ofs_array_push(out, "#define __pie__ 2");
+    }
+    return cr_join_lines(out);
+}
+
+// predefinidos pelo tipo de host (kind: linux-x86_64, linux-aarch64 ou android-aarch64)
+vein cr_predef_for(kind: obsidian) -> obsidian {
+    if (ofs_str_eq(kind, "linux-aarch64")) { return cr_predef_aarch64(false); }
+    if (ofs_str_eq(kind, "android-aarch64")) { return cr_predef_aarch64(true); }
+    return cr_predef_text();
+}
+
+
+vein cr_join_lines(lines: Array<obsidian>) -> obsidian {
+    forge parts: Array<obsidian> = [];
+    forge i = 0;
+    while (i < ofs_array_len(lines)) {
+        forge v: obsidian = ofs_array_get(lines, i);
+        ofs_array_push(parts, v + "\n");
+        i++;
+    }
+    return join_parts(parts);
+}
+
+// todas as macros definidas, uma por linha (#define NOME corpo / NOME(params) corpo)
+vein cr_macro_text() -> obsidian {
+    forge lines: Array<obsidian> = [];
+    forge m = 0;
+    while (m < ofs_array_len(_cr_mname)) {
+        forge d: stone = ofs_array_get(_cr_mdef, m);
+        if (d == 1) {
+            forge nm: obsidian = ofs_array_get(_cr_mname, m);
+            forge kd: stone = ofs_array_get(_cr_mkind, m);
+            forge line = "#define " + nm;
+            if (kd == 1) {
+                forge ps = cr_mparams(m);
+                forge pj = "";
+                forge pi = 0;
+                while (pi < ofs_array_len(ps)) {
+                    forge pv: obsidian = ofs_array_get(ps, pi);
+                    if (pi > 0) { pj = pj + ", "; }
+                    pj = pj + pv;
+                    pi++;
+                }
+                line = line + "(" + pj + ")";
+            }
+            forge bd = cr_mbody(m);
+            forge bj = "";
+            forge bi = 0;
+            while (bi < ofs_array_len(bd)) {
+                forge bv: obsidian = ofs_array_get(bd, bi);
+                if (bi > 0) { bj = bj + " "; }
+                bj = bj + cr_txt(bv);
+                bi++;
+            }
+            ofs_array_push(lines, line + " " + bj);
+        }
+        m++;
+    }
+    return cr_join_lines(lines);
+}
+
+// caminho do cabecalho que o leitor abre (o mesmo que o #include acharia), ou ""
+vein cread_locate(hname: obsidian, quoted: bool, incdirs: Array<obsidian>) -> obsidian {
+    _cr_incdirs = incdirs;
+    return cr_find_inc(hname, quoted, "", 0);
+}
+
+// mensagem do ultimo erro do leitor
+vein cread_error() -> obsidian {
+    return _cr_err;
+}
+
+// Entrada: texto do cache (mesmo formato de xeno_build_text) ou "" com _cr_err.
+// spec: o cabecalho como foi escrito no attach (vai para o comentario do cache);
+// hname/quoted: o que o #include procura (nome de sistema, ou caminho absoluto em aspas)
+vein cread_build(spec: obsidian, hname: obsidian, quoted: bool, incdirs: Array<obsidian>, kind: obsidian) -> obsidian {
+    cr_reset(incdirs);
+    _cr_va_arr = !(ofs_str_eq(kind, "linux-aarch64") || ofs_str_eq(kind, "android-aarch64"));
+    _cr_bionic = ofs_str_eq(kind, "android-aarch64");
+    forge pre = cr_predef_for(kind);
+    if (!cr_run(cr_lex(pre), "<predefinidos>", -2)) { return ""; }
+    forge first = cr_find_inc(hname, quoted, "", 0);
+    if (ofs_str_len(first) == 0) {
+        _cr_err = "cabecalho '" + spec + "' nao encontrado nas pastas de sistema";
+        return "";
+    }
+    if (!cr_include_file(first, _cr_fdir)) { return ""; }
+    cr_decls();
+    if (_cr_bad) { return ""; }
+    forge lines: Array<obsidian> = [];
+    ofs_array_push(lines, "//! claim rift");
+    ofs_array_push(lines, "// gerado pelo ofs (attach {xenolith:" + spec + "}): nao edite, apague o cache para refazer");
+    ofs_array_push(lines, "// puladas: " + ofs_stone_to_obsidian(_cr_skip));
+    forge fi = 0;
+    while (fi < ofs_array_len(_cr_fnl)) {
+        forge fv: obsidian = ofs_array_get(_cr_fnl, fi);
+        ofs_array_push(lines, fv);
+        fi++;
+    }
+    forge consts: Array<obsidian> = [];
+    forge ci = 0;
+    while (ci < ofs_array_len(_cr_enl)) {
+        forge cv: obsidian = ofs_array_get(_cr_enl, ci);
+        ofs_array_push(consts, cv);
+        ci++;
+    }
+    forge mstart = ofs_array_len(consts);
+    xg_macros(cr_macro_text(), pre, consts);
+    xg_sort_from(consts, mstart);
+    forge ki = 0;
+    while (ki < ofs_array_len(consts)) {
+        forge kv: obsidian = ofs_array_get(consts, ki);
+        ofs_array_push(lines, kv);
+        ki++;
+    }
+    return cr_join_lines(lines);
+}

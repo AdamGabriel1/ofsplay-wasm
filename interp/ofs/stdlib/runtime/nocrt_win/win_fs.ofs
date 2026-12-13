@@ -1,0 +1,232 @@
+claim rift
+
+// Arquivos e diretorios do runtime Windows SEM C runtime (roadmap secao 6, L6, item 3): os nomes C
+// (fopen/fread/fwrite/fclose ficam em nolibc/prism.ofs, sobre HANDLE em core_windows.ofs)
+// que o programa e a stdlib chamam (mkdir, rmdir, unlink, rename, access, stat, opendir/readdir/
+// closedir, getcwd) pela API Unicode do kernel32 (so *W, caminhos
+// UTF-8 convertidos). Os layouts sao os do Linux x86-64 onde o programa os le (struct stat: st_mode
+// em +24, st_size em +48, st_mtime em +88; dirent64: d_type em +18, d_name em +19), para o mesmo
+// codigo valer nos dois alvos. Os blocos sao do heap do processo (win_sys.ofs).
+
+rift vein _wf_MultiByteToWideChar(cp: i32, flags: i32, src: obsidian, srclen: i32, dst: stone, dstlen: i32) -> i32 bind "MultiByteToWideChar" abi c
+rift vein _wf_CreateDirectoryW(p: stone, sa: stone) -> i32 bind "CreateDirectoryW" abi c
+rift vein _wf_RemoveDirectoryW(p: stone) -> i32 bind "RemoveDirectoryW" abi c
+rift vein _wf_DeleteFileW(p: stone) -> i32 bind "DeleteFileW" abi c
+rift vein _wf_MoveFileExW(a: stone, b: stone, flags: i32) -> i32 bind "MoveFileExW" abi c
+rift vein _wf_GetFileAttributesW(p: stone) -> i32 bind "GetFileAttributesW" abi c
+rift vein _wf_GetFileAttributesExW(p: stone, level: i32, data: stone) -> i32 bind "GetFileAttributesExW" abi c
+rift vein _wf_FindFirstFileW(p: stone, data: stone) -> stone bind "FindFirstFileW" abi c
+rift vein _wf_FindNextFileW(h: stone, data: stone) -> i32 bind "FindNextFileW" abi c
+rift vein _wf_FindClose(h: stone) -> i32 bind "FindClose" abi c
+rift vein _wf_GetCurrentDirectoryW(n: i32, buf: stone) -> i32 bind "GetCurrentDirectoryW" abi c
+
+// ---------------------------------------------------------------- acesso cru e ponteiros
+vein _wf_p(x: stone) -> *stone {
+    forge p: *stone = null;
+    fracture { p = x as *stone; }
+    return p;
+}
+
+vein _wf_o(x: stone) -> obsidian {
+    forge o: obsidian = "";
+    fracture { o = x as obsidian; }
+    return o;
+}
+
+vein _wf_rd32(a: stone) -> stone {
+    fracture {
+        forge p: *u32 = a as *u32;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _wf_wr32(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u32 = a as *u32;
+        *p = (v & 4294967295) as u32;
+    }
+}
+
+vein _wf_wr64(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *stone = a as *stone;
+        *p = v;
+    }
+}
+
+vein _wf_rd64(a: stone) -> stone {
+    fracture {
+        forge p: *stone = a as *stone;
+        return *p;
+    }
+    return 0;
+}
+
+vein _wf_wr8(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u8 = a as *u8;
+        *p = (v & 255) as u8;
+    }
+}
+
+vein _wf_free(x: stone) -> void {
+    if (x != 0) { _w_HeapFree(_w_heap(), 0 as i32, x); }
+}
+
+// texto UTF-8 -> UTF-16 (terminado em 0) num bloco novo; 0 se falhar
+vein _wf_w(s: obsidian) -> stone {
+    forge need = _wf_MultiByteToWideChar(65001 as i32, 0 as i32, s, -1 as i32, 0, 0 as i32);
+    if (need <= 0) { return 0; }
+    forge out = _w_zalloc((need as stone) * 2);
+    _wf_MultiByteToWideChar(65001 as i32, 0 as i32, s, -1 as i32, out, need);
+    return out;
+}
+
+// UTF-16 terminado em 0 -> UTF-8 no destino `out` (de tamanho `cap`); devolve os bytes (com o 0)
+vein _wf_u8_em(w: stone, out: stone, cap: stone) -> stone {
+    forge n = _w_WideCharToMultiByte(65001 as i32, 0 as i32, w, -1 as i32, out, cap as i32, 0, 0);
+    if (n <= 0) { return 0; }
+    return n as stone;
+}
+
+// ---------------------------------------------------------------- caminho e arquivos
+vein mkdir(path: obsidian, mode: u32) -> i32 {
+    forge w = _wf_w(path);
+    if (w == 0) { return -1; }
+    forge ok = _wf_CreateDirectoryW(w, 0);
+    _wf_free(w);
+    if (ok == 0) { return -1; }
+    return 0;
+}
+
+vein rmdir(path: obsidian) -> i32 {
+    forge w = _wf_w(path);
+    if (w == 0) { return -1; }
+    forge ok = _wf_RemoveDirectoryW(w);
+    _wf_free(w);
+    if (ok == 0) { return -1; }
+    return 0;
+}
+
+vein unlink(path: obsidian) -> i32 {
+    forge w = _wf_w(path);
+    if (w == 0) { return -1; }
+    forge ok = _wf_DeleteFileW(w);
+    _wf_free(w);
+    if (ok == 0) { return -1; }
+    return 0;
+}
+
+// rename substitui o destino (MOVEFILE_REPLACE_EXISTING = 1), como o rename(2)
+vein rename(antes: obsidian, depois: obsidian) -> i32 {
+    forge a = _wf_w(antes);
+    forge b = _wf_w(depois);
+    if (a == 0 || b == 0) { _wf_free(a); _wf_free(b); return -1; }
+    forge ok = _wf_MoveFileExW(a, b, 1 as i32);
+    _wf_free(a);
+    _wf_free(b);
+    if (ok == 0) { return -1; }
+    return 0;
+}
+
+// access: 0 se o caminho existe (os modos de permissao nao sao checados no Windows)
+vein access(path: obsidian, modo: i32) -> i32 {
+    forge w = _wf_w(path);
+    if (w == 0) { return -1; }
+    forge attr = _wf_GetFileAttributesW(w);
+    _wf_free(w);
+    if (attr == -1) { return -1; }
+    return 0;
+}
+
+// stat: preenche o struct stat do Linux x86-64 (144 bytes) com modo, tamanho e mtime
+vein stat(path: obsidian, buf: *stone) -> i32 {
+    forge w = _wf_w(path);
+    if (w == 0) { return -1; }
+    forge data = _w_zalloc(36);
+    forge ok = _wf_GetFileAttributesExW(w, 0 as i32, data);
+    _wf_free(w);
+    if (ok == 0) { _wf_free(data); return -1; }
+    forge st = _wf_rd32(data);
+    forge tam = (_wf_rd32(data + 28) << 32) | _wf_rd32(data + 32);
+    // FILETIME (100 ns desde 1601) -> segundos desde 1970
+    forge ft = (_wf_rd32(data + 20) & 4294967295) | (_wf_rd32(data + 24) << 32);
+    forge seg = 0;
+    if (ft > 116444736000000000) { seg = (ft - 116444736000000000) / 10000000; }
+    forge base = 0;
+    fracture { base = buf as stone; }
+    forge i = 0;
+    while (i < 144) { _wf_wr8(base + i, 0); i++; }
+    // st_mode: diretorio 0755 (040755) ou arquivo 0644 (0100644); somente leitura continua 0444
+    if ((st & 16) != 0) { _wf_wr32(base + 24, 16877); }
+    else if ((st & 1) != 0) { _wf_wr32(base + 24, 33060); }
+    else { _wf_wr32(base + 24, 33188); }
+    _wf_wr64(base + 48, tam);
+    _wf_wr64(base + 88, seg);
+    _wf_free(data);
+    return 0;
+}
+
+// ---------------------------------------------------------------- diretorios
+// DIR (do runtime): [0] HANDLE da busca, [8] 1 enquanto a primeira entrada nao foi lida,
+// [16] WIN32_FIND_DATAW (592 bytes), [608] entrada dirent64 (1100 bytes; d_name em +19)
+vein opendir(path: obsidian) -> *stone {
+    forge w = _wf_w(path + "\\*");
+    if (w == 0) { return null; }
+    forge dir = _w_zalloc(1712);
+    forge h = _wf_FindFirstFileW(w, dir + 16);
+    _wf_free(w);
+    if (h == -1) { _wf_free(dir); return null; }
+    _wf_wr64(dir, h);
+    _wf_wr64(dir + 8, 1);
+    return _wf_p(dir);
+}
+
+vein readdir(dir: *stone) -> *stone {
+    forge st: stone = 0;
+    fracture { st = dir as stone; }
+    if (st == 0) { return null; }
+    forge h = _wf_rd64(st);
+    if (_wf_rd64(st + 8) != 0) {
+        _wf_wr64(st + 8, 0);
+    } else {
+        if (_wf_FindNextFileW(h, st + 16) == 0) { return null; }
+    }
+    forge out = st + 608;
+    forge attr = _wf_rd32(st + 16);
+    _wf_wr8(out + 18, 8);
+    if ((attr & 16) != 0) { _wf_wr8(out + 18, 4); }
+    _w_WideCharToMultiByte(65001 as i32, 0 as i32, st + 16 + 44, -1 as i32, out + 19, 1000 as i32, 0, 0);
+    return _wf_p(out);
+}
+
+vein closedir(dir: *stone) -> stone {
+    forge st = 0;
+    fracture { st = dir as stone; }
+    if (st == 0) { return -1; }
+    _wf_FindClose(_wf_rd64(st));
+    _wf_free(st);
+    return 0;
+}
+
+// getcwd(NULL, 0) aloca; com buffer, escreve nele (0 se nao couber)
+vein getcwd(buf: *stone, size: stone) -> obsidian {
+    forge need = _wf_GetCurrentDirectoryW(0 as i32, 0);
+    if (need <= 0) { return null; }
+    forge w = _w_zalloc((need as stone) * 2 + 2);
+    _wf_GetCurrentDirectoryW(need, w);
+    forge n = _w_WideCharToMultiByte(65001 as i32, 0 as i32, w, -1 as i32, 0, 0 as i32, 0, 0);
+    forge dst: stone = 0;
+    fracture { dst = buf as stone; }
+    if (dst == 0 || size < (n as stone)) { dst = _w_zalloc((n as stone) + 1); }
+    _w_WideCharToMultiByte(65001 as i32, 0 as i32, w, -1 as i32, dst, (n as stone + 1) as i32, 0, 0);
+    _wf_free(w);
+    return _wf_o(dst);
+}
+
+// remove: arquivo, ou diretorio vazio (como o remove(3))
+vein remove(path: obsidian) -> i32 {
+    if (unlink(path) == 0) { return 0; }
+    return rmdir(path);
+}

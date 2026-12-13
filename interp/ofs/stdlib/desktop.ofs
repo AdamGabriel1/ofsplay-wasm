@@ -1,0 +1,88 @@
+// OFS Standard Library — desktop: area de transferencia, seletor de arquivos e notificacoes (Linux)
+// Linux: wl-copy/wl-paste/xclip/xsel, zenity/kdialog, notify-send e xdg-open.
+// Em alvo Windows, attach {desktop} escolhe desktop_windows.ofs (Win32).
+
+attach {process}
+
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at_known(s: obsidian, idx: stone) -> stone
+extern vein ofs_str_substr(s: obsidian, start: stone, len: stone) -> obsidian
+
+namespace desktop {
+    vein _trim_end(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s);
+        while (n > 0) {
+            forge c = ofs_str_char_at_known(s, n - 1);
+            if (c == 10 || c == 13) { n--; } else { break; }
+        }
+        return ofs_str_substr(s, 0, n);
+    }
+
+    vein clipboard_set(text: obsidian) -> bool {
+        forge wl = env.get("WAYLAND_DISPLAY");
+        if (ofs_str_len(wl) > 0) {
+            forge rw = process.run("wl-copy", [], text);
+            if (rw.exit_code == 0) { return true; }
+        }
+        forge rx = process.run("xclip", ["-selection", "clipboard"], text);
+        if (rx.exit_code == 0) { return true; }
+        forge rs = process.run("xsel", ["--clipboard", "--input"], text);
+        return rs.exit_code == 0;
+    }
+
+    vein clipboard_get() -> obsidian {
+        forge wl = env.get("WAYLAND_DISPLAY");
+        if (ofs_str_len(wl) > 0) {
+            forge rw = process.run("wl-paste", ["--no-newline"], "");
+            if (rw.exit_code == 0) { return rw.stdout; }
+        }
+        forge rx = process.run("xclip", ["-selection", "clipboard", "-o"], "");
+        if (rx.exit_code == 0) { return rx.stdout; }
+        forge rs = process.run("xsel", ["--clipboard", "--output"], "");
+        if (rs.exit_code == 0) { return rs.stdout; }
+        return "";
+    }
+
+    vein pick_file(title: obsidian = "Selecionar arquivo", filter: obsidian = "") -> obsidian {
+        forge za: Array<obsidian> = ["--file-selection", "--title=" + title];
+        if (ofs_str_len(filter) > 0) { ofs_array_push(za, "--file-filter=" + filter); }
+        forge rz = process.run("zenity", za, "");
+        if (rz.exit_code == 0) { return _trim_end(rz.stdout); }
+        forge rk = process.run("kdialog", ["--title", title, "--getopenfilename", "."], "");
+        if (rk.exit_code == 0) { return _trim_end(rk.stdout); }
+        return "";
+    }
+
+    vein pick_dir(title: obsidian = "Selecionar pasta") -> obsidian {
+        forge rz = process.run("zenity", ["--file-selection", "--directory", "--title=" + title], "");
+        if (rz.exit_code == 0) { return _trim_end(rz.stdout); }
+        forge rk = process.run("kdialog", ["--title", title, "--getexistingdirectory", "."], "");
+        if (rk.exit_code == 0) { return _trim_end(rk.stdout); }
+        return "";
+    }
+
+    // `nome`: nome sugerido no campo do arquivo (ex.: "traducao.txt")
+    vein save_file(title: obsidian = "Salvar arquivo", nome: obsidian = "") -> obsidian {
+        forge za: Array<obsidian> = ["--file-selection", "--save", "--confirm-overwrite", "--title=" + title];
+        if (ofs_str_len(nome) > 0) { ofs_array_push(za, "--filename=" + nome); }
+        forge rz = process.run("zenity", za, "");
+        if (rz.exit_code == 0) { return _trim_end(rz.stdout); }
+        forge inicio = ".";
+        if (ofs_str_len(nome) > 0) { inicio = nome; }
+        forge rk = process.run("kdialog", ["--title", title, "--getsavefilename", inicio], "");
+        if (rk.exit_code == 0) { return _trim_end(rk.stdout); }
+        return "";
+    }
+
+    vein notify(title: obsidian, body: obsidian = "") -> bool {
+        forge args: Array<obsidian> = [title];
+        if (ofs_str_len(body) > 0) { ofs_array_push(args, body); }
+        forge r = process.run("notify-send", args, "");
+        return r.exit_code == 0;
+    }
+
+    vein open_url(url: obsidian) -> bool {
+        forge r = process.run("xdg-open", [url], "");
+        return r.exit_code == 0;
+    }
+}

@@ -1,0 +1,162 @@
+// OFS Standard Library — map: dicionario generico Map<K, V> (Onda 3)
+// Constroi sobre textmap (chaves texto / fallback) e hashmap (chaves inteiras/bool),
+// mantendo ordem de insercao em _keys / _vals para keys() e values().
+
+attach {F:textmap.ofs}
+attach {F:hashmap.ofs}
+
+monolith Map<K, V> {
+    _mode: stone
+    _idx: stone
+    _keys: Array<K>
+    _vals: Array<V>
+    _alive: Array<bool>
+    _count: stone
+}
+
+impl Map<K, V> {
+    vein _lookup(self, k: K) -> stone {
+        if (__ofs_type_eq<K, obsidian>()) {
+            return textmap.get_or(self._idx, k, -1);
+        } else if (__ofs_type_eq<K, stone>() || __ofs_type_eq<K, i64>() || __ofs_type_eq<K, u64>() ||
+                   __ofs_type_eq<K, i32>() || __ofs_type_eq<K, u32>() || __ofs_type_eq<K, i16>() ||
+                   __ofs_type_eq<K, u16>() || __ofs_type_eq<K, i8>() || __ofs_type_eq<K, u8>() ||
+                   __ofs_type_eq<K, bool>()) {
+            return hashmap.get(self._idx, k as stone, -1);
+        } else {
+            return textmap.get_or(self._idx, "" + k, -1);
+        }
+    }
+
+    vein set(self, k: K, v: V) -> void {
+        forge pos = self._lookup(k);
+        if (pos >= 0) {
+            ofs_array_set(self._vals, pos, v);
+            if (!ofs_array_get(self._alive, pos)) {
+                ofs_array_set(self._alive, pos, true);
+                self._count = self._count + 1;
+            }
+            return;
+        }
+        pos = ofs_array_len(self._vals);
+        ofs_array_push(self._keys, k);
+        ofs_array_push(self._vals, v);
+        ofs_array_push(self._alive, true);
+        self._count = self._count + 1;
+        if (__ofs_type_eq<K, obsidian>()) {
+            textmap.set(self._idx, k, pos);
+        } else if (__ofs_type_eq<K, stone>() || __ofs_type_eq<K, i64>() || __ofs_type_eq<K, u64>() ||
+                   __ofs_type_eq<K, i32>() || __ofs_type_eq<K, u32>() || __ofs_type_eq<K, i16>() ||
+                   __ofs_type_eq<K, u16>() || __ofs_type_eq<K, i8>() || __ofs_type_eq<K, u8>() ||
+                   __ofs_type_eq<K, bool>()) {
+            hashmap.set(self._idx, k as stone, pos);
+        } else {
+            textmap.set(self._idx, "" + k, pos);
+        }
+    }
+
+    vein has(self, k: K) -> bool {
+        forge pos = self._lookup(k);
+        if (pos < 0) { return false; }
+        return ofs_array_get(self._alive, pos);
+    }
+
+    vein get_or(self, k: K, fallback: V) -> V {
+        forge pos = self._lookup(k);
+        if (pos < 0 || !ofs_array_get(self._alive, pos)) { return fallback; }
+        return ofs_array_get(self._vals, pos);
+    }
+
+    vein get(self, k: K, fallback: V) -> V {
+        return self.get_or(k, fallback);
+    }
+
+    vein remove(self, k: K) -> bool {
+        forge pos = self._lookup(k);
+        if (pos < 0 || !ofs_array_get(self._alive, pos)) { return false; }
+        ofs_array_set(self._alive, pos, false);
+        self._count = self._count - 1;
+        if (__ofs_type_eq<K, obsidian>()) {
+            textmap.remove(self._idx, k);
+        } else if (__ofs_type_eq<K, stone>() || __ofs_type_eq<K, i64>() || __ofs_type_eq<K, u64>() ||
+                   __ofs_type_eq<K, i32>() || __ofs_type_eq<K, u32>() || __ofs_type_eq<K, i16>() ||
+                   __ofs_type_eq<K, u16>() || __ofs_type_eq<K, i8>() || __ofs_type_eq<K, u8>() ||
+                   __ofs_type_eq<K, bool>()) {
+            hashmap.remove(self._idx, k as stone);
+        } else {
+            textmap.remove(self._idx, "" + k);
+        }
+        return true;
+    }
+
+    vein len(self) -> stone {
+        return self._count;
+    }
+
+    vein clear(self) -> void {
+        if (__ofs_type_eq<K, obsidian>()) {
+            textmap.clear(self._idx);
+        } else if (__ofs_type_eq<K, stone>() || __ofs_type_eq<K, i64>() || __ofs_type_eq<K, u64>() ||
+                   __ofs_type_eq<K, i32>() || __ofs_type_eq<K, u32>() || __ofs_type_eq<K, i16>() ||
+                   __ofs_type_eq<K, u16>() || __ofs_type_eq<K, i8>() || __ofs_type_eq<K, u8>() ||
+                   __ofs_type_eq<K, bool>()) {
+            hashmap.clear(self._idx);
+        } else {
+            textmap.clear(self._idx);
+        }
+        self._keys = [];
+        self._vals = [];
+        self._alive = [];
+        self._count = 0;
+    }
+
+    vein keys(self) -> Array<K> {
+        forge out: Array<K> = [];
+        forge n = ofs_array_len(self._alive);
+        forge i = 0;
+        while (i < n) {
+            if (ofs_array_get(self._alive, i)) {
+                ofs_array_push(out, ofs_array_get(self._keys, i));
+            }
+            i++;
+        }
+        return out;
+    }
+
+    vein values(self) -> Array<V> {
+        forge out: Array<V> = [];
+        forge n = ofs_array_len(self._alive);
+        forge i = 0;
+        while (i < n) {
+            if (ofs_array_get(self._alive, i)) {
+                ofs_array_push(out, ofs_array_get(self._vals, i));
+            }
+            i++;
+        }
+        return out;
+    }
+}
+
+namespace map {
+    vein new<K, V>() -> Map<K, V> {
+        forge m: Map<K, V>;
+        m._keys = [];
+        m._vals = [];
+        m._alive = [];
+        m._count = 0;
+        if (__ofs_type_eq<K, obsidian>()) {
+            m._mode = 0;
+            m._idx = textmap.new();
+        } else if (__ofs_type_eq<K, stone>() || __ofs_type_eq<K, i64>() || __ofs_type_eq<K, u64>() ||
+                   __ofs_type_eq<K, i32>() || __ofs_type_eq<K, u32>() || __ofs_type_eq<K, i16>() ||
+                   __ofs_type_eq<K, u16>() || __ofs_type_eq<K, i8>() || __ofs_type_eq<K, u8>() ||
+                   __ofs_type_eq<K, bool>()) {
+            m._mode = 1;
+            m._idx = hashmap.new(16);
+        } else {
+            m._mode = 2;
+            m._idx = textmap.new();
+        }
+        return m;
+    }
+}

@@ -1,0 +1,128 @@
+claim rift
+
+attach {F:reservoir.ofs}
+attach {F:facet.ofs}
+
+// Variante nolibc (L2d): puts/printf/putchar da libc viram o buffer de saida de core.ofs
+// (mesmo comportamento: stdout com buffer, linha se for terminal).
+vein _ofs_puts(s: obsidian) -> void {
+    _ofs_out_put(s as stone, strlen(s));
+}
+
+vein echo_obsidian(s: obsidian) -> void {
+    if (s == null) {
+        _ofs_puts("null");
+    } else {
+        _ofs_puts(s);
+    }
+    _ofs_out_put("\n" as stone, 1);
+}
+
+vein echo_stone(v: stone) -> void {
+    forge s = ofs_stone_to_obsidian(v);
+    echo_obsidian(s);
+}
+
+vein echo_crystal(v: crystal) -> void {
+    forge s = ofs_crystal_to_obsidian(v);
+    echo_obsidian(s);
+}
+
+vein echo_bool(v: stone) -> void {
+    if (v != 0) {
+        _ofs_puts("true");
+    } else {
+        _ofs_puts("false");
+    }
+    _ofs_out_put("\n" as stone, 1);
+}
+
+vein echo_newline() -> void {
+    _ofs_out_put("\n" as stone, 1);
+}
+
+vein echo_obsidian_nn(s: obsidian) -> void {
+    if (s != null) {
+        _ofs_puts(s);
+    }
+}
+
+vein echo_stone_nn(v: stone) -> void {
+    forge s = ofs_stone_to_obsidian(v);
+    echo_obsidian_nn(s);
+}
+
+vein echo_crystal_nn(v: crystal) -> void {
+    forge s = ofs_crystal_to_obsidian(v);
+    echo_obsidian_nn(s);
+}
+
+// erro nao capturado (throw que sai do main): stderr, com quebra de linha. O
+// texto nil sai como "null", igual ao ofs run.
+vein echo_err(s: obsidian) -> void {
+    if (s == null) {
+        write(2, "null", 4);
+    } else {
+        write(2, s, ofs_str_len(s));
+    }
+    write(2, "\n", 1);
+}
+
+// um pedaco de `echo(a, b, ...)` sem quebra de linha: null sai como "null" (igual ao ofs run)
+vein echo_part_obsidian(s: obsidian) -> void {
+    if (s == null) {
+        _ofs_puts("null");
+    } else {
+        _ofs_puts(s);
+    }
+}
+
+vein echo_part_bool(v: bool) -> void {
+    if (v) {
+        _ofs_puts("true");
+    } else {
+        _ofs_puts("false");
+    }
+}
+
+vein ofs_echo_color(ansi: obsidian, text: obsidian) -> void {
+    forge c = ansi;
+    if (c == null) { c = "\x1b[0m"; }
+    forge t = text;
+    if (t == null) { t = ""; }
+    echo_obsidian(c + t + "\x1b[0m");
+}
+
+namespace outlet {
+    vein print(s: obsidian) -> void {
+        echo_obsidian_nn(s);
+    }
+
+    vein println(s: obsidian) -> void {
+        echo_obsidian(s);
+    }
+
+    vein print_stone(v: stone) -> void {
+        echo_stone_nn(v);
+    }
+
+    vein println_stone(v: stone) -> void {
+        echo_stone(v);
+    }
+
+    vein print_crystal(v: crystal) -> void {
+        echo_crystal_nn(v);
+    }
+
+    vein println_crystal(v: crystal) -> void {
+        echo_crystal(v);
+    }
+
+    vein newline() -> void {
+        echo_newline();
+    }
+
+    vein color(ansi: obsidian, text: obsidian) -> void {
+        ofs_echo_color(ansi, text);
+    }
+}

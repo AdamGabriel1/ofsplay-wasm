@@ -1,0 +1,159 @@
+claim rift
+
+// OFS Standard Library — fs_sys (Windows): pastas pelo kernel32, caminhos em UTF-16.
+// Mesmo namespace e assinaturas do fs_sys.ofs (POSIX). Aceita "/" e "\" nos caminhos
+// (o Windows trata os dois); os nomes listados voltam em UTF-8.
+
+extern vein CreateDirectoryW(path: *u16, sa: *stone) -> i32
+extern vein RemoveDirectoryW(path: *u16) -> i32
+extern vein DeleteFileW(path: *u16) -> i32
+extern vein MoveFileExW(from_path: *u16, to_path: *u16, flags: u32) -> i32
+extern vein GetFileAttributesW(path: *u16) -> u32
+extern vein SetFileAttributesW(path: *u16, attrs: u32) -> i32
+extern vein FindFirstFileW(pattern: *u16, data: *stone) -> *stone
+extern vein FindNextFileW(h: *stone, data: *stone) -> i32
+extern vein FindClose(h: *stone) -> i32
+extern vein GetCurrentDirectoryW(size: u32, buf: *u16) -> u32
+extern vein GetTempPathW(size: u32, buf: *u16) -> u32
+extern vein MultiByteToWideChar(cp: u32, flags: u32, src: obsidian, srclen: i32, dst: *u16, dstlen: i32) -> i32
+extern vein WideCharToMultiByte(cp: u32, flags: u32, src: *u16, srclen: i32, dst: *u8, dstlen: i32, def: *stone, used: *stone) -> i32
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+
+namespace fs_sys {
+    forge SEP: obsidian = "\\";
+
+    // UTF-8 -> UTF-16 com o zero final
+    vein _w(s: obsidian) -> *u16 {
+        fracture {
+            forge n = MultiByteToWideChar(65001 as u32, 0 as u32, s, -1 as i32, null, 0 as i32) as stone;
+            if (n <= 0) {
+                forge emp: *stone = ofs_alloc(8);
+                *emp = 0;
+                return emp as *u16;
+            }
+            forge w: *stone = ofs_alloc(n * 2 + 4);
+            MultiByteToWideChar(65001 as u32, 0 as u32, s, -1 as i32, w as *u16, n as i32);
+            return w as *u16;
+        }
+    }
+
+    // UTF-16 terminado em zero (em p) -> UTF-8 novo
+    vein _u8(p: *stone) -> obsidian {
+        fracture {
+            forge w = p as *u16;
+            forge n = WideCharToMultiByte(65001 as u32, 0 as u32, w, -1 as i32, null, 0 as i32, null, null) as stone;
+            if (n <= 1) { return ""; }
+            forge buf: *stone = ofs_alloc(n + 1);
+            WideCharToMultiByte(65001 as u32, 0 as u32, w, -1 as i32, buf as *u8, n as i32, null, null);
+            return buf as obsidian;
+        }
+        return "";
+    }
+
+    vein _attrs(path: obsidian) -> stone {
+        return GetFileAttributesW(_w(path)) as stone;
+    }
+
+    vein make_dir(path: obsidian) -> bool { return CreateDirectoryW(_w(path), null) != 0; }
+    vein remove_dir(path: obsidian) -> bool { return RemoveDirectoryW(_w(path)) != 0; }
+
+    vein remove_file(path: obsidian) -> bool {
+        forge w = _w(path);
+        if (DeleteFileW(w) != 0) { return true; }
+        // somente leitura (FILE_ATTRIBUTE_READONLY = 1): tira o atributo e tenta de novo,
+        // como o rm -f do POSIX
+        forge a = GetFileAttributesW(w) as stone;
+        if (a != 4294967295 && a % 2 == 1) {
+            SetFileAttributesW(w, (a - 1) as u32);
+            return DeleteFileW(w) != 0;
+        }
+        return false;
+    }
+
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED: substitui o destino como o rename POSIX
+    vein move(from_path: obsidian, to_path: obsidian) -> bool { return MoveFileExW(_w(from_path), _w(to_path), 3 as u32) != 0; }
+
+    vein is_dir(path: obsidian) -> bool {
+        forge a = _attrs(path);
+        if (a == 4294967295) { return false; }
+        return (a / 16) % 2 == 1;
+    }
+
+    // no Windows quem decide e a extensao; qualquer arquivo que existe conta
+    vein executable(path: obsidian) -> bool {
+        forge a = _attrs(path);
+        return a != 4294967295 && (a / 16) % 2 == 0;
+    }
+    vein set_executable(path: obsidian) -> bool { return _attrs(path) != 4294967295; }
+
+    // WIN32_FIND_DATAW: dwFileAttributes em +0, cFileName (260 wchar) em +44; 592 bytes.
+    // Pasta com ponto de reparse (junction, link: 0x400) sai sem "/" (nao se entra nela).
+    vein entries(path: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = [];
+        forge data: *stone = ofs_alloc(640);
+        forge h = FindFirstFileW(_w(path + "\\*"), data);
+        forge inval = false;
+        fracture { inval = (h as stone) == -1 || h == null; }
+        if (inval) { return out; }
+        forge more = true;
+        while (more) {
+            forge nome = "";
+            forge a = 0;
+            fracture {
+                a = *((data as stone) as *u32) as stone;
+                nome = _u8(((data as stone) + 44) as *stone);
+            }
+            if (!ofs_str_eq(nome, ".") && !ofs_str_eq(nome, "..") && ofs_str_len(nome) > 0) {
+                if ((a / 16) % 2 == 1 && (a / 1024) % 2 == 0) {
+                    ofs_array_push(out, nome + "/");
+                } else {
+                    ofs_array_push(out, nome);
+                }
+            }
+            more = FindNextFileW(h, data) != 0;
+        }
+        FindClose(h);
+        return out;
+    }
+
+    vein cwd() -> obsidian {
+        forge buf: *stone = ofs_alloc(65536);
+        fracture {
+            forge n = GetCurrentDirectoryW(32767 as u32, buf as *u16) as stone;
+            if (n == 0) { return "."; }
+        }
+        return _u8(buf);
+    }
+
+    vein temp_base() -> obsidian {
+        forge buf: *stone = ofs_alloc(65536);
+        fracture {
+            forge n = GetTempPathW(32767 as u32, buf as *u16) as stone;
+            if (n == 0) { return "."; }
+        }
+        forge t = _u8(buf);
+        forge n2 = ofs_str_len(t);
+        if (n2 > 1) {
+            forge c = ofs_str_char_at(t, n2 - 1);
+            if (c == 92 || c == 47) { return ofs_str_substr(t, 0, n2 - 1); }
+        }
+        return t;
+    }
+
+    // "C:\..." , "C:/...", "\\servidor\..." ou "/..."
+    vein is_abs(path: obsidian) -> bool {
+        forge n = ofs_str_len(path);
+        if (n == 0) { return false; }
+        forge c = ofs_str_char_at(path, 0);
+        if (c == 92 || c == 47) { return true; }
+        if (n >= 3 && ofs_str_char_at(path, 1) == 58) {
+            forge c2 = ofs_str_char_at(path, 2);
+            return c2 == 92 || c2 == 47;
+        }
+        return false;
+    }
+
+    vein path_sep() -> obsidian { return ";"; }
+    vein exe_suffixes() -> Array<obsidian> { return [".exe", ".cmd", ".bat", ""]; }
+}

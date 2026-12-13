@@ -1,0 +1,896 @@
+claim rift
+
+// Carregador ELF do runtime sem libc (roadmap, L5: dlopen/dlclose sem libc). Carrega bibliotecas
+// ELF64 (ET_DYN) da mesma arquitetura do runtime (x86-64 ou aarch64; o e_machine e conferido):
+//  - segmentos PT_LOAD copiados para um mapa anonimo; protecao final por segmento (mprotect);
+//  - relocacoes RELA: RELATIVE, ABS64, GLOB_DAT, JUMP_SLOT (tabelas DT_RELA e DT_JMPREL), eager;
+//  - simbolos por DT_GNU_HASH ou DT_HASH; ordem de busca: a propria biblioteca, as ja carregadas
+//    (ordem de carga), depois os simbolos embutidos do runtime (memcpy, strlen, malloc...);
+//  - DT_NEEDED recursivo: LD_LIBRARY_PATH, DT_RUNPATH de quem pede (com $ORIGIN) e as pastas
+//    padrao; biblioteca ja carregada (pelo caminho, soname ou nome) e reutilizada (contagem de uso);
+//  - DT_INIT e DT_INIT_ARRAY depois das relocacoes (dependencias antes); dlclose chama DT_FINI e
+//    DT_FINI_ARRAY quando a contagem chega a zero, desmapeia e solta as dependencias.
+// Fica de fora (erro claro em dlerror, nunca na saida): TLS (PT_TLS e relocacoes TLS), IFUNC,
+// DT_REL (formato de 32 bits), DT_RELR, e bibliotecas que dependem da libc (libc.so, libm.so,
+// libdl.so, libpthread.so, librt.so, ld-linux; e qualquer uma que as puxe). A glibc nao sobe num
+// processo sem a glibc (inicializacao, TLS, __libc_early_init): essas ficam na via com libc
+// (OFS_LIBC=auto, o padrao, escolhe a libc quando o programa usa dlopen com caminho).
+// dlopen(NULL) e o "programa" (handle 1); dlsym(NULL, "environ") fica em proc_libc.ofs, que nao
+// referencia este arquivo: so programas que usam dlopen puxam o carregador no link.
+// Constantes por arquitetura (tipos de relocacao, e_machine, mprotect): arch_*.ofs.
+
+forge __dl_first: stone = 0;
+forge __dl_last: stone = 0;
+forge __dl_pg: stone = 0;
+forge __dl_rd_len: stone = 0;
+
+// no de biblioteca: stone por campo, no indice i fica em i * 8
+//  0 proximo, 1 base (delta de carga), 2 mapa, 3 tamanho do mapa, 4 caminho, 5 soname,
+//  6 symtab, 7 strtab, 8 DT_HASH, 9 DT_GNU_HASH, 10 rela, 11 relasz, 12 jmprel, 13 pltrelsz,
+//  14 init, 15 init_array, 16 init_arraysz, 17 fini, 18 fini_array, 19 fini_arraysz,
+//  20 contagem de uso, 21 dependencias (vetor), 22 quantas dependencias, 23 runpath,
+//  24 vaddr minimo dos PT_LOAD (alinhado), 25 vaddr do PT_DYNAMIC, 26 deslocamentos DT_NEEDED,
+//  27 DT_RELR, 28 tamanho do DT_RELR
+vein _dl_get(n: stone, i: stone) -> stone {
+    return _nl_u64(n + i * 8);
+}
+
+vein _dl_set(n: stone, i: stone, v: stone) -> void {
+    _nl_put_u64(n + i * 8, v);
+}
+
+vein _dl_u8(a: stone) -> stone {
+    fracture {
+        forge p: *u8 = a as *u8;
+        return (*p) as stone;
+    }
+    return 0;
+}
+
+vein _dl_put_byte(a: stone, v: stone) -> void {
+    fracture {
+        forge p: *u8 = a as *u8;
+        *p = v as u8;
+    }
+}
+
+vein _dl_pagesz() -> stone {
+    if (__dl_pg != 0) { return __dl_pg; }
+    __dl_pg = 4096;
+    forge a: stone = __ofs_nl_auxv;
+    while (a != 0 && _nl_u64(a) != 0) {
+        // AT_PAGESZ = 6
+        if (_nl_u64(a) == 6 && _nl_u64(a + 8) > 0) { __dl_pg = _nl_u64(a + 8); }
+        a = a + 16;
+    }
+    return __dl_pg;
+}
+
+vein _dl_up(x: stone, pg: stone) -> stone {
+    return x + (pg - x % pg) % pg;
+}
+
+vein _dl_down(x: stone, pg: stone) -> stone {
+    return x - x % pg;
+}
+
+// ---------------------------------------------------------------- textos e erros
+vein _dl_cat(a: obsidian, b: obsidian) -> obsidian {
+    forge la: stone = 0;
+    forge lb: stone = 0;
+    if (a != null) { la = strlen(a); }
+    if (b != null) { lb = strlen(b); }
+    forge p: stone = malloc(la + lb + 1) as stone;
+    if (p == 0) { return "ofs: sem memoria no dlopen"; }
+    if (la > 0) { memcpy(p as *stone, a as *stone, la); }
+    memcpy((p + la) as *stone, b as *stone, lb + 1);
+    return p as obsidian;
+}
+
+vein _dl_strdup(s: obsidian) -> obsidian {
+    return _dl_cat(s, "");
+}
+
+// erro para dlerror(): a ultima falha fica (a mensagem nunca vai para a saida)
+vein _dl_fail(a: obsidian, b: obsidian, c: obsidian, d: obsidian) -> stone {
+    __dl_err = _dl_cat(_dl_cat(_dl_cat(a, b), c), d) as stone;
+    return 0;
+}
+
+vein _dl_num(v: stone) -> obsidian {
+    if (v == 0) { return "0"; }
+    forge tmp: stone = malloc(24) as stone;
+    forge n: stone = v;
+    forge k: stone = 0;
+    while (n > 0) {
+        _dl_put_byte(tmp + k, 48 + n % 10);
+        n = n / 10;
+        k = k + 1;
+    }
+    forge out: stone = malloc(k + 1) as stone;
+    forge j: stone = 0;
+    while (j < k) {
+        _dl_put_byte(out + j, _dl_u8(tmp + k - 1 - j));
+        j = j + 1;
+    }
+    _dl_put_byte(out + k, 0);
+    return out as obsidian;
+}
+
+// ---------------------------------------------------------------- arquivo
+// le o arquivo inteiro num mapa anonimo; o tamanho fica em __dl_rd_len (0 = nao leu)
+vein _dl_readfile(path: obsidian) -> stone {
+    __dl_rd_len = 0;
+    forge fd: i32 = open(path, 524288, 0);
+    if (fd < 0) { return 0; }
+    forge size: stone = lseek(fd, 0, 2);
+    if (size <= 0) {
+        close(fd);
+        return 0;
+    }
+    lseek(fd, 0, 0);
+    forge buf: stone = _nl_map(size);
+    if (buf == 0) {
+        close(fd);
+        return 0;
+    }
+    forge done: stone = 0;
+    while (done < size) {
+        forge r: stone = read(fd, (buf + done) as *stone, size - done);
+        if (r <= 0) {
+            close(fd);
+            _sd_munmap(buf, size);
+            return 0;
+        }
+        done = done + r;
+    }
+    close(fd);
+    __dl_rd_len = size;
+    return buf;
+}
+
+// 1 = ELF64 ET_DYN da arquitetura do runtime; 2 = ELF64 ET_DYN de outra arquitetura; 0 = outra coisa
+vein _dl_elf_kind(buf: stone, size: stone) -> stone {
+    if (size < 64) { return 0; }
+    if (_dl_u8(buf) != 127 || _dl_u8(buf + 1) != 69 || _dl_u8(buf + 2) != 76 || _dl_u8(buf + 3) != 70) { return 0; }
+    if (_dl_u8(buf + 4) != 2 || _dl_u8(buf + 5) != 1) { return 0; }
+    if (_nl_u16(buf + 16) != 3) { return 0; }
+    if (_nl_u16(buf + 18) != _nl_dl_machine()) { return 2; }
+    return 1;
+}
+
+// ---------------------------------------------------------------- simbolos
+vein _dl_gnu_hash(name: stone) -> stone {
+    forge h: stone = 5381;
+    forge i: stone = 0;
+    forge c: stone = _dl_u8(name);
+    while (c != 0) {
+        h = (h * 33 + c) & 4294967295;
+        i = i + 1;
+        c = _dl_u8(name + i);
+    }
+    return h;
+}
+
+vein _dl_sysv_hash(name: stone) -> stone {
+    forge h: stone = 0;
+    forge i: stone = 0;
+    forge c: stone = _dl_u8(name);
+    while (c != 0) {
+        h = ((h << 4) + c) & 4294967295;
+        forge g: stone = h & 4026531840;
+        h = (h ^ (g >> 24)) & 268435455;
+        i = i + 1;
+        c = _dl_u8(name + i);
+    }
+    return h;
+}
+
+// simbolo definido (secao != 0) e global ou fraco
+vein _dl_defined(sym: stone) -> bool {
+    if (_nl_u16(sym + 6) == 0) { return false; }
+    forge bind: stone = _dl_u8(sym + 4) >> 4;
+    if (bind == 1 || bind == 2) { return true; }
+    return false;
+}
+
+vein _dl_symval(node: stone, sym: stone) -> stone {
+    // SHN_ABS (65521): valor absoluto
+    if (_nl_u16(sym + 6) == 65521) { return _nl_u64(sym + 8); }
+    return _dl_get(node, 1) + _nl_u64(sym + 8);
+}
+
+vein _dl_lookup_gnu(node: stone, name: obsidian) -> stone {
+    forge gh: stone = _dl_gnu_hash(name as stone);
+    forge g: stone = _dl_get(node, 9);
+    forge nb: stone = _nl_u32(g);
+    forge symoff: stone = _nl_u32(g + 4);
+    forge bloomsz: stone = _nl_u32(g + 8);
+    if (nb == 0) { return 0; }
+    forge buckets: stone = g + 16 + bloomsz * 8;
+    forge chains: stone = buckets + nb * 4;
+    forge i: stone = _nl_u32(buckets + (gh % nb) * 4);
+    if (i == 0 || i < symoff) { return 0; }
+    forge symtab: stone = _dl_get(node, 6);
+    forge strtab: stone = _dl_get(node, 7);
+    forge fim: bool = false;
+    while (!fim) {
+        forge ch: stone = _nl_u32(chains + (i - symoff) * 4);
+        if (ch / 2 == gh / 2) {
+            forge sym: stone = symtab + i * 24;
+            if (_dl_defined(sym) && strcmp(name, (strtab + _nl_u32(sym)) as obsidian) == 0) {
+                return _dl_symval(node, sym);
+            }
+        }
+        if (ch % 2 == 1) { fim = true; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+vein _dl_lookup_sysv(node: stone, name: obsidian) -> stone {
+    forge ht: stone = _dl_get(node, 8);
+    forge nb: stone = _nl_u32(ht);
+    if (nb == 0) { return 0; }
+    forge buckets: stone = ht + 8;
+    forge chains: stone = buckets + nb * 4;
+    forge symtab: stone = _dl_get(node, 6);
+    forge strtab: stone = _dl_get(node, 7);
+    forge i: stone = _nl_u32(buckets + (_dl_sysv_hash(name as stone) % nb) * 4);
+    while (i != 0) {
+        forge sym: stone = symtab + i * 24;
+        if (_dl_defined(sym) && strcmp(name, (strtab + _nl_u32(sym)) as obsidian) == 0) {
+            return _dl_symval(node, sym);
+        }
+        i = _nl_u32(chains + i * 4);
+    }
+    return 0;
+}
+
+// endereco do simbolo que esta biblioteca define (0 se nao define)
+vein _dl_lookup_in(node: stone, name: obsidian) -> stone {
+    if (_dl_get(node, 9) != 0) { return _dl_lookup_gnu(node, name); }
+    if (_dl_get(node, 8) != 0) { return _dl_lookup_sysv(node, name); }
+    return 0;
+}
+
+// busca em todas as bibliotecas carregadas, na ordem de carga
+vein _dl_lookup_global(name: obsidian) -> stone {
+    forge n: stone = __dl_first;
+    while (n != 0) {
+        forge r: stone = _dl_lookup_in(n, name);
+        if (r != 0) { return r; }
+        n = _dl_get(n, 0);
+    }
+    return 0;
+}
+
+// simbolos do proprio runtime que um .so pode importar (C freestanding e OFS sem libc)
+vein _dl_builtin(name: obsidian) -> stone {
+    if (strcmp(name, "memcpy") == 0) { forge f1: vein(*stone, *stone, stone) -> *stone = memcpy; return f1 as stone; }
+    if (strcmp(name, "memmove") == 0) { forge f2: vein(*stone, *stone, stone) -> *stone = memmove; return f2 as stone; }
+    if (strcmp(name, "memset") == 0) { forge f3: vein(*stone, i32, stone) -> *stone = memset; return f3 as stone; }
+    if (strcmp(name, "memcmp") == 0) { forge f4: vein(*stone, *stone, stone) -> i32 = memcmp; return f4 as stone; }
+    if (strcmp(name, "strlen") == 0) { forge f5: vein(obsidian) -> stone = strlen; return f5 as stone; }
+    if (strcmp(name, "strcmp") == 0) { forge f6: vein(obsidian, obsidian) -> i32 = strcmp; return f6 as stone; }
+    if (strcmp(name, "malloc") == 0) { forge f7: vein(stone) -> *stone = malloc; return f7 as stone; }
+    if (strcmp(name, "calloc") == 0) { forge f8: vein(stone, stone) -> *stone = calloc; return f8 as stone; }
+    if (strcmp(name, "realloc") == 0) { forge f9: vein(*stone, stone) -> *stone = realloc; return f9 as stone; }
+    if (strcmp(name, "free") == 0) { forge fa: vein(*stone) -> void = free; return fa as stone; }
+    return 0;
+}
+
+// endereco de um simbolo para uma relocacao: -1 = erro (dlerror), 0 = fraco e ausente
+vein _dl_sym_addr(node: stone, symi: stone) -> stone {
+    if (symi == 0) { return 0; }
+    forge sym: stone = _dl_get(node, 6) + symi * 24;
+    if (_nl_u16(sym + 6) != 0) { return _dl_symval(node, sym); }
+    forge name: obsidian = (_dl_get(node, 7) + _nl_u32(sym)) as obsidian;
+    forge r: stone = _dl_lookup_global(name);
+    if (r != 0) { return r; }
+    r = _dl_builtin(name);
+    if (r != 0) { return r; }
+    if (_dl_u8(sym + 4) >> 4 == 2) { return 0; }
+    _dl_fail("ofs: dlopen(", _dl_get(node, 4) as obsidian, "): simbolo indefinido: ", name);
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------- relocacoes e inicializacao
+vein _dl_reloc_one(node: stone, e: stone) -> bool {
+    forge where: stone = _dl_get(node, 1) + _nl_u64(e);
+    forge info: stone = _nl_u64(e + 8);
+    forge addend: stone = _nl_u64(e + 16);
+    forge typ: stone = info & 4294967295;
+    forge symi: stone = info >> 32;
+    if (typ == 0) { return true; }
+    if (typ == _nl_dl_t_rel()) {
+        _nl_put_u64(where, _dl_get(node, 1) + addend);
+        return true;
+    }
+    if (typ == _nl_dl_t_abs64() || typ == _nl_dl_t_glob() || typ == _nl_dl_t_jump()) {
+        forge s: stone = _dl_sym_addr(node, symi);
+        if (s < 0) { return false; }
+        if (typ == _nl_dl_t_abs64()) {
+            _nl_put_u64(where, s + addend);
+        } else {
+            _nl_put_u64(where, s);
+        }
+        return true;
+    }
+    _dl_fail("ofs: dlopen(", _dl_get(node, 4) as obsidian, "): relocacao de tipo ", _dl_cat(_dl_num(typ), " nao suportada (TLS ou IFUNC: so com a libc)"));
+    return false;
+}
+
+vein _dl_reloc_table(node: stone, tab: stone, sz: stone) -> bool {
+    forge off: stone = 0;
+    while (off + 24 <= sz) {
+        if (!_dl_reloc_one(node, tab + off)) { return false; }
+        off = off + 24;
+    }
+    return true;
+}
+
+// DT_RELR (formato compacto, so RELATIVE): uma palavra par = endereco (+1 palavra); impar = mapa de
+// bits das 63 palavras seguintes (bit i = relocar where + i * 8), e avanca 63 palavras
+vein _dl_relr(node: stone) -> void {
+    forge base: stone = _dl_get(node, 1);
+    forge p: stone = _dl_get(node, 27);
+    forge n: stone = _dl_get(node, 28) / 8;
+    forge where: stone = 0;
+    forge i: stone = 0;
+    while (i < n) {
+        forge e: stone = _nl_u64(p + i * 8);
+        i = i + 1;
+        if (e % 2 == 0) {
+            where = base + e;
+            _nl_put_u64(where, _nl_u64(where) + base);
+            where = where + 8;
+        } else {
+            forge x: stone = e;
+            forge j: stone = 0;
+            forge fim: bool = false;
+            while (!fim) {
+                x = x >> 1;
+                if (x == 0) {
+                    fim = true;
+                } else {
+                    if (x % 2 == 1) {
+                        forge w: stone = where + j * 8;
+                        _nl_put_u64(w, _nl_u64(w) + base);
+                    }
+                    j = j + 1;
+                }
+            }
+            where = where + 63 * 8;
+        }
+    }
+}
+
+vein _dl_reloc_node(node: stone) -> bool {
+    _dl_relr(node);
+    if (!_dl_reloc_table(node, _dl_get(node, 10), _dl_get(node, 11))) { return false; }
+    if (!_dl_reloc_table(node, _dl_get(node, 12), _dl_get(node, 13))) { return false; }
+    return true;
+}
+
+// init: DT_INIT e DT_INIT_ARRAY, com argc/argv do programa (como a glibc)
+vein _dl_run_init(node: stone) -> void {
+    forge argc: stone = __ofs_nl_argc;
+    forge argv: stone = __ofs_nl_argv;
+    // biblioteca gerada pelo OFS: os globais com valor inicial saem de __ofs_init_globals (como no main)
+    forge ig: stone = _dl_lookup_in(node, "__ofs_init_globals");
+    if (ig != 0) { _nl_call2(ig, 0, 0); }
+    forge f: stone = _dl_get(node, 14);
+    if (f != 0) { _nl_call2(f, argc, argv); }
+    forge arr: stone = _dl_get(node, 15);
+    forge n: stone = _dl_get(node, 16) / 8;
+    forge k: stone = 0;
+    while (k < n) {
+        forge fn: stone = _nl_u64(arr + k * 8);
+        if (fn != 0 && fn != 0 - 1) { _nl_call2(fn, argc, argv); }
+        k = k + 1;
+    }
+}
+
+// fini: DT_FINI_ARRAY ao contrario, depois DT_FINI
+vein _dl_run_fini(node: stone) -> void {
+    forge arr: stone = _dl_get(node, 18);
+    forge n: stone = _dl_get(node, 19) / 8;
+    while (n > 0) {
+        n = n - 1;
+        forge fn: stone = _nl_u64(arr + n * 8);
+        if (fn != 0 && fn != 0 - 1) { _nl_call2(fn, 0, 0); }
+    }
+    forge f: stone = _dl_get(node, 17);
+    if (f != 0) { _nl_call2(f, 0, 0); }
+}
+
+// protecao final de cada PT_LOAD (lido do arquivo ainda mapeado)
+vein _dl_protege(node: stone, buf: stone) -> bool {
+    forge pg: stone = _dl_pagesz();
+    forge phoff: stone = _nl_u64(buf + 32);
+    forge phnum: stone = _nl_u16(buf + 56);
+    forge minv: stone = _dl_get(node, 24);
+    forge map: stone = _dl_get(node, 2);
+    forge i: stone = 0;
+    while (i < phnum) {
+        forge ph: stone = buf + phoff + i * 56;
+        if (_nl_u32(ph) == 1) {
+            forge rel: stone = _nl_u64(ph + 16) - minv;
+            forge msz: stone = _nl_u64(ph + 40);
+            forge fl: stone = _nl_u32(ph + 4);
+            forge prot: stone = 0;
+            if (fl % 8 >= 4) { prot = prot + 1; }
+            if (fl % 4 >= 2) { prot = prot + 2; }
+            if (fl % 2 == 1) { prot = prot + 4; }
+            forge ini: stone = map + _dl_down(rel, pg);
+            forge fim: stone = map + _dl_up(rel + msz, pg);
+            forge r: stone = _sd_sc6(_nl_nr_mprotect(), ini, fim - ini, prot, 0, 0, 0);
+            if (r < 0) {
+                _dl_fail("ofs: dlopen(", _dl_get(node, 4) as obsidian, "): mprotect falhou", "");
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- lista de bibliotecas
+vein _dl_link(node: stone) -> void {
+    _dl_set(node, 0, 0);
+    if (__dl_first == 0) {
+        __dl_first = node;
+    } else {
+        _dl_set(__dl_last, 0, node);
+    }
+    __dl_last = node;
+}
+
+vein _dl_unlink(node: stone) -> void {
+    if (__dl_first == node) {
+        __dl_first = _dl_get(node, 0);
+        if (__dl_last == node) { __dl_last = 0; }
+        return;
+    }
+    forge p: stone = __dl_first;
+    while (p != 0) {
+        if (_dl_get(p, 0) == node) {
+            _dl_set(p, 0, _dl_get(node, 0));
+            if (__dl_last == node) { __dl_last = p; }
+            return;
+        }
+        p = _dl_get(p, 0);
+    }
+}
+
+vein _dl_unmap_node(node: stone) -> void {
+    if (_dl_get(node, 2) != 0) { _sd_munmap(_dl_get(node, 2), _dl_get(node, 3)); }
+    _dl_set(node, 2, 0);
+}
+
+// solta as dependencias (cada uma perde uma contagem; zera-se a que chegar a 0)
+vein _dl_release_deps(node: stone) -> void {
+    forge deps: stone = _dl_get(node, 21);
+    forge nd: stone = _dl_get(node, 22);
+    forge k: stone = 0;
+    while (k < nd) {
+        forge d: stone = _nl_u64(deps + k * 8);
+        _nl_put_u64(deps + k * 8, 0);
+        if (d != 0) { _dl_release(d); }
+        k = k + 1;
+    }
+}
+
+// um uso a menos; no zero: fini, tira da lista, desmapeia e solta as dependencias
+vein _dl_release(node: stone) -> void {
+    if (node == 0) { return; }
+    forge r: stone = _dl_get(node, 20) - 1;
+    _dl_set(node, 20, r);
+    if (r > 0) { return; }
+    _dl_run_fini(node);
+    _dl_unlink(node);
+    _dl_release_deps(node);
+    _dl_unmap_node(node);
+}
+
+// ---------------------------------------------------------------- busca de bibliotecas
+vein _dl_strchr_barra(s: obsidian) -> bool {
+    forge i: stone = 0;
+    forge c: stone = _dl_u8(s as stone);
+    while (c != 0) {
+        if (c == 47) { return true; }
+        i = i + 1;
+        c = _dl_u8((s as stone) + i);
+    }
+    return false;
+}
+
+vein _dl_basename(p: obsidian) -> obsidian {
+    forge i: stone = strlen(p) - 1;
+    while (i >= 0) {
+        if (_dl_u8((p as stone) + i) == 47) { return ((p as stone) + i + 1) as obsidian; }
+        i = i - 1;
+    }
+    return p;
+}
+
+// pasta de um caminho ("/" para a raiz, "." se nao tem barra)
+vein _dl_dirname(p: obsidian) -> obsidian {
+    forge i: stone = strlen(p) - 1;
+    while (i >= 0) {
+        if (_dl_u8((p as stone) + i) == 47) {
+            if (i == 0) { return "/"; }
+            return _dl_copia(p as stone, i);
+        }
+        i = i - 1;
+    }
+    return ".";
+}
+
+vein _dl_copia(ini: stone, tam: stone) -> obsidian {
+    forge p: stone = malloc(tam + 1) as stone;
+    memcpy(p as *stone, ini as *stone, tam);
+    _dl_put_byte(p + tam, 0);
+    return p as obsidian;
+}
+
+// prefixo de texto (s comeca com pref)
+vein _dl_comeca(s: obsidian, pref: obsidian) -> bool {
+    forge n: stone = strlen(pref);
+    forge i: stone = 0;
+    while (i < n) {
+        if (_dl_u8((s as stone) + i) != _dl_u8((pref as stone) + i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// bibliotecas que dependem da libc: recusadas com motivo (a glibc nao sobe sem libc)
+vein _dl_e_libc(name: obsidian) -> bool {
+    if (_dl_comeca(name, "libc.so") || _dl_comeca(name, "libm.so") || _dl_comeca(name, "libdl.so")) { return true; }
+    if (_dl_comeca(name, "libpthread.so") || _dl_comeca(name, "librt.so") || _dl_comeca(name, "ld-linux")) { return true; }
+    return false;
+}
+
+// ja carregada: pelo caminho, pelo soname ou pelo nome do arquivo
+vein _dl_find_loaded(name: obsidian) -> stone {
+    forge n: stone = __dl_first;
+    while (n != 0) {
+        if (strcmp(name, _dl_get(n, 4) as obsidian) == 0) { return n; }
+        if (_dl_get(n, 5) != 0 && strcmp(name, _dl_get(n, 5) as obsidian) == 0) { return n; }
+        if (strcmp(name, _dl_basename(_dl_get(n, 4) as obsidian)) == 0) { return n; }
+        n = _dl_get(n, 0);
+    }
+    return 0;
+}
+
+// copia [ini, ini+tam) de uma lista de pastas trocando $ORIGIN pela pasta de origem
+vein _dl_pasta(ini: stone, tam: stone, origem: obsidian) -> obsidian {
+    forge pre: obsidian = "$ORIGIN";
+    if (tam >= 7 && _dl_comeca((ini as obsidian), pre)) {
+        return _dl_cat(origem, _dl_copia(ini + 7, tam - 7));
+    }
+    return _dl_copia(ini, tam);
+}
+
+// procura name em uma lista de pastas separadas por ':' (LD_LIBRARY_PATH ou RUNPATH)
+vein _dl_em_lista(lista: obsidian, name: obsidian, origem: obsidian) -> stone {
+    if (lista == null) { return 0; }
+    forge p: stone = lista as stone;
+    forge fim: bool = false;
+    while (!fim) {
+        forge ini: stone = p;
+        while (_dl_u8(p) != 58 && _dl_u8(p) != 0) { p = p + 1; }
+        forge tam: stone = p - ini;
+        if (tam > 0) {
+            forge dir: obsidian = _dl_pasta(ini, tam, origem);
+            forge n: stone = _dl_load_file(_dl_cat(_dl_cat(dir, "/"), name), false);
+            if (n != 0 || __dl_err != 0) { return n; }
+        }
+        if (_dl_u8(p) == 0) { fim = true; } else { p = p + 1; }
+    }
+    return 0;
+}
+
+// procura um nome (sem barra): LD_LIBRARY_PATH, RUNPATH de quem pede, pastas padrao da arquitetura
+vein _dl_search(name: obsidian, pai: stone) -> stone {
+    forge n: stone = _dl_em_lista(getenv("LD_LIBRARY_PATH"), name, "");
+    if (n != 0 || __dl_err != 0) { return n; }
+    if (pai != 0 && _dl_get(pai, 23) != 0) {
+        forge origem: obsidian = _dl_dirname(_dl_get(pai, 4) as obsidian);
+        n = _dl_em_lista(_dl_get(pai, 23) as obsidian, name, origem);
+        if (n != 0 || __dl_err != 0) { return n; }
+    }
+    forge i: stone = 0;
+    while (i < 9) {
+        n = _dl_load_file(_dl_cat(_dl_cat(_dl_pasta_padrao(i), "/"), name), false);
+        if (n != 0 || __dl_err != 0) { return n; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+vein _dl_pasta_padrao(i: stone) -> obsidian {
+    if (i == 0) { return "/lib/x86_64-linux-gnu"; }
+    if (i == 1) { return "/usr/lib/x86_64-linux-gnu"; }
+    if (i == 2) { return "/lib/aarch64-linux-gnu"; }
+    if (i == 3) { return "/usr/lib/aarch64-linux-gnu"; }
+    if (i == 4) { return "/lib64"; }
+    if (i == 5) { return "/usr/lib64"; }
+    if (i == 6) { return "/lib"; }
+    if (i == 7) { return "/usr/lib"; }
+    return "/usr/local/lib";
+}
+
+// dependencia (DT_NEEDED): ja carregada reusa (contagem +1); senao procura e carrega
+vein _dl_need(name: obsidian, pai: stone) -> stone {
+    forge n: stone = _dl_find_loaded(name);
+    if (n != 0) {
+        _dl_set(n, 20, _dl_get(n, 20) + 1);
+        return n;
+    }
+    if (_dl_e_libc(name)) {
+        _dl_fail("ofs: dlopen: a biblioteca '", name, "' depende da libc (glibc): o carregador do runtime sem libc nao a carrega. Use a via com libc (OFS_LIBC=on)", "");
+        return 0;
+    }
+    forge r: stone = 0;
+    if (_dl_strchr_barra(name)) {
+        r = _dl_load_file(name, false);
+    } else {
+        r = _dl_search(name, pai);
+    }
+    if (r == 0 && __dl_err == 0) {
+        _dl_fail("ofs: dlopen: nao achei a dependencia '", name, "' (procurei em LD_LIBRARY_PATH, no RUNPATH e nas pastas padrao)", "");
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------- carga
+// le o cabecalho e os segmentos: mapa, copia dos PT_LOAD, campos do no (ainda sem dependencias)
+vein _dl_map_image(path: obsidian, buf: stone, size: stone) -> stone {
+    forge pg: stone = _dl_pagesz();
+    forge phoff: stone = _nl_u64(buf + 32);
+    forge phnum: stone = _nl_u16(buf + 56);
+    if (_nl_u16(buf + 54) != 56 || phoff + phnum * 56 > size) {
+        _dl_fail("ofs: dlopen: '", path, "': cabecalho ELF invalido", "");
+        return 0;
+    }
+    forge temload: bool = false;
+    forge minv: stone = 0;
+    forge maxe: stone = 0;
+    forge dynv: stone = 0;
+    forge i: stone = 0;
+    while (i < phnum) {
+        forge ph: stone = buf + phoff + i * 56;
+        forge pt: stone = _nl_u32(ph);
+        if (pt == 1) {
+            forge va: stone = _nl_u64(ph + 16);
+            forge pv: stone = _dl_down(va, pg);
+            if (!temload || pv < minv) { minv = pv; }
+            if (va + _nl_u64(ph + 40) > maxe) { maxe = va + _nl_u64(ph + 40); }
+            temload = true;
+        }
+        if (pt == 2) { dynv = _nl_u64(ph + 16); }
+        if (pt == 7) {
+            _dl_fail("ofs: dlopen: '", path, "' usa TLS (variaveis thread_local, PT_TLS): nao carrega no runtime sem libc", "");
+            return 0;
+        }
+        i = i + 1;
+    }
+    if (!temload || dynv == 0) {
+        _dl_fail("ofs: dlopen: '", path, "' sem PT_LOAD ou PT_DYNAMIC", "");
+        return 0;
+    }
+    forge span: stone = _dl_up(maxe - minv, pg);
+    forge map: stone = _nl_map(span);
+    if (map == 0) {
+        _dl_fail("ofs: dlopen: sem memoria para '", path, "'", "");
+        return 0;
+    }
+    forge base: stone = map - minv;
+    i = 0;
+    while (i < phnum) {
+        forge ph2: stone = buf + phoff + i * 56;
+        if (_nl_u32(ph2) == 1) {
+            forge off: stone = _nl_u64(ph2 + 8);
+            forge fsz: stone = _nl_u64(ph2 + 32);
+            if (off + fsz > size) {
+                _sd_munmap(map, span);
+                _dl_fail("ofs: dlopen: '", path, "' segmento alem do fim do arquivo", "");
+                return 0;
+            }
+            memcpy((base + _nl_u64(ph2 + 16)) as *stone, (buf + off) as *stone, fsz);
+        }
+        i = i + 1;
+    }
+    forge node: stone = calloc(1, 32 * 8) as stone;   // 32 campos (0..28 em uso)
+    _dl_set(node, 1, base);
+    _dl_set(node, 2, map);
+    _dl_set(node, 3, span);
+    _dl_set(node, 4, _dl_strdup(path) as stone);
+    _dl_set(node, 20, 1);
+    _dl_set(node, 24, minv);
+    _dl_set(node, 25, dynv);
+    // secao dinamica: os textos (soname, runpath, DT_NEEDED) so valem depois de achar a strtab
+    forge soff: stone = 0 - 1;
+    forge roff: stone = 0 - 1;
+    forge nd: stone = 0;
+    forge d: stone = base + dynv;
+    forge fim: bool = false;
+    while (!fim) {
+        forge tag: stone = _nl_u64(d);
+        forge val: stone = _nl_u64(d + 8);
+        if (tag == 0) { fim = true; }
+        if (tag == 1) { nd = nd + 1; }
+        if (tag == 4) { _dl_set(node, 8, base + val); }
+        if (tag == 5) { _dl_set(node, 7, base + val); }
+        if (tag == 6) { _dl_set(node, 6, base + val); }
+        if (tag == 7) { _dl_set(node, 10, base + val); }
+        if (tag == 8) { _dl_set(node, 11, val); }
+        if (tag == 14) { soff = val; }
+        if (tag == 29) { roff = val; }
+        if (tag == 12) { _dl_set(node, 14, base + val); }
+        if (tag == 13) { _dl_set(node, 17, base + val); }
+        if (tag == 20) {
+            if (val != 7) {
+                _dl_fail("ofs: dlopen: '", path, "': relocacoes do tipo REL (32 bits) nao suportadas", "");
+                return 0;
+            }
+        }
+        if (tag == 23) { _dl_set(node, 12, base + val); }
+        if (tag == 2) { _dl_set(node, 13, val); }
+        if (tag == 25) { _dl_set(node, 15, base + val); }
+        if (tag == 26) { _dl_set(node, 18, base + val); }
+        if (tag == 27) { _dl_set(node, 16, val); }
+        if (tag == 28) { _dl_set(node, 19, val); }
+        if (tag == 17 || tag == 18) {
+            if (tag == 18 && val > 0 || tag == 17 && val != 0) {
+                _dl_fail("ofs: dlopen: '", path, "': relocacoes REL (32 bits) nao suportadas", "");
+                return 0;
+            }
+        }
+        if (tag == 36) { _dl_set(node, 27, base + val); }
+        if (tag == 35) { _dl_set(node, 28, val); }
+        if (tag == 0x6ffffef5) { _dl_set(node, 9, base + val); }
+        d = d + 16;
+    }
+    if (_dl_get(node, 7) == 0 || _dl_get(node, 6) == 0 || (_dl_get(node, 8) == 0 && _dl_get(node, 9) == 0)) {
+        _sd_munmap(map, span);
+        _dl_fail("ofs: dlopen: '", path, "' sem tabela de simbolos (DT_SYMTAB, DT_STRTAB, DT_HASH ou DT_GNU_HASH)", "");
+        return 0;
+    }
+    if (soff >= 0) { _dl_set(node, 5, _dl_strdup((_dl_get(node, 7) + soff) as obsidian) as stone); }
+    if (roff >= 0) { _dl_set(node, 23, _dl_strdup((_dl_get(node, 7) + roff) as obsidian) as stone); }
+    // dependencias: deslocamentos dos DT_NEEDED num vetor (o caminho do arquivo e lido depois)
+    forge offs: stone = calloc(nd + 1, 8) as stone;
+    forge deps: stone = calloc(nd + 1, 8) as stone;
+    _dl_set(node, 26, offs);
+    _dl_set(node, 21, deps);
+    _dl_set(node, 22, nd);
+    forge k: stone = 0;
+    d = base + dynv;
+    fim = false;
+    while (!fim) {
+        forge tag2: stone = _nl_u64(d);
+        if (tag2 == 0) { fim = true; }
+        if (tag2 == 1) {
+            _nl_put_u64(offs + k * 8, _nl_u64(d + 8));
+            k = k + 1;
+        }
+        d = d + 16;
+    }
+    return node;
+}
+
+// relocacoes e carga das dependencias de um arquivo ja lido. Erro: 0 (dlerror); o no e desfeito.
+vein _dl_load_file(path: obsidian, strict: bool) -> stone {
+    forge ja: stone = _dl_find_loaded(path);
+    if (ja != 0 && strcmp(path, _dl_get(ja, 4) as obsidian) == 0) {
+        _dl_set(ja, 20, _dl_get(ja, 20) + 1);
+        return ja;
+    }
+    forge buf: stone = _dl_readfile(path);
+    if (buf == 0) {
+        if (strict) { _dl_fail("ofs: dlopen: nao abri '", path, "'", ""); }
+        return 0;
+    }
+    forge size: stone = __dl_rd_len;
+    forge kind: stone = _dl_elf_kind(buf, size);
+    if (kind != 1) {
+        if (strict) {
+            if (kind == 2) { _dl_fail("ofs: dlopen: '", path, "' e de outra arquitetura (o runtime e ", _nl_dl_nome()); }
+            else { _dl_fail("ofs: dlopen: '", path, "' nao e uma biblioteca ELF64 compartilhada", ""); }
+        }
+        _sd_munmap(buf, size);
+        return 0;
+    }
+    forge node: stone = _dl_map_image(path, buf, size);
+    if (node == 0) {
+        _sd_munmap(buf, size);
+        return 0;
+    }
+    // dependencias antes de relocar esta biblioteca
+    forge nd: stone = _dl_get(node, 22);
+    forge offs: stone = _dl_get(node, 26);
+    forge deps: stone = _dl_get(node, 21);
+    forge k: stone = 0;
+    forge ok: bool = true;
+    while (k < nd && ok) {
+        forge nome: obsidian = (_dl_get(node, 7) + _nl_u64(offs + k * 8)) as obsidian;
+        forge dep: stone = _dl_need(nome, node);
+        if (dep == 0) {
+            ok = false;
+        } else {
+            _nl_put_u64(deps + k * 8, dep);
+        }
+        k = k + 1;
+    }
+    if (!ok) {
+        _dl_release_deps(node);
+        _dl_unmap_node(node);
+        _sd_munmap(buf, size);
+        return 0;
+    }
+    _dl_link(node);
+    if (!_dl_reloc_node(node) || !_dl_protege(node, buf)) {
+        _dl_unlink(node);
+        _dl_release_deps(node);
+        _dl_unmap_node(node);
+        _sd_munmap(buf, size);
+        return 0;
+    }
+    _sd_munmap(buf, size);
+    _dl_run_init(node);
+    return node;
+}
+
+// ---------------------------------------------------------------- API
+// dlsym pelo hook (proc_libc.ofs: __dl_sym_fn): handle 1 ou 0 = busca global
+vein _dl_sym_impl(h: stone, name: stone) -> stone {
+    forge nm: obsidian = name as obsidian;
+    if (name == 0) { return 0; }
+    if (h > 1) {
+        forge own: stone = _dl_lookup_in(h, nm);
+        if (own != 0) { return own; }
+    }
+    forge r: stone = _dl_lookup_global(nm);
+    if (r != 0) { return r; }
+    r = _dl_builtin(nm);
+    if (r != 0) { return r; }
+    _dl_fail("ofs: dlsym(", nm, "): simbolo nao encontrado", "");
+    return 0;
+}
+
+vein dlopen(path: obsidian, flags: i32) -> *stone {
+    if (path == null) {
+        forge h: *stone = null;
+        fracture { h = 1 as *stone; }
+        return h;
+    }
+    __dl_err = 0;
+    __dl_sym_fn = _dl_sym_impl;
+    forge n: stone = 0;
+    if (_dl_strchr_barra(path)) {
+        n = _dl_load_file(path, true);
+    } else {
+        n = _dl_find_loaded(path);
+        if (n != 0) {
+            _dl_set(n, 20, _dl_get(n, 20) + 1);
+        } else {
+            n = _dl_search(path, 0);
+            if (n == 0 && __dl_err == 0) {
+                _dl_fail("ofs: dlopen: nao achei '", path, "' (procurei em LD_LIBRARY_PATH e nas pastas padrao)", "");
+            }
+        }
+    }
+    if (n == 0) { return null; }
+    return n as *stone;
+}
+
+vein dlclose(h: *stone) -> i32 {
+    forge n: stone = h as stone;
+    if (n == 0 || n == 1) { return 0; }
+    _dl_release(n);
+    return 0;
+}

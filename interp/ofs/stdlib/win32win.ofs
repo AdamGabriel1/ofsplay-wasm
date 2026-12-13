@@ -1,0 +1,1016 @@
+// OFS Standard Library — win32win: janela nativa do Windows (Win32), mesma interface
+// publica do x11win, do wlwin e do cocoa_macos (ofswin escolhe: no alvo Windows,
+// `attach {ofswin}` pega ofswin_windows.ofs, que usa este modulo):
+//
+//   win32win.open("Meu App", 1280, 800)
+//   while (win32win.is_open()) {
+//       forge ev = win32win.poll()
+//       while (ev != 0) { ... ev = win32win.poll() }
+//       win32win.present(cv)          // cv: Canvas 0xFFRRGGBB (o DIB de 32 bits do Windows)
+//       win32win.sleep_ms(8)
+//   }
+//
+// Como funciona:
+//   - user32, gdi32 e kernel32 sao abertos com LoadLibraryA e as funcoes saem por
+//     GetProcAddress (como o desktop_windows): nada novo no link, funciona com o C
+//     runtime do sistema e no --nolibc (so KERNEL32 no import table).
+//   - A classe da janela usa um WndProc escrito em OFS (fault_addr). Ele trata o que o
+//     Windows manda direto para a janela (fechar, tamanho, pintura, cursor) e guarda
+//     o resultado; teclado e mouse chegam pela fila (PeekMessageW) e viram eventos no
+//     poll(), como no X11.
+//   - Fechar (X da janela) vira EV_CLOSE e a janela continua aberta ate o programa
+//     chamar close(), como no x11win: da para perguntar "salvar antes de sair?".
+//   - present() copia o Canvas para um buffer proprio e o desenha com
+//     SetDIBitsToDevice (DIB 32 bits de cima para baixo). O mesmo buffer redesenha a
+//     janela em WM_PAINT (janela coberta, arrastar para redimensionar).
+//   - Teclas: ev_key no padrao X11 (keysyms: Return 65293, setas 65361..65364, F1 65470,
+//     letras em minusculo); ev_text e o texto digitado em UTF-8 (WM_CHAR, com pares
+//     substitutos, AltGr e teclas mortas). ev_mods: Shift 1, Ctrl 4, Alt 8, Windows 64.
+//   - Mouse: botoes como no X11 (1 esquerdo, 2 meio, 3 direito), roda em EV_WHEEL com
+//     ev_button -1 (cima), 1 (baixo), -2 (esquerda), 2 (direita); EV_LEAVE ao sair.
+//
+// Limitacoes desta versao: set_icon e no-op; scale() e sempre 1 (o processo pede
+// DPI-aware: 1 pixel do canvas = 1 pixel da tela); arrastar a borda para
+// redimensionar nao gera quadros novos ate soltar (o laco de redimensionar e do
+// Windows), mas a janela mostra o ultimo quadro.
+
+claim rift, abyss
+
+attach {F:canvas.ofs}
+
+extern vein LoadLibraryA(name: obsidian) -> stone
+extern vein GetProcAddress(mod: stone, name: obsidian) -> stone
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memcpy(dst: *stone, src: *stone, size: stone) -> *stone
+extern vein memset(dst: *stone, ch: i32, size: stone) -> *stone
+extern vein ofs_str_len(s: obsidian) -> stone
+extern vein ofs_str_char_at(s: obsidian, idx: stone) -> stone
+extern vein getenv(name: obsidian) -> obsidian
+
+namespace win32win {
+    // Tipos de evento (iguais aos de x11win, wlwin e cocoa_macos)
+    forge EV_NONE: stone = 0;
+    forge EV_KEY: stone = 1;
+    forge EV_MOUSE_DOWN: stone = 2;
+    forge EV_MOUSE_UP: stone = 3;
+    forge EV_MOUSE_MOVE: stone = 4;
+    forge EV_WHEEL: stone = 5;
+    forge EV_RESIZE: stone = 6;
+    forge EV_CLOSE: stone = 7;
+    forge EV_EXPOSE: stone = 8;
+    forge EV_LEAVE: stone = 9;
+    // arquivo solto na janela: caminho em ev_text (UTF-8), posicao em ev_x/ev_y; um evento por arquivo
+    forge EV_DROP: stone = 10;
+
+    forge CURSOR_ARROW: stone = 0;
+    forge CURSOR_HAND: stone = 1;
+    forge CURSOR_TEXT: stone = 2;
+
+    // Dados do ultimo evento
+    forge ev_x: stone = 0;
+    forge ev_y: stone = 0;
+    forge ev_button: stone = 0;
+    forge ev_key: stone = 0;
+    forge ev_text: obsidian = "";
+    forge ev_mods: stone = 0;
+
+    // Estado da janela
+    forge _open: bool = false;
+    forge _hwnd: stone = 0;
+    // tamanho minimo da area util (0 = sem) e o acrescimo da moldura (janela - area util)
+    forge _min_w: stone = 0;
+    forge _min_h: stone = 0;
+    forge _frame_w: stone = 0;
+    forge _frame_h: stone = 0;
+    forge _w: stone = 0;
+    forge _h: stone = 0;
+    forge _mx: stone = 0 - 1;
+    forge _my: stone = 0 - 1;
+    forge _tracking: bool = false;
+    forge _cursor: stone = 0;
+    forge _cur_arrow: stone = 0;
+    forge _cur_hand: stone = 0;
+    forge _cur_text: stone = 0;
+    // Pedidos guardados pelo WndProc (fechar, tamanho, pintura)
+    forge _want_close: bool = false;
+    forge _pend_w: stone = 0;
+    forge _pend_h: stone = 0;
+    forge _want_expose: bool = false;
+    // Ultimo quadro (copia do Canvas) e o cabecalho do DIB
+    forge _fb: stone = 0;
+    forge _fb_w: stone = 0;
+    forge _fb_h: stone = 0;
+    forge _bmi: stone = 0;
+    // Buffers fixos: MSG (48), RECT (16), PAINTSTRUCT (72), TRACKMOUSEEVENT (24), POINT (8), texto
+    forge _msg: stone = 0;
+    forge _msg2: stone = 0;
+    forge _rect: stone = 0;
+    forge _ps: stone = 0;
+    forge _tme: stone = 0;
+    forge _pt: stone = 0;
+    forge _txt: stone = 0;
+    forge _wbuf: stone = 0;
+    forge _hi_sur: stone = 0;
+    // arquivos soltos na janela (WM_DROPFILES), entregues um por poll()
+    forge _drops: Array<obsidian> = [];
+    forge _drop_x: stone = 0;
+    forge _drop_y: stone = 0;
+    // a tecla da vez ja passou pelo TranslateMessage (em _map)
+    forge _translated: bool = false;
+
+    // DLLs e funcoes
+    forge _u32: stone = 0;
+    forge _gdi: stone = 0;
+    forge _k32: stone = 0;
+    forge _p_defproc: stone = 0;
+    forge _p_peek: stone = 0;
+    forge _p_translate: stone = 0;
+    forge _p_dispatch: stone = 0;
+    forge _p_clientrect: stone = 0;
+    forge _p_getdc: stone = 0;
+    forge _p_releasedc: stone = 0;
+    forge _p_dibits: stone = 0;
+    forge _p_beginpaint: stone = 0;
+    forge _p_endpaint: stone = 0;
+    forge _p_keystate: stone = 0;
+    forge _p_setcursor: stone = 0;
+    forge _p_track: stone = 0;
+    forge _p_capture: stone = 0;
+    forge _p_release: stone = 0;
+    forge _p_s2c: stone = 0;
+    forge _p_settext: stone = 0;
+    forge _p_mb2wc: stone = 0;
+    forge _p_sleep: stone = 0;
+    forge _p_ticks: stone = 0;
+    forge _p_destroy: stone = 0;
+    forge _p_iswindow: stone = 0;
+    forge _p_invalidate: stone = 0;
+
+    // ── memoria ──────────────────────────────────────────────────────────
+    vein _w8(a: stone, v: stone) -> void {
+        fracture {
+            forge p: *u8 = a as *u8;
+            *p = (v & 255) as u8;
+        }
+    }
+
+    vein _w16(a: stone, v: stone) -> void {
+        _w8(a, v);
+        _w8(a + 1, v >> 8);
+    }
+
+    vein _w32(a: stone, v: stone) -> void {
+        fracture {
+            forge p: *u32 = a as *u32;
+            *p = (v & 4294967295) as u32;
+        }
+    }
+
+    vein _w64(a: stone, v: stone) -> void {
+        fracture {
+            forge p: *stone = a as *stone;
+            *p = v;
+        }
+    }
+
+    vein _r8(a: stone) -> stone {
+        fracture {
+            forge p: *u8 = a as *u8;
+            forge v: u8 = *p;
+            return v as stone;
+        }
+    }
+
+    vein _r32(a: stone) -> stone {
+        fracture {
+            forge p: *u32 = a as *u32;
+            forge v: u32 = *p;
+            return (v as stone) & 4294967295;
+        }
+    }
+
+    vein _r64(a: stone) -> stone {
+        fracture {
+            forge p: *stone = a as *stone;
+            return *p;
+        }
+    }
+
+    // inteiro de 32 bits com sinal (RECT, coordenadas)
+    vein _s32(v: stone) -> stone {
+        forge x = v & 4294967295;
+        if (x >= 2147483648) { return x - 4294967296; }
+        return x;
+    }
+
+    // inteiro de 16 bits com sinal (LOWORD/HIWORD de lParam e do delta da roda)
+    vein _s16(v: stone) -> stone {
+        forge x = v & 65535;
+        if (x >= 32768) { return x - 65536; }
+        return x;
+    }
+
+    vein _zalloc(n: stone) -> stone {
+        fracture {
+            forge p = ofs_alloc(n);
+            memset(p, 0 as i32, n);
+            return p as stone;
+        }
+    }
+
+    // ── chamadas por ponteiro (Win64: uma convencao so; i32 vai num registrador de 64 bits)
+    abyss vein _c0(f: stone) -> stone {
+        forge g = f as vein() -> stone;
+        return g();
+    }
+    abyss vein _c1(f: stone, a: stone) -> stone {
+        forge g = f as vein(stone) -> stone;
+        return g(a);
+    }
+    abyss vein _c2(f: stone, a: stone, b: stone) -> stone {
+        forge g = f as vein(stone, stone) -> stone;
+        return g(a, b);
+    }
+    abyss vein _c4(f: stone, a: stone, b: stone, c: stone, d: stone) -> stone {
+        forge g = f as vein(stone, stone, stone, stone) -> stone;
+        return g(a, b, c, d);
+    }
+    abyss vein _c5(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone) -> stone {
+        forge g = f as vein(stone, stone, stone, stone, stone) -> stone;
+        return g(a, b, c, d, e);
+    }
+    abyss vein _c6(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone, h: stone) -> stone {
+        forge g = f as vein(stone, stone, stone, stone, stone, stone) -> stone;
+        return g(a, b, c, d, e, h);
+    }
+    abyss vein _c12(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g6: stone, g7: stone, g8: stone, g9: stone, g10: stone, g11: stone, g12: stone) -> stone {
+        forge g = f as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone, stone, stone, stone) -> stone;
+        return g(a, b, c, d, e, g6, g7, g8, g9, g10, g11, g12);
+    }
+    abyss vein _c12dib(f: stone, a: stone, b: stone, c: stone, d: stone, e: stone, g6: stone, g7: stone, g8: stone, g9: stone, g10: stone, g11: stone, g12: stone) -> stone {
+        forge g = f as vein(stone, stone, stone, stone, stone, stone, stone, stone, stone, stone, stone, stone) -> stone;
+        return g(a, b, c, d, e, g6, g7, g8, g9, g10, g11, g12);
+    }
+
+    abyss vein _fn(dll: stone, name: obsidian) -> stone {
+        if (dll == 0) { return 0; }
+        return GetProcAddress(dll, name);
+    }
+
+    // Carrega as DLLs e as funcoes usadas no laco (uma vez)
+    abyss vein _load() -> bool {
+        if (_p_peek != 0) { return true; }
+        _u32 = LoadLibraryA("user32.dll");
+        _gdi = LoadLibraryA("gdi32.dll");
+        _k32 = LoadLibraryA("kernel32.dll");
+        if (_u32 == 0 || _gdi == 0 || _k32 == 0) { return false; }
+        _p_defproc = _fn(_u32, "DefWindowProcW");
+        _p_peek = _fn(_u32, "PeekMessageW");
+        _p_translate = _fn(_u32, "TranslateMessage");
+        _p_dispatch = _fn(_u32, "DispatchMessageW");
+        _p_clientrect = _fn(_u32, "GetClientRect");
+        _p_getdc = _fn(_u32, "GetDC");
+        _p_releasedc = _fn(_u32, "ReleaseDC");
+        _p_dibits = _fn(_gdi, "SetDIBitsToDevice");
+        _p_beginpaint = _fn(_u32, "BeginPaint");
+        _p_endpaint = _fn(_u32, "EndPaint");
+        _p_keystate = _fn(_u32, "GetKeyState");
+        _p_setcursor = _fn(_u32, "SetCursor");
+        _p_track = _fn(_u32, "TrackMouseEvent");
+        _p_capture = _fn(_u32, "SetCapture");
+        _p_release = _fn(_u32, "ReleaseCapture");
+        _p_s2c = _fn(_u32, "ScreenToClient");
+        _p_settext = _fn(_u32, "SetWindowTextW");
+        _p_mb2wc = _fn(_k32, "MultiByteToWideChar");
+        _p_sleep = _fn(_k32, "Sleep");
+        _p_ticks = _fn(_k32, "GetTickCount64");
+        _p_destroy = _fn(_u32, "DestroyWindow");
+        _p_iswindow = _fn(_u32, "IsWindow");
+        _p_invalidate = _fn(_u32, "InvalidateRect");
+        if (_p_defproc == 0 || _p_peek == 0 || _p_dibits == 0 || _p_mb2wc == 0) {
+            _p_peek = 0;
+            return false;
+        }
+        _msg = _zalloc(48);
+        _msg2 = _zalloc(48);
+        _rect = _zalloc(16);
+        _ps = _zalloc(72);
+        _tme = _zalloc(24);
+        _pt = _zalloc(8);
+        _txt = _zalloc(8);
+        _wbuf = _zalloc(2048);
+        _bmi = _zalloc(44);
+        return true;
+    }
+
+    // UTF-8 (texto OFS) -> UTF-16 com NUL em _wbuf (ate 1023 unidades) ou buffer novo
+    abyss vein _wide(s: obsidian) -> stone {
+        forge n = ofs_str_len(s);
+        forge cap = 1024;
+        forge buf = _wbuf;
+        if (n + 1 > cap) {
+            cap = n + 1;
+            buf = _zalloc(cap * 2);
+        }
+        // CP_UTF8 = 65001; -1 = ate o NUL (incluido)
+        forge r = _c6(_p_mb2wc, 65001, 0, s as stone, 0 - 1, buf, cap) & 4294967295;
+        if (r == 0) { _w16(buf, 0); }
+        return buf;
+    }
+
+    // ── WndProc (chamado pelo Windows, inclusive durante CreateWindowExW) ─────
+    // msg chega como UINT de 32 bits; o resto, de 64. Devolve LRESULT.
+    vein _wndproc(hwnd: stone, msg: u32, wp: stone, lp: stone) -> stone {
+        forge m = (msg as stone) & 4294967295;
+        if (m == 16) {
+            // WM_CLOSE: vira EV_CLOSE; quem fecha e o programa (close())
+            _want_close = true;
+            return 0;
+        }
+        if (m == 5) {
+            // WM_SIZE: largura no LOWORD, altura no HIWORD (0 quando minimizada)
+            forge nw = lp & 65535;
+            forge nh = (lp >> 16) & 65535;
+            if (nw > 0 && nh > 0) {
+                _pend_w = nw;
+                _pend_h = nh;
+            }
+            return 0;
+        }
+        if (m == 20) {
+            // WM_ERASEBKGND: o quadro cobre a janela inteira (sem piscar)
+            return 1;
+        }
+        if (m == 15) {
+            // WM_PAINT: redesenha o ultimo quadro
+            forge hdc = _c2(_p_beginpaint, hwnd, _ps);
+            if (hdc != 0) { _blit(hdc); }
+            _c2(_p_endpaint, hwnd, _ps);
+            _want_expose = true;
+            return 0;
+        }
+        if (m == 36 && (_min_w > 0 || _min_h > 0)) {
+            // WM_GETMINMAXINFO: ptMinTrackSize (x, y) em +24, tamanho da janela com a moldura
+            if (_min_w > 0) { _w32(lp + 24, _min_w + _frame_w); }
+            if (_min_h > 0) { _w32(lp + 28, _min_h + _frame_h); }
+            return 0;
+        }
+        if (m == 32) {
+            // WM_SETCURSOR: na area do cliente (HTCLIENT = 1) vale o cursor pedido
+            if ((lp & 65535) == 1 && _cursor != 0) {
+                _c1(_p_setcursor, _cursor);
+                return 1;
+            }
+        }
+        if (m == 2) {
+            // WM_DESTROY
+            _open = false;
+            return 0;
+        }
+        return _c4(_p_defproc, hwnd, m, wp, lp);
+    }
+
+    // Desenha _fb (o ultimo quadro) no DC
+    abyss vein _blit(hdc: stone) -> void {
+        if (_fb == 0 || _fb_w <= 0 || _fb_h <= 0) { return; }
+        // BITMAPINFOHEADER: 40 bytes, altura negativa = linhas de cima para baixo
+        _w32(_bmi, 40);
+        _w32(_bmi + 4, _fb_w);
+        _w32(_bmi + 8, 0 - _fb_h);
+        _w16(_bmi + 12, 1);
+        _w16(_bmi + 14, 32);
+        _w32(_bmi + 16, 0);
+        // SetDIBitsToDevice(hdc, xDest, yDest, w, h, xSrc, ySrc, StartScan, cLines, bits, bmi, DIB_RGB_COLORS)
+        _c12dib(_p_dibits, hdc, 0, 0, _fb_w, _fb_h, 0, 0, 0, _fb_h, _fb, _bmi, 0);
+    }
+
+    // ── abrir e fechar ──────────────────────────────────────────────────────
+    abyss vein open(title: obsidian, w: stone, h: stone) -> bool {
+        if (_open) { return true; }
+        if (!_load()) {
+            echo("[win32win] user32/gdi32 nao carregaram");
+            return false;
+        }
+        // 1 pixel do canvas = 1 pixel da tela (sem a ampliacao borrada do Windows)
+        forge p_aware = _fn(_u32, "SetProcessDPIAware");
+        if (p_aware != 0) { _c0(p_aware); }
+        forge hinst = _c1(_fn(_k32, "GetModuleHandleW"), 0);
+        forge p_cursor = _fn(_u32, "LoadCursorW");
+        _cur_arrow = _c2(p_cursor, 0, 32512);   // IDC_ARROW
+        _cur_hand = _c2(p_cursor, 0, 32649);    // IDC_HAND
+        _cur_text = _c2(p_cursor, 0, 32513);    // IDC_IBEAM
+        _cursor = _cur_arrow;
+        // WNDCLASSEXW (80 bytes)
+        forge cls = _zalloc(80);
+        forge cname = _zalloc(32);
+        forge nome = "OFSWindow";
+        forge i = 0;
+        while (i < 9) {
+            _w16(cname + i * 2, _r8((nome as stone) + i));
+            i++;
+        }
+        _w32(cls, 80);
+        _w32(cls + 4, 3);                        // CS_HREDRAW | CS_VREDRAW
+        _w64(cls + 8, fault_addr(_wndproc));
+        _w64(cls + 24, hinst);
+        _w64(cls + 40, _cur_arrow);
+        _w64(cls + 64, cname);
+        forge p_reg = _fn(_u32, "RegisterClassExW");
+        forge atom = _c1(p_reg, cls) & 65535;
+        if (atom == 0) {
+            // ERROR_CLASS_ALREADY_EXISTS (1410): a classe ja existe nesta execucao
+            forge err = _c0(_fn(_k32, "GetLastError")) & 4294967295;
+            if (err != 1410) {
+                echo("[win32win] RegisterClassExW falhou: " + ofs_stone_to_obsidian(err));
+                return false;
+            }
+        }
+        // tamanho da janela para a area util ficar w x h
+        forge style = 13565952;                  // WS_OVERLAPPEDWINDOW = 0x00CF0000
+        // sem borda: WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        if (_frameless) { style = 2148466688; }
+        _w32(_rect, 0);
+        _w32(_rect + 4, 0);
+        _w32(_rect + 8, w);
+        _w32(_rect + 12, h);
+        forge p_adj = _fn(_u32, "AdjustWindowRectEx");
+        if (p_adj != 0) { _c4(p_adj, _rect, style, 0, 0); }
+        forge ww = _s32(_r32(_rect + 8)) - _s32(_r32(_rect));
+        forge wh = _s32(_r32(_rect + 12)) - _s32(_r32(_rect + 4));
+        _frame_w = ww - w;
+        _frame_h = wh - h;
+        _w = w;
+        _h = h;
+        _pend_w = 0;
+        _pend_h = 0;
+        _want_close = false;
+        forge tw = _wide(title);
+        // CreateWindowExW(exStyle, classe, titulo, estilo, x, y, w, h, pai, menu, hInstance, param)
+        // CW_USEDEFAULT = 0x80000000
+        forge px = 2147483648;
+        forge py = 2147483648;
+        if (_frameless) {
+            // WS_POPUP nao aceita CW_USEDEFAULT: centraliza na tela (SM_CXSCREEN / SM_CYSCREEN)
+            forge p_gsm = _fn(_u32, "GetSystemMetrics");
+            px = (_s32(_c1(p_gsm, 0) & 4294967295) - ww) / 2;
+            py = (_s32(_c1(p_gsm, 1) & 4294967295) - wh) / 2;
+            if (px < 0) { px = 0; }
+            if (py < 0) { py = 0; }
+        }
+        _hwnd = _c12(_fn(_u32, "CreateWindowExW"), 0, cname, tw, style, px, py, ww, wh, 0, 0, hinst, 0);
+        if (_hwnd == 0) {
+            forge err2 = _c0(_fn(_k32, "GetLastError")) & 4294967295;
+            echo("[win32win] CreateWindowExW falhou: " + ofs_stone_to_obsidian(err2));
+            return false;
+        }
+        _open = true;
+        _c2(_fn(_u32, "ShowWindow"), _hwnd, 5);   // SW_SHOW
+        _c1(_fn(_u32, "UpdateWindow"), _hwnd);
+        // aceitar arquivos arrastados do Explorer (WM_DROPFILES)
+        forge sh = LoadLibraryA("shell32.dll");
+        if (sh != 0) {
+            forge p_acc = GetProcAddress(sh, "DragAcceptFiles");
+            if (p_acc != 0) { _c2(p_acc, _hwnd, 1); }
+        }
+        // tamanho real da area util (o Windows pode limitar ao tamanho da tela)
+        _c2(_p_clientrect, _hwnd, _rect);
+        forge cw = _s32(_r32(_rect + 8));
+        forge ch = _s32(_r32(_rect + 12));
+        if (cw > 0 && ch > 0) {
+            _w = cw;
+            _h = ch;
+        }
+        _pend_w = 0;
+        _pend_h = 0;
+        return true;
+    }
+
+    abyss vein close() -> void {
+        if (_hwnd != 0 && _p_destroy != 0) { _c1(_p_destroy, _hwnd); }
+        // esvazia o que sobrou na fila (WM_DESTROY, WM_NCDESTROY)
+        if (_p_peek != 0) {
+            forge n = 0;
+            while (n < 64 && (_c5(_p_peek, _msg, 0, 0, 0, 1) & 4294967295) != 0) {
+                _c1(_p_dispatch, _msg);
+                n++;
+            }
+        }
+        _hwnd = 0;
+        _open = false;
+    }
+
+    vein is_open() -> bool {
+        return _open;
+    }
+
+    vein width() -> stone {
+        return _w;
+    }
+
+    vein height() -> stone {
+        return _h;
+    }
+
+    // Pontos por polegada (96 = 100%, 144 = 150%). O processo e DPI-aware: o app usa isto
+    // para desenhar maior em vez de o Windows ampliar borrado.
+    abyss vein dpi() -> stone {
+        // OFS_DPI forca o valor (ex.: 144 = escala 1,5)
+        forge fd = getenv("OFS_DPI");
+        if (fd != null && ofs_str_len(fd) > 0) {
+            forge n = 0;
+            forge i = 0;
+            while (i < ofs_str_len(fd)) {
+                forge c = ofs_str_char_at(fd, i);
+                if (c >= 48 && c <= 57) { n = n * 10 + (c - 48); }
+                i++;
+            }
+            if (n >= 48 && n <= 960) { return n; }
+        }
+        _load();
+        if (_hwnd != 0) {
+            forge p = _fn(_u32, "GetDpiForWindow");
+            if (p != 0) {
+                forge d = _c1(p, _hwnd) & 4294967295;
+                if (d >= 48 && d <= 960) { return d; }
+            }
+        }
+        forge ps = _fn(_u32, "GetDpiForSystem");
+        if (ps != 0) {
+            forge d2 = _c0(ps) & 4294967295;
+            if (d2 >= 48 && d2 <= 960) { return d2; }
+        }
+        forge hdc = _c1(_p_getdc, 0);
+        if (hdc != 0) {
+            // LOGPIXELSX = 88
+            forge d3 = _c2(_fn(_gdi, "GetDeviceCaps"), hdc, 88) & 4294967295;
+            _c2(_p_releasedc, 0, hdc);
+            if (d3 >= 48 && d3 <= 960) { return d3; }
+        }
+        return 96;
+    }
+
+    // 1: o processo e DPI-aware e o canvas e desenhado pixel a pixel
+    vein scale() -> stone {
+        return 1;
+    }
+
+    // A barra de titulo e a do Windows
+    vein decor() -> obsidian {
+        return "wm";
+    }
+
+    vein mouse_x() -> stone {
+        return _mx;
+    }
+
+    vein mouse_y() -> stone {
+        return _my;
+    }
+
+    abyss vein set_title(t: obsidian) -> void {
+        if (_hwnd == 0 || _p_settext == 0) { return; }
+        _c2(_p_settext, _hwnd, _wide(t));
+    }
+
+    abyss vein set_cursor(kind: stone) -> void {
+        forge c = _cur_arrow;
+        if (kind == CURSOR_HAND) { c = _cur_hand; }
+        if (kind == CURSOR_TEXT) { c = _cur_text; }
+        if (c == _cursor) { return; }
+        _cursor = c;
+        if (_p_setcursor != 0 && _mx >= 0) { _c1(_p_setcursor, c); }
+    }
+
+    // Tamanho minimo da area util em pixels (0 = sem limite); vale ao arrastar a borda
+    vein set_min_size(w: stone, h: stone) -> void {
+        _min_w = w;
+        _min_h = h;
+    }
+
+    // ── janela sem borda (barra de titulo do proprio app) ──
+    forge _frameless: bool = false;
+    vein set_frameless(on: bool) -> void { _frameless = on; }
+
+    // arrastar: o Windows trata como clique na barra de titulo (WM_NCLBUTTONDOWN, HTCAPTION)
+    abyss vein start_move() -> void {
+        if (_hwnd == 0) { return; }
+        _c0(_fn(_u32, "ReleaseCapture"));
+        _c4(_fn(_u32, "SendMessageW"), _hwnd, 161, 2, 0);
+    }
+
+    abyss vein minimize() -> void {
+        if (_hwnd != 0) { _c2(_fn(_u32, "ShowWindow"), _hwnd, 6); }    // SW_MINIMIZE
+    }
+
+    abyss vein is_maximized() -> bool {
+        if (_hwnd == 0) { return false; }
+        return (_c1(_fn(_u32, "IsZoomed"), _hwnd) & 4294967295) != 0;
+    }
+
+    abyss vein toggle_maximize() -> void {
+        if (_hwnd == 0) { return; }
+        if (is_maximized()) {
+            _c2(_fn(_u32, "ShowWindow"), _hwnd, 9);                    // SW_RESTORE
+        } else {
+            _c2(_fn(_u32, "ShowWindow"), _hwnd, 3);                    // SW_MAXIMIZE
+        }
+    }
+
+    // Icone: no-op nesta versao (a janela usa o icone padrao do Windows)
+    // Icone da janela (barra de tarefas e Alt+Tab): canvas com pixels 0xAARRGGBB crus
+    // (alfa nao pre-multiplicado). CreateIcon de 32 bits (BGRA, mascara AND zerada) e
+    // WM_SETICON (0x80) grande (1) e pequeno (0).
+    abyss vein set_icon(icon: Canvas) -> void {
+        if (_hwnd == 0 || icon.width <= 0 || icon.height <= 0 || icon.buffer == null) { return; }
+        forge p_create = _fn(_u32, "CreateIcon");
+        forge p_send = _fn(_u32, "SendMessageW");
+        if (p_create == 0 || p_send == 0) { return; }
+        forge w = icon.width;
+        forge h = icon.height;
+        // mascara AND monocromatica: linhas alinhadas a 16 bits
+        forge mask = _zalloc(((w + 15) / 16) * 2 * h);
+        forge hinst = _c1(_fn(_k32, "GetModuleHandleW"), 0);
+        forge hic = _c12(p_create, hinst, w, h, 1, 32, mask, icon.buffer as stone, 0, 0, 0, 0, 0);
+        if (hic == 0) { return; }
+        _c4(p_send, _hwnd, 128, 1, hic);
+        _c4(p_send, _hwnd, 128, 0, hic);
+    }
+
+    abyss vein now_ms() -> stone {
+        if (_p_ticks == 0) { _load(); }
+        if (_p_ticks == 0) { return 0; }
+        return _c0(_p_ticks);
+    }
+
+    abyss vein sleep_ms(ms: stone) -> void {
+        if (_p_sleep == 0) { _load(); }
+        if (_p_sleep != 0 && ms > 0) { _c1(_p_sleep, ms); }
+    }
+
+    // Copia o Canvas para o quadro proprio e desenha na janela
+    abyss vein present(cv: Canvas) -> void {
+        if (!_open || _hwnd == 0) { return; }
+        forge w = cv.width;
+        forge h = cv.height;
+        if (w <= 0 || h <= 0 || cv.buffer == null) { return; }
+        if (w != _fb_w || h != _fb_h || _fb == 0) {
+            if (_fb != 0) { ofs_free(_fb as *stone); }
+            _fb = ofs_alloc(w * h * 4) as stone;
+            _fb_w = w;
+            _fb_h = h;
+        }
+        memcpy(_fb as *stone, cv.buffer, w * h * 4);
+        forge hdc = _c1(_p_getdc, _hwnd);
+        if (hdc != 0) {
+            _blit(hdc);
+            _c2(_p_releasedc, _hwnd, hdc);
+        }
+    }
+
+    // Le os arquivos de um HDROP (DragQueryFileW) para a fila _drops
+    abyss vein _take_drops(hdrop: stone) -> void {
+        forge sh = LoadLibraryA("shell32.dll");
+        if (sh == 0) { return; }
+        forge p_q = GetProcAddress(sh, "DragQueryFileW");
+        forge p_pt = GetProcAddress(sh, "DragQueryPoint");
+        forge p_fin = GetProcAddress(sh, "DragFinish");
+        forge p_w2m = _fn(_k32, "WideCharToMultiByte");
+        if (p_q == 0 || p_w2m == 0) { return; }
+        if (p_pt != 0) {
+            _c2(p_pt, hdrop, _pt);
+            _drop_x = _s32(_r32(_pt));
+            _drop_y = _s32(_r32(_pt + 4));
+        }
+        forge n = _c4(p_q, hdrop, 4294967295, 0, 0) & 4294967295;
+        forge i = 0;
+        while (i < n) {
+            forge len = _c4(p_q, hdrop, i, 0, 0) & 4294967295;
+            forge wb = _zalloc((len + 2) * 2);
+            _c4(p_q, hdrop, i, wb, len + 1);
+            // WideCharToMultiByte(CP_UTF8, 0, wb, -1, out, tam, NULL, NULL): primeiro o tamanho
+            forge need = _c12(p_w2m, 65001, 0, wb, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0) & 4294967295;
+            if (need > 0) {
+                forge out = _zalloc(need + 1);
+                _c12(p_w2m, 65001, 0, wb, 0 - 1, out, need, 0, 0, 0, 0, 0, 0);
+                ofs_array_push(_drops, out as obsidian);
+            }
+            ofs_free(wb as *stone);
+            i++;
+        }
+        if (p_fin != 0) { _c1(p_fin, hdrop); }
+    }
+
+    // Texto da area de transferencia (CF_UNICODETEXT convertido para UTF-8); "" se vazia
+    abyss vein clipboard() -> obsidian {
+        if (_u32 == 0 || _k32 == 0) { return ""; }
+        forge p_open = _fn(_u32, "OpenClipboard");
+        forge p_get = _fn(_u32, "GetClipboardData");
+        forge p_close = _fn(_u32, "CloseClipboard");
+        forge p_lock = _fn(_k32, "GlobalLock");
+        forge p_unlock = _fn(_k32, "GlobalUnlock");
+        forge p_w2m = _fn(_k32, "WideCharToMultiByte");
+        if (p_open == 0 || p_get == 0 || p_lock == 0 || p_w2m == 0) { return ""; }
+        if ((_c1(p_open, _hwnd) & 4294967295) == 0) { return ""; }
+        forge out = "";
+        forge h = _c1(p_get, 13);                 // CF_UNICODETEXT
+        if (h != 0) {
+            forge wb = _c1(p_lock, h);
+            if (wb != 0) {
+                forge need = _c12(p_w2m, 65001, 0, wb, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0) & 4294967295;
+                if (need > 1) {
+                    forge buf = _zalloc(need + 1);
+                    _c12(p_w2m, 65001, 0, wb, 0 - 1, buf, need, 0, 0, 0, 0, 0, 0);
+                    out = buf as obsidian;
+                }
+                _c1(p_unlock, h);
+            }
+        }
+        _c0(p_close);
+        return out;
+    }
+
+    // Poe texto na area de transferencia (UTF-8 -> CF_UNICODETEXT). false se nao conseguiu abrir.
+    abyss vein set_clipboard(t: obsidian) -> bool {
+        if (_u32 == 0 || _k32 == 0 || _p_mb2wc == 0) { return false; }
+        forge p_open = _fn(_u32, "OpenClipboard");
+        forge p_empty = _fn(_u32, "EmptyClipboard");
+        forge p_set = _fn(_u32, "SetClipboardData");
+        forge p_close = _fn(_u32, "CloseClipboard");
+        forge p_alloc = _fn(_k32, "GlobalAlloc");
+        forge p_lock = _fn(_k32, "GlobalLock");
+        forge p_unlock = _fn(_k32, "GlobalUnlock");
+        forge p_free = _fn(_k32, "GlobalFree");
+        if (p_open == 0 || p_set == 0 || p_alloc == 0 || p_lock == 0) { return false; }
+        // MultiByteToWideChar(CP_UTF8, 0, t, -1, NULL, 0): quantos WCHAR (com o zero final)
+        forge nw = _c6(_p_mb2wc, 65001, 0, t as stone, 0 - 1, 0, 0) & 4294967295;
+        if (nw == 0) { return false; }
+        forge h = _c2(p_alloc, 2, nw * 2);          // GMEM_MOVEABLE
+        if (h == 0) { return false; }
+        forge wb = _c1(p_lock, h);
+        if (wb == 0) { _c1(p_free, h); return false; }
+        _c6(_p_mb2wc, 65001, 0, t as stone, 0 - 1, wb, nw);
+        _c1(p_unlock, h);
+        if ((_c1(p_open, _hwnd) & 4294967295) == 0) { _c1(p_free, h); return false; }
+        _c0(p_empty);
+        forge ok = _c2(p_set, 13, h) != 0;          // CF_UNICODETEXT; o sistema passa a ser dono de h
+        if (!ok) { _c1(p_free, h); }
+        _c0(p_close);
+        return ok;
+    }
+
+    // Modificadores agora: Shift 1, Ctrl 4, Alt 8, Windows 64 (como o X11)
+    abyss vein _mods() -> stone {
+        forge m = 0;
+        if ((_c1(_p_keystate, 16) & 32768) != 0) { m = m + 1; }     // VK_SHIFT
+        if ((_c1(_p_keystate, 17) & 32768) != 0) { m = m + 4; }     // VK_CONTROL
+        if ((_c1(_p_keystate, 18) & 32768) != 0) { m = m + 8; }     // VK_MENU (Alt)
+        if ((_c1(_p_keystate, 91) & 32768) != 0 || (_c1(_p_keystate, 92) & 32768) != 0) { m = m + 64; }
+        return m;
+    }
+
+    // Tecla virtual -> keysym do X11 (0 = sem equivalente; o texto vem do WM_CHAR)
+    vein _keysym_of(vk: stone) -> stone {
+        if (vk == 13) { return 65293; }               // Enter
+        if (vk == 9) { return 65289; }                // Tab
+        if (vk == 8) { return 65288; }                // Backspace
+        if (vk == 27) { return 65307; }               // Esc
+        if (vk == 46) { return 65535; }               // Delete
+        if (vk == 45) { return 65379; }               // Insert
+        if (vk == 36) { return 65360; }               // Home
+        if (vk == 35) { return 65367; }               // End
+        if (vk == 33) { return 65365; }               // Page Up
+        if (vk == 34) { return 65366; }               // Page Down
+        if (vk == 37) { return 65361; }               // seta esquerda
+        if (vk == 38) { return 65362; }               // seta cima
+        if (vk == 39) { return 65363; }               // seta direita
+        if (vk == 40) { return 65364; }               // seta baixo
+        if (vk >= 112 && vk <= 123) { return 65470 + (vk - 112); }   // F1..F12
+        if (vk == 32) { return 32; }                  // espaco
+        if (vk >= 65 && vk <= 90) { return vk + 32; } // letras: minusculas, como o X11
+        if (vk >= 48 && vk <= 57) { return vk; }      // digitos
+        return 0;
+    }
+
+    // Codepoint -> texto UTF-8 num buffer novo
+    vein utf8(cp: stone) -> obsidian {
+        forge base = _zalloc(8);
+        forge n = 0;
+        if (cp < 128) {
+            _w8(base, cp);
+            n = 1;
+        } else if (cp < 2048) {
+            _w8(base, 192 | (cp >> 6));
+            _w8(base + 1, 128 | (cp & 63));
+            n = 2;
+        } else if (cp < 65536) {
+            _w8(base, 224 | (cp >> 12));
+            _w8(base + 1, 128 | ((cp >> 6) & 63));
+            _w8(base + 2, 128 | (cp & 63));
+            n = 3;
+        } else {
+            _w8(base, 240 | (cp >> 18));
+            _w8(base + 1, 128 | ((cp >> 12) & 63));
+            _w8(base + 2, 128 | ((cp >> 6) & 63));
+            _w8(base + 3, 128 | (cp & 63));
+            n = 4;
+        }
+        _w8(base + n, 0);
+        return base as obsidian;
+    }
+
+    // Unidade UTF-16 de um WM_CHAR -> texto (junta pares substitutos); "" = ignorar
+    vein _char_text(u: stone) -> obsidian {
+        if (u >= 55296 && u <= 56319) {
+            _hi_sur = u;
+            return "";
+        }
+        forge cp = u;
+        if (u >= 56320 && u <= 57343) {
+            if (_hi_sur == 0) { return ""; }
+            cp = 65536 + ((_hi_sur - 55296) << 10) + (u - 56320);
+        }
+        _hi_sur = 0;
+        // controles (Enter, Tab, Backspace, Ctrl+letra) nao sao texto
+        if (cp < 32 || cp == 127) { return ""; }
+        return utf8(cp);
+    }
+
+    // Posicao do mouse a partir do lParam (coordenadas da area util)
+    vein _mouse_at(lp: stone) -> void {
+        _mx = _s16(lp);
+        _my = _s16(lp >> 16);
+        ev_x = _mx;
+        ev_y = _my;
+    }
+
+    // Proximo evento (EV_*) ou EV_NONE
+    abyss vein poll() -> stone {
+        if (!_open) { return EV_NONE; }
+        // arquivos soltos que ainda nao foram entregues
+        if (ofs_array_len(_drops) > 0) { return _next_drop(); }
+        // pedidos do WndProc primeiro
+        if (_want_close) {
+            _want_close = false;
+            return EV_CLOSE;
+        }
+        if (_pend_w > 0 && _pend_h > 0 && (_pend_w != _w || _pend_h != _h)) {
+            _w = _pend_w;
+            _h = _pend_h;
+            _pend_w = 0;
+            _pend_h = 0;
+            return EV_RESIZE;
+        }
+        forge n = 0;
+        while (n < 64) {
+            n++;
+            // PM_REMOVE = 1
+            if ((_c5(_p_peek, _msg, 0, 0, 0, 1) & 4294967295) == 0) { break; }
+            forge m = _r32(_msg + 8);
+            forge wp = _r64(_msg + 16);
+            forge lp = _r64(_msg + 24);
+            _translated = false;
+            forge t = _map(m, wp, lp);
+            // toda mensagem vai ao WndProc (Alt+F4, menu de sistema, etc.)
+            if (!_translated) { _c1(_p_translate, _msg); }
+            _c1(_p_dispatch, _msg);
+            if (t < 0) { t = EV_NONE; }
+            if (ofs_array_len(_drops) > 0) { return _next_drop(); }
+            if (_want_close) {
+                _want_close = false;
+                return EV_CLOSE;
+            }
+            if (!_open) { return EV_CLOSE; }
+            if (t != EV_NONE) { return t; }
+            if (_pend_w > 0 && _pend_h > 0 && (_pend_w != _w || _pend_h != _h)) {
+                _w = _pend_w;
+                _h = _pend_h;
+                _pend_w = 0;
+                _pend_h = 0;
+                return EV_RESIZE;
+            }
+        }
+        if (_want_expose) {
+            _want_expose = false;
+            return EV_EXPOSE;
+        }
+        return EV_NONE;
+    }
+
+    // Primeiro arquivo da fila de soltos -> EV_DROP
+    vein _next_drop() -> stone {
+        ev_text = ofs_array_get(_drops, 0) as obsidian;
+        ev_x = _drop_x;
+        ev_y = _drop_y;
+        forge resto: Array<obsidian> = [];
+        forge k = 1;
+        while (k < ofs_array_len(_drops)) {
+            ofs_array_push(resto, ofs_array_get(_drops, k) as obsidian);
+            k++;
+        }
+        _drops = resto;
+        return EV_DROP;
+    }
+
+    // Mensagem da fila -> evento. -1 = ja tratada (nao despachar de novo).
+    abyss vein _map(m: stone, wp: stone, lp: stone) -> stone {
+        // teclado: WM_KEYDOWN (0x100) e WM_SYSKEYDOWN (0x104)
+        if (m == 256 || m == 260) {
+            forge vk = wp & 255;
+            // so modificadores: sem evento
+            if (vk == 16 || vk == 17 || vk == 18 || vk == 91 || vk == 92) { return EV_NONE; }
+            ev_mods = _mods();
+            ev_key = _keysym_of(vk);
+            ev_text = "";
+            // o texto vem do WM_CHAR que o TranslateMessage gera agora; o WM_CHAR e
+            // lido num MSG separado (_txt2) para o _msg da tecla seguir ao DispatchMessage
+            _c1(_p_translate, _msg);
+            _translated = true;
+            // PeekMessageW(msg, NULL, WM_CHAR, WM_CHAR, PM_REMOVE)
+            if ((_c5(_p_peek, _msg2, 0, 258, 258, 1) & 4294967295) != 0) {
+                forge u = _r64(_msg2 + 16) & 65535;
+                // com Ctrl (sem AltGr = Ctrl+Alt) o WM_CHAR e um controle, nao texto
+                if ((ev_mods & 4) == 0 || (ev_mods & 12) == 12) { ev_text = _char_text(u); }
+                if (u >= 55296 && u <= 56319) {
+                    if ((_c5(_p_peek, _msg2, 0, 258, 258, 1) & 4294967295) != 0) {
+                        ev_text = _char_text(_r64(_msg2 + 16) & 65535);
+                    }
+                }
+            }
+            if (ev_key == 0 && ofs_str_len(ev_text) == 0) { return -1; }
+            return EV_KEY;
+        }
+        // WM_CHAR sozinho (tecla morta, IME, colar pelo sistema)
+        if (m == 258) {
+            ev_mods = _mods();
+            ev_key = 0;
+            ev_text = _char_text(wp & 65535);
+            if (ofs_str_len(ev_text) == 0) { return -1; }
+            return EV_KEY;
+        }
+        // mouse
+        if (m == 512) {
+            // WM_MOUSEMOVE: pede o aviso de saida (WM_MOUSELEAVE) uma vez por entrada
+            _mouse_at(lp);
+            if (!_tracking && _p_track != 0) {
+                _w32(_tme, 24);
+                _w32(_tme + 4, 2);              // TME_LEAVE
+                _w64(_tme + 8, _hwnd);
+                _c1(_p_track, _tme);
+                _tracking = true;
+                if (_cursor != 0) { _c1(_p_setcursor, _cursor); }
+            }
+            ev_mods = _mods();
+            return EV_MOUSE_MOVE;
+        }
+        if (m == 563) {
+            // WM_DROPFILES: wParam = HDROP; cada arquivo vira um EV_DROP (caminho UTF-16 -> UTF-8)
+            _take_drops(wp);
+            return EV_NONE;
+        }
+        if (m == 675) {
+            // WM_MOUSELEAVE
+            _tracking = false;
+            _mx = 0 - 1;
+            _my = 0 - 1;
+            return EV_LEAVE;
+        }
+        if (m == 513 || m == 516 || m == 519) {
+            // botao para baixo: esquerdo 1, direito 3, meio 2 (X11); segura o mouse para arrastar
+            _mouse_at(lp);
+            ev_mods = _mods();
+            if (m == 513) { ev_button = 1; }
+            if (m == 516) { ev_button = 3; }
+            if (m == 519) { ev_button = 2; }
+            _c1(_p_capture, _hwnd);
+            return EV_MOUSE_DOWN;
+        }
+        if (m == 514 || m == 517 || m == 520) {
+            _mouse_at(lp);
+            ev_mods = _mods();
+            if (m == 514) { ev_button = 1; }
+            if (m == 517) { ev_button = 3; }
+            if (m == 520) { ev_button = 2; }
+            _c0(_p_release);
+            return EV_MOUSE_UP;
+        }
+        if (m == 522 || m == 526) {
+            // WM_MOUSEWHEEL / WM_MOUSEHWHEEL: delta no HIWORD do wParam, posicao na tela
+            forge d = _s16(wp >> 16);
+            _w32(_pt, _s16(lp));
+            _w32(_pt + 4, _s16(lp >> 16));
+            _c2(_p_s2c, _hwnd, _pt);
+            ev_x = _s32(_r32(_pt));
+            ev_y = _s32(_r32(_pt + 4));
+            ev_mods = _mods();
+            if (m == 522) {
+                if (d > 0) { ev_button = -1; } else { ev_button = 1; }
+            } else {
+                if (d > 0) { ev_button = 2; } else { ev_button = -2; }
+            }
+            if (d == 0) { return EV_NONE; }
+            return EV_WHEEL;
+        }
+        return EV_NONE;
+    }
+}
